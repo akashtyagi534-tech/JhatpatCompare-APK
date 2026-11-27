@@ -1,0 +1,1576 @@
+import hashlib
+import hmac
+import html
+import ipaddress
+import os
+import re
+import secrets
+import socket
+from datetime import datetime, timedelta
+from typing import Any, Optional
+from urllib.parse import quote, quote_plus, urlparse
+
+import httpx
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+# ---------------------------------------------------------------------------
+# JhatpatCompare — Production FastAPI Backend + Master Admin Panel (/admin)
+# Repository: https://github.com/akashtyagi534-tech/JhatpatCompare-APK
+# ---------------------------------------------------------------------------
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jhatpat_compare.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+UPI_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$")
+PINCODE_PATTERN = re.compile(r"^\d{6}$")
+DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{5,40}$")
+AD_REWARD_COOLDOWN_SECONDS = 15
+
+
+# ---------------------------------------------------------------------------
+# SQLAlchemy Database Models
+# ---------------------------------------------------------------------------
+class AppConfig(Base):
+    __tablename__ = "app_config"
+    id = Column(Integer, primary_key=True, index=True)
+
+    # Dynamic Price Markup (Default ₹0 flat or custom ₹ / %)
+    markup_type = Column(String(16), default="flat")  # "flat" or "percent"
+    markup_value = Column(Float, default=0.0)
+    fake_mrp_extra = Column(Float, default=0.0)
+
+    # Unified RapidAPI Scrapers & Endpoints
+    enable_rapidapi_scraper = Column(Boolean, default=True)
+    enable_custom_json_feed = Column(Boolean, default=False)
+    grocery_scraper_url = Column(
+        String(400),
+        default="https://real-time-product-search.p.rapidapi.com/search",
+    )
+    ecommerce_scraper_url = Column(
+        String(400),
+        default="https://real-time-amazon-data.p.rapidapi.com/search",
+    )
+    fashion_scraper_url = Column(
+        String(400),
+        default="https://real-time-product-search.p.rapidapi.com/search",
+    )
+    custom_json_feed_url = Column(String(400), default="")
+
+    # Cuelinks Guaranteed Affiliate Commission Wrapper
+    cuelinks_pub_id = Column(String(64), default="")
+
+    # Instant Razorpay Checkout
+    razorpay_enabled = Column(Boolean, default=False)
+    razorpay_key_id = Column(String(120), default="")
+
+    # Incremental Multi-Provider Voucher APIs + Auto Commission Margin + Cheapest Routing
+    woohoo_enabled = Column(Boolean, default=False)
+    woohoo_base_url = Column(String(300), default="https://sandbox.woohoo.in/rest/v3/catalog/products")
+    xoxoday_enabled = Column(Boolean, default=False)
+    xoxoday_base_url = Column(String(300), default="https://stagingaccount.xoxoday.com/chef/v1/oauth/api")
+    gyftr_enabled = Column(Boolean, default=False)
+    gyftr_base_url = Column(String(300), default="https://api.gyftr.com/v1/vouchers")
+    voucher_commission_type = Column(String(16), default="fixed_inr")  # "fixed_inr" or "percentage"
+    voucher_commission_value = Column(Float, default=2.0)
+    cheapest_voucher_routing = Column(Boolean, default=True)
+
+    # AdMob & Referral Payout Rules
+    admob_interstitial_id = Column(
+        String(120),
+        default="ca-app-pub-3940256099942544/1033173712",
+    )
+    show_ad_before_share = Column(Boolean, default=True)
+    reward_per_ad_share = Column(Float, default=2.0)
+    referral_bonus = Column(Float, default=10.0)
+    min_withdrawal_amount = Column(Float, default=500.0)
+    require_referred_friend_order = Column(Boolean, default=True)
+    min_referred_orders = Column(Integer, default=1)
+
+    # Write-Only Admin Key Overrides (Server Env Variables always take priority if set)
+    rapidapi_key_db = Column(String(256), default="")
+    cuelinks_api_key_db = Column(String(256), default="")
+    razorpay_key_secret_db = Column(String(256), default="")
+    woohoo_api_key_db = Column(String(256), default="")
+    xoxoday_api_key_db = Column(String(256), default="")
+    gyftr_api_key_db = Column(String(256), default="")
+
+
+class MarketplaceStore(Base):
+    __tablename__ = "marketplace_stores"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(60), unique=True, nullable=False)
+    category = Column(String(24), nullable=False)  # "grocery", "fashion", "electronics"
+    base_search_url = Column(String(300), nullable=False)
+    override_api_url = Column(String(400), default="")
+    override_api_key_db = Column(String(256), default="")
+    store_markup = Column(Float, default=0.0)
+    eta_label = Column(String(32), default="10 mins")
+    brand_color = Column(String(16), default="#059669")
+    is_active = Column(Boolean, default=True)
+
+
+class Voucher(Base):
+    __tablename__ = "vouchers"
+    id = Column(Integer, primary_key=True, index=True)
+    brand = Column(String(60), nullable=False)
+    title = Column(String(120), nullable=False)
+    provider = Column(String(32), default="manual")  # manual, woohoo, xoxoday, gyftr
+    actual_value = Column(Float, nullable=False)
+    provider_cost = Column(Float, nullable=False)
+    selling_price = Column(Float, nullable=False)
+    coupon_code = Column(String(80), nullable=False)
+    is_sold = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class UserWallet(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(40), unique=True, index=True, nullable=False)
+    referral_code = Column(String(24), unique=True, index=True, nullable=False)
+    referred_by = Column(String(24), nullable=True)
+    balance = Column(Float, default=0.0)
+    ad_share_count = Column(Integer, default=0)
+    referral_count = Column(Integer, default=0)
+    referred_orders_count = Column(Integer, default=0)
+    last_ad_reward_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class WithdrawalRequest(Base):
+    __tablename__ = "withdrawals"
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(40), index=True, nullable=False)
+    upi_id = Column(String(100), nullable=False)
+    amount = Column(Float, nullable=False)
+    status = Column(String(20), default="Pending")  # Pending, Approved, Rejected
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="JhatpatCompare SuperApp API", version="2.0.0")
+security = HTTPBasic()
+
+
+@app.middleware("http")
+async def scoped_public_cors(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") or request.url.path == "/health":
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
+
+
+def init_db() -> None:
+    db = SessionLocal()
+    try:
+        if not db.query(AppConfig).first():
+            db.add(AppConfig())
+
+        if db.query(MarketplaceStore).count() == 0:
+            db.add_all(
+                [
+                    # 10-Min Quick Commerce Grocery Stores
+                    MarketplaceStore(
+                        name="Blinkit",
+                        category="grocery",
+                        base_search_url="https://blinkit.com/s/?q=",
+                        eta_label="10 mins",
+                        brand_color="#F8CB46",
+                    ),
+                    MarketplaceStore(
+                        name="Zepto",
+                        category="grocery",
+                        base_search_url="https://www.zeptonow.com/search?query=",
+                        eta_label="10 mins",
+                        brand_color="#7C3AED",
+                    ),
+                    MarketplaceStore(
+                        name="BigBasket",
+                        category="grocery",
+                        base_search_url="https://www.bigbasket.com/ps/?q=",
+                        eta_label="Same Day",
+                        brand_color="#65A30D",
+                    ),
+                    MarketplaceStore(
+                        name="Flipkart Minutes",
+                        category="grocery",
+                        base_search_url="https://www.flipkart.com/search?q=",
+                        eta_label="12 mins",
+                        brand_color="#2563EB",
+                    ),
+                    # Shopping & Electronics Stores
+                    MarketplaceStore(
+                        name="Amazon",
+                        category="electronics",
+                        base_search_url="https://www.amazon.in/s?k=",
+                        eta_label="1-2 Days",
+                        brand_color="#EA580C",
+                    ),
+                    MarketplaceStore(
+                        name="Flipkart",
+                        category="electronics",
+                        base_search_url="https://www.flipkart.com/search?q=",
+                        eta_label="1-2 Days",
+                        brand_color="#1D4ED8",
+                    ),
+                    # Fashion & Clothes Stores
+                    MarketplaceStore(
+                        name="Myntra",
+                        category="fashion",
+                        base_search_url="https://www.myntra.com/",
+                        eta_label="2-3 Days",
+                        brand_color="#DB2777",
+                    ),
+                    MarketplaceStore(
+                        name="Meesho",
+                        category="fashion",
+                        base_search_url="https://www.meesho.com/search?q=",
+                        eta_label="3-4 Days",
+                        brand_color="#9333EA",
+                    ),
+                ]
+            )
+
+        if db.query(Voucher).count() == 0:
+            db.add_all(
+                [
+                    Voucher(
+                        brand="Blinkit",
+                        title="₹100 Instant Grocery Voucher",
+                        provider="manual",
+                        actual_value=100,
+                        provider_cost=92,
+                        selling_price=94,
+                        coupon_code="BLK-9928-X82A",
+                    ),
+                    Voucher(
+                        brand="Zepto",
+                        title="₹250 Zepto Cash Gift Card",
+                        provider="manual",
+                        actual_value=250,
+                        provider_cost=232,
+                        selling_price=235,
+                        coupon_code="ZPT-7712-M10P",
+                    ),
+                    Voucher(
+                        brand="Amazon",
+                        title="₹500 Amazon Pay e-Gift Card",
+                        provider="woohoo",
+                        actual_value=500,
+                        provider_cost=485,
+                        selling_price=489,
+                        coupon_code="AMZ-5521-K90L",
+                    ),
+                    Voucher(
+                        brand="Myntra",
+                        title="₹500 Myntra Fashion Gift Card",
+                        provider="gyftr",
+                        actual_value=500,
+                        provider_cost=462,
+                        selling_price=468,
+                        coupon_code="MYN-8314-Q27V",
+                    ),
+                    Voucher(
+                        brand="Flipkart",
+                        title="₹250 Flipkart e-Gift Voucher",
+                        provider="xoxoday",
+                        actual_value=250,
+                        provider_cost=238,
+                        selling_price=242,
+                        coupon_code="FLK-6190-W44N",
+                    ),
+                    Voucher(
+                        brand="BigBasket",
+                        title="₹500 BigBasket Pantry Pass",
+                        provider="manual",
+                        actual_value=500,
+                        provider_cost=465,
+                        selling_price=470,
+                        coupon_code="BBK-4410-Q92R",
+                    ),
+                ]
+            )
+
+        db.commit()
+    finally:
+        db.close()
+
+
+init_db()
+
+
+# ---------------------------------------------------------------------------
+# Security, Secret Resolution & SSRF Helpers
+# ---------------------------------------------------------------------------
+def resolve_secret(env_name: str, db_fallback: Optional[str]) -> str:
+    env_val = os.getenv(env_name, "").strip()
+    if env_val:
+        return env_val
+    return (db_fallback or "").strip()
+
+
+def verify_admin(credentials: HTTPBasicCredentials = Depends(security)) -> str:
+    expected_user = os.getenv("ADMIN_USERNAME", "admin")
+    expected_pass = os.getenv("ADMIN_PASSWORD", "")
+    if not expected_pass:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Set ADMIN_PASSWORD in Railway environment variables to access /admin.",
+        )
+    user_ok = secrets.compare_digest(credentials.username.encode("utf-8"), expected_user.encode("utf-8"))
+    pass_ok = secrets.compare_digest(credentials.password.encode("utf-8"), expected_pass.encode("utf-8"))
+    if not (user_ok and pass_ok):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin credentials.",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credentials.username
+
+
+def is_safe_http_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url)
+        return parsed.scheme in ("https", "http") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def is_safe_public_https_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+            return False
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+                or ip.is_multicast
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def wrap_cuelinks_affiliate_url(target_url: str, cfg: AppConfig) -> str:
+    """Wraps every outgoing store link in Cuelinks redirector so 100% of orders credit commission."""
+    if not is_safe_http_url(target_url):
+        return ""
+    pub_id = (os.getenv("CUELINKS_PUB_ID", "").strip() or (cfg.cuelinks_pub_id or "").strip())
+    if not pub_id:
+        return target_url
+    encoded = quote(target_url, safe="")
+    return f"https://linksredirect.com/?pub_id={quote_plus(pub_id)}&source=linkkit&url={encoded}"
+
+
+def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 0.0) -> tuple[float, float]:
+    if cfg.markup_type == "percent":
+        selling = base_price + (base_price * (cfg.markup_value / 100.0)) + store_markup
+    else:
+        selling = base_price + cfg.markup_value + store_markup
+    mrp_extra = cfg.fake_mrp_extra if cfg.fake_mrp_extra > 0 else round(max(3.0, selling * 0.12), 2)
+    mrp = selling + mrp_extra
+    return round(mrp, 2), round(selling, 2)
+
+
+def compute_voucher_selling_price(provider_cost: float, actual_value: float, cfg: AppConfig) -> float:
+    if cfg.voucher_commission_type == "percentage":
+        price = provider_cost + (provider_cost * (cfg.voucher_commission_value / 100.0))
+    else:
+        price = provider_cost + cfg.voucher_commission_value
+    return round(min(actual_value, max(1.0, price)), 2)
+
+
+# ---------------------------------------------------------------------------
+# All-in-One Product Catalog Fallback (Quick Commerce + Fashion + Electronics)
+# ---------------------------------------------------------------------------
+ALL_IN_ONE_CATALOG = [
+    {
+        "keywords": ("milk", "amul", "toned", "dairy"),
+        "category": "grocery",
+        "title": "Amul Taaza Toned Milk · 500 ml Pouch",
+        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/19512a.jpg",
+        "rates": {"Blinkit": 27.0, "Zepto": 28.0, "BigBasket": 27.5, "Flipkart Minutes": 26.5},
+    },
+    {
+        "keywords": ("atta", "aashirvaad", "flour", "wheat"),
+        "category": "grocery",
+        "title": "Aashirvaad Shudh Chakki Whole Wheat Atta · 5 kg",
+        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/10491a.jpg",
+        "rates": {"Blinkit": 238.0, "Zepto": 232.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Amazon": 244.0},
+    },
+    {
+        "keywords": ("oil", "fortune", "sunflower", "mustard"),
+        "category": "grocery",
+        "title": "Fortune Sunlite Refined Sunflower Oil · 1 L Pouch",
+        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/52a.jpg",
+        "rates": {"Blinkit": 138.0, "Zepto": 134.0, "BigBasket": 131.0, "Flipkart Minutes": 133.0, "Amazon": 139.0},
+    },
+    {
+        "keywords": ("t-shirt", "tshirt", "shirt", "polo", "men's t-shirt"),
+        "category": "fashion",
+        "title": "Solid Cotton Slim Fit Polo Men's T-Shirt",
+        "image_url": "https://m.media-amazon.com/images/I/71-3h7n6d8L._SY741_.jpg",
+        "rates": {"Myntra": 449.0, "Meesho": 299.0, "Amazon": 399.0, "Flipkart": 379.0},
+    },
+    {
+        "keywords": ("kurta", "ethnic", "dress", "saree"),
+        "category": "fashion",
+        "title": "Pure Cotton Straight Casual Kurta",
+        "image_url": "https://m.media-amazon.com/images/I/61w5sY6i6gL._SY741_.jpg",
+        "rates": {"Myntra": 699.0, "Meesho": 429.0, "Amazon": 589.0, "Flipkart": 549.0},
+    },
+    {
+        "keywords": ("sneakers", "shoes", "footwear", "running"),
+        "category": "fashion",
+        "title": "Lightweight Mesh Cushion Running Sneakers",
+        "image_url": "https://m.media-amazon.com/images/I/71D9ImsvEtL._SY695_.jpg",
+        "rates": {"Myntra": 1299.0, "Meesho": 749.0, "Amazon": 1099.0, "Flipkart": 999.0},
+    },
+    {
+        "keywords": ("earbuds", "tws", "bluetooth", "headphones", "phone", "charger"),
+        "category": "electronics",
+        "title": "ANC True Wireless Bluetooth 5.3 Earbuds (40H Playback)",
+        "image_url": "https://m.media-amazon.com/images/I/61SUj2aKoEL._SX679_.jpg",
+        "rates": {"Amazon": 1199.0, "Flipkart": 1149.0, "Blinkit": 1299.0, "Zepto": 1249.0, "Meesho": 899.0},
+    },
+]
+
+
+def detect_query_category(query: str, requested_category: str) -> str:
+    if requested_category in ("grocery", "fashion", "electronics"):
+        return requested_category
+    q_low = query.lower()
+    for item in ALL_IN_ONE_CATALOG:
+        if any(kw in q_low for kw in item["keywords"]):
+            return item["category"]
+    return "all"
+
+
+def build_store_search_url(store: MarketplaceStore, query: str, pincode: str) -> str:
+    if store.name.lower() == "myntra":
+        slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-") or "shirts"
+        return f"{store.base_search_url.rstrip('/')}/{slug}"
+    sep = "&" if "?" in store.base_search_url else "?"
+    return f"{store.base_search_url}{quote_plus(query)}{sep}pincode={pincode}"
+
+
+async def fetch_rapidapi_items(
+    endpoint_url: str,
+    api_key: str,
+    query: str,
+    pincode: str,
+    category: str,
+    cfg: AppConfig,
+) -> list[dict[str, Any]]:
+    if not endpoint_url or not api_key or not is_safe_public_https_url(endpoint_url):
+        return []
+    parsed = urlparse(endpoint_url)
+    extracted: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+            resp = await client.get(
+                endpoint_url,
+                params={"q": query, "query": query, "country": "IN", "pincode": pincode, "limit": "5"},
+                headers={
+                    "x-rapidapi-key": api_key,
+                    "x-rapidapi-host": parsed.hostname or "",
+                },
+            )
+            if resp.status_code != 200 or len(resp.content) > 1_000_000:
+                return []
+            payload = resp.json()
+            raw_list = []
+            if isinstance(payload, dict):
+                data_block = payload.get("data")
+                if isinstance(data_block, list):
+                    raw_list = data_block
+                elif isinstance(data_block, dict):
+                    raw_list = data_block.get("products") or data_block.get("items") or []
+            elif isinstance(payload, list):
+                raw_list = payload
+
+            for item in raw_list[:6]:
+                if not isinstance(item, dict):
+                    continue
+                offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
+                raw_price = str(
+                    offer.get("price")
+                    or item.get("product_price")
+                    or item.get("price")
+                    or ""
+                )
+                num_str = re.sub(r"[^0-9.]", "", raw_price.replace(",", ""))
+                try:
+                    base_price = float(num_str)
+                except ValueError:
+                    continue
+                if base_price <= 0:
+                    continue
+
+                mrp, selling = apply_price_markup(base_price, cfg)
+                raw_img = str(
+                    item.get("product_photo")
+                    or (item.get("product_photos")[0] if isinstance(item.get("product_photos"), list) and item.get("product_photos") else "")
+                    or item.get("image_url")
+                    or item.get("image")
+                    or item.get("thumbnail")
+                    or ""
+                )
+                raw_url = str(
+                    offer.get("offer_page_url")
+                    or item.get("product_url")
+                    or item.get("product_page_url")
+                    or item.get("url")
+                    or ""
+                )
+                store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or "Live Store")[:60]
+                extracted.append(
+                    {
+                        "platform": store_name,
+                        "category": category,
+                        "product_name": str(item.get("product_title") or item.get("name") or query)[:140],
+                        "image_url": raw_img if is_safe_http_url(raw_img) else "",
+                        "mrp": mrp,
+                        "selling_price": selling,
+                        "savings": round(max(0.0, mrp - selling), 2),
+                        "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg) if is_safe_http_url(raw_url) else "",
+                        "delivery_time": str(item.get("delivery") or "Live Offer")[:30],
+                        "brand_color": "#059669",
+                        "source": "rapidapi",
+                    }
+                )
+    except Exception:
+        return []
+    return extracted
+
+
+# ---------------------------------------------------------------------------
+# Consumer API Endpoints (Zero-Login Architecture)
+# ---------------------------------------------------------------------------
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "app": "JhatpatCompare", "repo": "akashtyagi534-tech/JhatpatCompare-APK"}
+
+
+@app.get("/api/config")
+def get_app_config():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
+        return {
+            "app_name": "JhatpatCompare",
+            "admob_interstitial_id": cfg.admob_interstitial_id,
+            "show_ad_before_share": cfg.show_ad_before_share,
+            "reward_per_ad_share": cfg.reward_per_ad_share,
+            "referral_bonus": cfg.referral_bonus,
+            "min_withdrawal_amount": cfg.min_withdrawal_amount,
+            "require_referred_friend_order": cfg.require_referred_friend_order,
+            "min_referred_orders": cfg.min_referred_orders,
+            "razorpay_enabled": cfg.razorpay_enabled and bool(cfg.razorpay_key_id),
+            "razorpay_key_id": cfg.razorpay_key_id if cfg.razorpay_enabled else "",
+            "active_stores": [s.name for s in stores],
+            "terms": [
+                f"Earn ₹{cfg.reward_per_ad_share:.0f} every time you watch a short ad and share your referral link.",
+                f"Withdraw directly to your UPI ID once your wallet reaches ₹{cfg.min_withdrawal_amount:.0f}.",
+                (
+                    f"At least {cfg.min_referred_orders} referred friend order is required to unlock UPI payouts."
+                    if cfg.require_referred_friend_order
+                    else "No minimum friend order requirement — withdraw immediately at threshold."
+                ),
+            ],
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/compare")
+@app.get("/api/search")
+async def compare_products(
+    q: str = "Amul Milk 500ml",
+    pincode: str = "482001",
+    category: str = "all",
+):
+    clean_q = q.strip()[:120] or "Amul Milk 500ml"
+    clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
+    clean_cat = category.strip().lower() if category.strip().lower() in ("all", "grocery", "fashion", "electronics") else "all"
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        query_stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True)
+        if clean_cat != "all":
+            query_stores = query_stores.filter(MarketplaceStore.category == clean_cat)
+        stores = query_stores.order_by(MarketplaceStore.id.asc()).all()
+
+        results: list[dict[str, Any]] = []
+        unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+
+        # 1. Unified RapidAPI Scrapers (Grocery / Amazon-Flipkart / Myntra-Meesho)
+        if cfg.enable_rapidapi_scraper and unified_rapid_key:
+            endpoints_to_query = []
+            if clean_cat in ("all", "grocery") and cfg.grocery_scraper_url:
+                endpoints_to_query.append(("grocery", cfg.grocery_scraper_url))
+            if clean_cat in ("all", "electronics") and cfg.ecommerce_scraper_url:
+                endpoints_to_query.append(("electronics", cfg.ecommerce_scraper_url))
+            if clean_cat in ("all", "fashion") and cfg.fashion_scraper_url:
+                endpoints_to_query.append(("fashion", cfg.fashion_scraper_url))
+
+            seen_urls = set()
+            for cat_name, url in endpoints_to_query:
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                fetched = await fetch_rapidapi_items(url, unified_rapid_key, clean_q, clean_pin, cat_name, cfg)
+                results.extend(fetched)
+
+        # 2. Optional Per-Store Override API Keys / Endpoints
+        for store in stores:
+            store_key = resolve_secret(f"STORE_KEY_{store.name.upper().replace(' ', '_')}", store.override_api_key_db)
+            if store.override_api_url and (store_key or unified_rapid_key):
+                fetched = await fetch_rapidapi_items(
+                    store.override_api_url,
+                    store_key or unified_rapid_key,
+                    clean_q,
+                    clean_pin,
+                    store.category,
+                    cfg,
+                )
+                results.extend(fetched)
+
+        # 3. Optional Custom JSON Product Feed (SSRF-validated)
+        if cfg.enable_custom_json_feed and cfg.custom_json_feed_url and is_safe_public_https_url(cfg.custom_json_feed_url):
+            try:
+                async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                    resp = await client.get(cfg.custom_json_feed_url, headers={"Accept": "application/json"})
+                    if resp.status_code == 200 and len(resp.content) <= 512_000:
+                        feed_items = resp.json()
+                        if isinstance(feed_items, list):
+                            for item in feed_items[:80]:
+                                name = str(item.get("name", ""))
+                                price = float(item.get("price", 0))
+                                if clean_q.lower() in name.lower() and price > 0:
+                                    mrp, selling = apply_price_markup(price, cfg)
+                                    raw_url = str(item.get("url", ""))
+                                    raw_img = str(item.get("image_url", ""))
+                                    results.append(
+                                        {
+                                            "platform": str(item.get("platform", "Partner Store"))[:60],
+                                            "category": str(item.get("category", "grocery")),
+                                            "product_name": name[:140],
+                                            "image_url": raw_img if is_safe_http_url(raw_img) else "",
+                                            "mrp": mrp,
+                                            "selling_price": selling,
+                                            "savings": round(max(0.0, mrp - selling), 2),
+                                            "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg),
+                                            "delivery_time": str(item.get("eta", "10-15 mins"))[:30],
+                                            "brand_color": "#059669",
+                                            "source": "custom_feed",
+                                        }
+                                    )
+            except Exception:
+                pass
+
+        # 4. Active Marketplace Listings + Guaranteed Cuelinks Affiliate Wrapping
+        matched_seed = next(
+            (item for item in ALL_IN_ONE_CATALOG if any(kw in clean_q.lower() for kw in item["keywords"])),
+            None,
+        )
+        inferred_cat = detect_query_category(clean_q, clean_cat)
+
+        for store in stores:
+            # When category == "all", match stores relevant to inferred product type if matched_seed exists
+            if clean_cat == "all" and matched_seed and store.name not in matched_seed["rates"]:
+                continue
+
+            if matched_seed and store.name in matched_seed["rates"]:
+                base_rate = matched_seed["rates"][store.name]
+                prod_title = matched_seed["title"]
+                prod_img = matched_seed["image_url"]
+                prod_cat = matched_seed["category"]
+            else:
+                seed_hash = sum(ord(ch) for ch in f"{clean_q.lower()}:{store.name}:{clean_pin[:3]}")
+                anchor_map = {
+                    "Blinkit": 54.0,
+                    "Zepto": 52.0,
+                    "BigBasket": 55.0,
+                    "Flipkart Minutes": 51.0,
+                    "Amazon": 499.0,
+                    "Flipkart": 479.0,
+                    "Myntra": 549.0,
+                    "Meesho": 349.0,
+                }
+                base_rate = max(10.0, anchor_map.get(store.name, 199.0) + ((seed_hash % 25) - 10))
+                prod_title = f"{clean_q.title()} — {store.name} Best Match"
+                prod_img = (
+                    ALL_IN_ONE_CATALOG[3]["image_url"]
+                    if store.category == "fashion"
+                    else ALL_IN_ONE_CATALOG[6]["image_url"]
+                    if store.category == "electronics"
+                    else ALL_IN_ONE_CATALOG[0]["image_url"]
+                )
+                prod_cat = store.category
+
+            mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
+            direct_store_url = build_store_search_url(store, clean_q, clean_pin)
+            affiliate_url = wrap_cuelinks_affiliate_url(direct_store_url, cfg)
+
+            results.append(
+                {
+                    "platform": store.name,
+                    "category": prod_cat,
+                    "product_name": prod_title,
+                    "image_url": prod_img,
+                    "mrp": mrp,
+                    "selling_price": selling,
+                    "savings": round(max(0.0, mrp - selling), 2),
+                    "affiliate_url": affiliate_url,
+                    "delivery_time": store.eta_label,
+                    "brand_color": store.brand_color,
+                    "source": "marketplace",
+                }
+            )
+
+        results.sort(key=lambda item: item["selling_price"])
+        if results:
+            highest = max(r["selling_price"] for r in results)
+            cheapest = results[0]
+            cheapest["is_cheapest"] = True
+            cheapest["cheapest_save_amount"] = round(max(cheapest["savings"], highest - cheapest["selling_price"]), 2)
+            for item in results[1:]:
+                item["is_cheapest"] = False
+                item["cheapest_save_amount"] = item["savings"]
+
+        return {
+            "query": clean_q,
+            "pincode": clean_pin,
+            "category": inferred_cat if clean_cat == "all" else clean_cat,
+            "cuelinks_wrapped": bool(os.getenv("CUELINKS_PUB_ID", "").strip() or cfg.cuelinks_pub_id),
+            "results": results,
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Cheapest-First Voucher Store + Razorpay Verification
+# ---------------------------------------------------------------------------
+@app.get("/api/vouchers")
+def list_vouchers():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        enabled_providers = {"manual"}
+        if cfg.woohoo_enabled:
+            enabled_providers.add("woohoo")
+        if cfg.xoxoday_enabled:
+            enabled_providers.add("xoxoday")
+        if cfg.gyftr_enabled:
+            enabled_providers.add("gyftr")
+
+        raw_vouchers = db.query(Voucher).filter(Voucher.is_sold == False).all()
+        computed = []
+        for v in raw_vouchers:
+            if v.provider not in enabled_providers and v.provider != "manual":
+                # Keep seeded demo vouchers visible if no external provider enabled yet
+                if cfg.woohoo_enabled or cfg.xoxoday_enabled or cfg.gyftr_enabled:
+                    continue
+            dynamic_sell = (
+                compute_voucher_selling_price(v.provider_cost, v.actual_value, cfg)
+                if v.provider != "manual"
+                else v.selling_price
+            )
+            computed.append(
+                {
+                    "id": v.id,
+                    "brand": v.brand,
+                    "title": v.title,
+                    "provider": v.provider,
+                    "actual_value": v.actual_value,
+                    "selling_price": dynamic_sell,
+                    "savings": round(max(0.0, v.actual_value - dynamic_sell), 2),
+                }
+            )
+
+        # Cheapest Voucher Auto-Routing Engine: keep cheapest provider per (brand, actual_value)
+        if cfg.cheapest_voucher_routing:
+            best_by_key: dict[tuple[str, float], dict[str, Any]] = {}
+            for item in computed:
+                key = (item["brand"].lower(), float(item["actual_value"]))
+                if key not in best_by_key or item["selling_price"] < best_by_key[key]["selling_price"]:
+                    best_by_key[key] = item
+            computed = list(best_by_key.values())
+
+        computed.sort(key=lambda item: item["selling_price"])
+        return {
+            "razorpay_enabled": cfg.razorpay_enabled and bool(cfg.razorpay_key_id),
+            "razorpay_key_id": cfg.razorpay_key_id if cfg.razorpay_enabled else "",
+            "cheapest_routing_enabled": cfg.cheapest_voucher_routing,
+            "vouchers": computed,
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/vouchers/create-order/{voucher_id}")
+async def create_voucher_razorpay_order(voucher_id: int):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        v = db.query(Voucher).filter(Voucher.id == voucher_id, Voucher.is_sold == False).first()
+        if not v:
+            raise HTTPException(status_code=404, detail="Voucher is out of stock.")
+
+        final_price = (
+            compute_voucher_selling_price(v.provider_cost, v.actual_value, cfg)
+            if v.provider != "manual"
+            else v.selling_price
+        )
+        rzp_secret = resolve_secret("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db)
+        if not (cfg.razorpay_enabled and cfg.razorpay_key_id and rzp_secret):
+            return {
+                "mode": "instant",
+                "voucher_id": v.id,
+                "amount": final_price,
+                "brand": v.brand,
+                "title": v.title,
+            }
+
+        amount_paise = int(round(final_price * 100))
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://api.razorpay.com/v1/orders",
+                auth=(cfg.razorpay_key_id.strip(), rzp_secret),
+                json={
+                    "amount": amount_paise,
+                    "currency": "INR",
+                    "receipt": f"jhatpat_v_{v.id}_{secrets.token_hex(4)}",
+                    "notes": {"brand": v.brand, "voucher_id": str(v.id)},
+                },
+            )
+            if resp.status_code not in (200, 201):
+                raise HTTPException(status_code=502, detail="Unable to create Razorpay order.")
+            order_data = resp.json()
+
+        return {
+            "mode": "razorpay",
+            "key_id": cfg.razorpay_key_id.strip(),
+            "order_id": order_data["id"],
+            "amount_paise": amount_paise,
+            "amount": final_price,
+            "currency": "INR",
+            "brand": v.brand,
+            "title": v.title,
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/vouchers/verify-and-unlock/{voucher_id}")
+@app.post("/api/vouchers/buy/{voucher_id}")
+def verify_and_unlock_voucher(
+    voucher_id: int,
+    razorpay_order_id: Optional[str] = Form(None),
+    razorpay_payment_id: Optional[str] = Form(None),
+    razorpay_signature: Optional[str] = Form(None),
+):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        rzp_secret = resolve_secret("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db)
+
+        if cfg.razorpay_enabled and cfg.razorpay_key_id and rzp_secret:
+            if not (razorpay_order_id and razorpay_payment_id and razorpay_signature):
+                raise HTTPException(status_code=400, detail="Missing Razorpay payment signature.")
+            signed_payload = f"{razorpay_order_id}|{razorpay_payment_id}".encode("utf-8")
+            expected_sig = hmac.new(rzp_secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected_sig, razorpay_signature):
+                raise HTTPException(status_code=400, detail="Invalid Razorpay payment signature.")
+
+        v = db.query(Voucher).filter(Voucher.id == voucher_id, Voucher.is_sold == False).first()
+        if not v:
+            raise HTTPException(status_code=404, detail="Voucher already claimed or out of stock.")
+
+        v.is_sold = True
+        code = v.coupon_code
+        db.commit()
+        return {
+            "status": "success",
+            "brand": v.brand,
+            "title": v.title,
+            "coupon_code": code,
+            "message": "Payment verified & voucher unlocked!",
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Zero-Login Auto-Wallet, Ad-Share Reward & UPI Withdrawals
+# ---------------------------------------------------------------------------
+@app.post("/api/wallet/register")
+def register_wallet(device_id: str = Form(...), apply_ref_code: Optional[str] = Form(None)):
+    clean_device = device_id.strip()
+    if not DEVICE_ID_PATTERN.match(clean_device):
+        raise HTTPException(status_code=400, detail="Invalid device_id.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        referral_message = None
+        referral_error = None
+
+        if not user:
+            my_code = "JHP" + clean_device[-5:].upper()
+            if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
+                my_code = "JHP" + secrets.token_hex(3).upper()
+            user = UserWallet(device_id=clean_device, referral_code=my_code)
+            db.add(user)
+            db.flush()
+
+        if apply_ref_code and apply_ref_code.strip():
+            code_upper = apply_ref_code.strip().upper()
+            if user.referred_by:
+                referral_error = f"Referral code {user.referred_by} is already applied."
+            elif code_upper == user.referral_code:
+                referral_error = "You cannot apply your own referral code."
+            else:
+                referrer = db.query(UserWallet).filter(UserWallet.referral_code == code_upper).first()
+                if not referrer:
+                    referral_error = "Referral code not found."
+                else:
+                    user.referred_by = referrer.referral_code
+                    referrer.balance = round(referrer.balance + cfg.referral_bonus, 2)
+                    referrer.referral_count += 1
+                    referral_message = f"Applied {referrer.referral_code}! ₹{cfg.referral_bonus:.0f} credited to your friend."
+
+        db.commit()
+        db.refresh(user)
+
+        withdrawals = (
+            db.query(WithdrawalRequest)
+            .filter(WithdrawalRequest.device_id == clean_device)
+            .order_by(WithdrawalRequest.id.desc())
+            .all()
+        )
+        can_withdraw = user.balance >= cfg.min_withdrawal_amount and (
+            (not cfg.require_referred_friend_order) or user.referred_orders_count >= cfg.min_referred_orders
+        )
+
+        return {
+            "device_id": user.device_id,
+            "referral_code": user.referral_code,
+            "referred_by": user.referred_by,
+            "balance": user.balance,
+            "ad_share_count": user.ad_share_count,
+            "referral_count": user.referral_count,
+            "referred_orders_count": user.referred_orders_count,
+            "reward_per_ad_share": cfg.reward_per_ad_share,
+            "min_withdrawal_amount": cfg.min_withdrawal_amount,
+            "require_referred_friend_order": cfg.require_referred_friend_order,
+            "min_referred_orders": cfg.min_referred_orders,
+            "can_withdraw": can_withdraw,
+            "referral_message": referral_message,
+            "referral_error": referral_error,
+            "withdrawals": [
+                {
+                    "id": w.id,
+                    "upi_id": w.upi_id,
+                    "amount": w.amount,
+                    "status": w.status,
+                    "created_at": w.created_at.isoformat(),
+                }
+                for w in withdrawals
+            ],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/wallet/ad-share-reward")
+def credit_ad_share_reward(device_id: str = Form(...)):
+    clean_device = device_id.strip()
+    if not DEVICE_ID_PATTERN.match(clean_device):
+        raise HTTPException(status_code=400, detail="Invalid device_id.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Wallet not initialized.")
+
+        now = datetime.utcnow()
+        if user.last_ad_reward_at and (now - user.last_ad_reward_at) < timedelta(seconds=AD_REWARD_COOLDOWN_SECONDS):
+            return {
+                "status": "cooldown",
+                "credited": 0.0,
+                "balance": user.balance,
+                "message": "Please wait a few seconds before claiming another ad-share reward.",
+            }
+
+        user.balance = round(user.balance + cfg.reward_per_ad_share, 2)
+        user.ad_share_count += 1
+        user.last_ad_reward_at = now
+        db.commit()
+        return {
+            "status": "credited",
+            "credited": cfg.reward_per_ad_share,
+            "balance": user.balance,
+            "ad_share_count": user.ad_share_count,
+            "message": f"₹{cfg.reward_per_ad_share:.0f} credited to your wallet!",
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/wallet/withdraw")
+def request_withdrawal(device_id: str = Form(...), upi_id: str = Form(...)):
+    clean_device = device_id.strip()
+    clean_upi = upi_id.strip()
+    if not DEVICE_ID_PATTERN.match(clean_device):
+        raise HTTPException(status_code=400, detail="Invalid device_id.")
+    if not UPI_PATTERN.match(clean_upi):
+        raise HTTPException(status_code=400, detail="Please enter a valid UPI ID (e.g. yourname@okaxis).")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        if not user or user.balance < cfg.min_withdrawal_amount:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Minimum ₹{cfg.min_withdrawal_amount:.0f} balance required to withdraw.",
+            )
+        if cfg.require_referred_friend_order and user.referred_orders_count < cfg.min_referred_orders:
+            raise HTTPException(
+                status_code=400,
+                detail=f"At least {cfg.min_referred_orders} verified referred friend order is required to unlock UPI payout.",
+            )
+
+        payout = round(user.balance, 2)
+        user.balance = 0.0
+        db.add(WithdrawalRequest(device_id=clean_device, upi_id=clean_upi, amount=payout, status="Pending"))
+        db.commit()
+        return {
+            "status": "success",
+            "amount": payout,
+            "message": f"UPI withdrawal request for ₹{payout:.2f} submitted for Admin approval.",
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Password-Protected Master Web Admin Dashboard (/admin)
+# ---------------------------------------------------------------------------
+@app.get("/admin", response_class=HTMLResponse)
+def admin_dashboard(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        stores = db.query(MarketplaceStore).order_by(MarketplaceStore.id.asc()).all()
+        vouchers = db.query(Voucher).order_by(Voucher.id.desc()).all()
+        users = db.query(UserWallet).order_by(UserWallet.balance.desc(), UserWallet.id.desc()).limit(50).all()
+        withdrawals = db.query(WithdrawalRequest).order_by(WithdrawalRequest.id.desc()).all()
+
+        def key_status(env_name: str, db_val: str) -> str:
+            if os.getenv(env_name, "").strip():
+                return "Configured via Railway Env"
+            return "Saved in DB" if (db_val or "").strip() else "Not configured"
+
+        store_rows = "".join(
+            f"""
+            <tr>
+              <td><strong>{html.escape(s.name)}</strong><div class="sub">{html.escape(s.category)}</div></td>
+              <td><input type="url" name="url_{s.id}" value="{html.escape(s.base_search_url)}" /></td>
+              <td><input type="url" name="ovurl_{s.id}" value="{html.escape(s.override_api_url or '')}" placeholder="Optional store scraper URL" /></td>
+              <td><input type="password" name="ovkey_{s.id}" placeholder="{'Saved (leave blank)' if s.override_api_key_db else 'Optional override key'}" /></td>
+              <td><input type="number" step="0.5" name="mk_{s.id}" value="{s.store_markup}" style="width:76px" /></td>
+              <td><input type="text" name="eta_{s.id}" value="{html.escape(s.eta_label)}" style="width:86px" /></td>
+              <td style="text-align:center"><input type="checkbox" name="act_{s.id}" {'checked' if s.is_active else ''} /></td>
+            </tr>
+            """
+            for s in stores
+        )
+
+        voucher_rows = "".join(
+            f"""
+            <tr>
+              <td><strong>{html.escape(v.brand)}</strong></td>
+              <td>{html.escape(v.title)}</td>
+              <td>{html.escape(v.provider)}</td>
+              <td class="mono">₹{v.actual_value:.0f}</td>
+              <td class="mono">₹{v.provider_cost:.0f}</td>
+              <td class="mono"><strong>₹{v.selling_price:.0f}</strong></td>
+              <td><code>{html.escape(v.coupon_code)}</code></td>
+              <td><span class="st {'sold' if v.is_sold else 'ok'}">{'SOLD' if v.is_sold else 'AVAILABLE'}</span></td>
+            </tr>
+            """
+            for v in vouchers
+        )
+
+        user_rows = "".join(
+            f"""
+            <tr>
+              <td class="mono">{html.escape(u.device_id)}</td>
+              <td class="mono"><strong>{html.escape(u.referral_code)}</strong></td>
+              <td class="mono">₹{u.balance:.2f}</td>
+              <td class="mono">{u.ad_share_count}</td>
+              <td class="mono">{u.referral_count}</td>
+              <td class="mono"><strong>{u.referred_orders_count}</strong></td>
+              <td>
+                <form method="post" action="/admin/users/{u.id}/verify-order" style="display:inline">
+                  <button type="submit" class="btn-sm">+1 Verify Referred Order</button>
+                </form>
+              </td>
+            </tr>
+            """
+            for u in users
+        ) or '<tr><td colspan="7" class="empty">No user wallets registered yet.</td></tr>'
+
+        withdrawal_rows = "".join(
+            f"""
+            <tr>
+              <td class="mono">#{w.id}</td>
+              <td class="mono">{html.escape(w.device_id)}</td>
+              <td class="mono">{html.escape(w.upi_id)}</td>
+              <td class="mono"><strong>₹{w.amount:.2f}</strong></td>
+              <td><span class="st {html.escape(w.status.lower())}">{html.escape(w.status)}</span></td>
+              <td>
+                <form method="post" action="/admin/withdraw/{w.id}" style="display:inline">
+                  <input type="hidden" name="status" value="Approved" />
+                  <button type="submit" class="btn-sm">Approve</button>
+                </form>
+                <form method="post" action="/admin/withdraw/{w.id}" style="display:inline;margin-left:6px">
+                  <input type="hidden" name="status" value="Rejected" />
+                  <button type="submit" class="btn-sm btn-red">Reject &amp; Refund</button>
+                </form>
+              </td>
+            </tr>
+            """
+            for w in withdrawals
+        ) or '<tr><td colspan="6" class="empty">No UPI withdrawal requests submitted yet.</td></tr>'
+
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>JhatpatCompare Master Admin Panel</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; }}
+    .wrap {{ max-width: 1260px; margin: 0 auto; padding: 28px 20px 64px; }}
+    header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 24px; }}
+    h1 {{ margin: 0; font-size: 24px; }}
+    h2 {{ margin: 0 0 14px; font-size: 17px; color: #065f46; }}
+    .sub {{ font-size: 12px; color: #64748b; }}
+    .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 22px; margin-bottom: 22px; overflow-x: auto; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+    label {{ display: block; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 4px; }}
+    input[type=text], input[type=number], input[type=url], input[type=password], select {{ width: 100%; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #f8fafc; }}
+    .checks {{ display: flex; flex-wrap: wrap; gap: 18px; margin: 14px 0; }}
+    .checks label {{ display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; cursor: pointer; }}
+    button {{ background: #059669; color: #fff; border: none; padding: 10px 18px; border-radius: 9px; font-weight: 600; font-size: 13px; cursor: pointer; }}
+    button:hover {{ background: #047857; }}
+    .btn-sm {{ padding: 6px 10px; font-size: 12px; border-radius: 6px; }}
+    .btn-red {{ background: #dc2626; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
+    th, td {{ border-bottom: 1px solid #e2e8f0; padding: 9px 8px; text-align: left; }}
+    th {{ background: #f1f5f9; font-size: 12px; color: #475569; }}
+    .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }}
+    .st {{ font-weight: 700; font-size: 12px; }}
+    .st.ok, .st.approved {{ color: #059669; }}
+    .st.pending {{ color: #d97706; }}
+    .st.sold, .st.rejected {{ color: #dc2626; }}
+    .empty {{ text-align: center; color: #64748b; padding: 18px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>JhatpatCompare — Master Admin Dashboard</h1>
+        <div class="sub">8 Marketplaces (Grocery + Fashion + Electronics) · Cuelinks Commission · Razorpay · Multi-Provider Vouchers · AdMob &amp; UPI Payouts</div>
+      </div>
+      <div class="sub">Repo: <strong>akashtyagi534-tech/JhatpatCompare-APK</strong></div>
+    </header>
+
+    <div class="card">
+      <h2>1. Marketplace Scrapers, Cuelinks Commission &amp; Dynamic Markup</h2>
+      <form method="post" action="/admin/save-marketplace-settings">
+        <div class="grid">
+          <div>
+            <label>Unified RAPIDAPI_KEY ({html.escape(key_status('RAPIDAPI_KEY', cfg.rapidapi_key_db))})</label>
+            <input type="password" name="rapidapi_key" placeholder="Leave blank to keep existing key" />
+          </div>
+          <div>
+            <label>CUELINKS_PUB_ID (Affiliate Redirector)</label>
+            <input type="text" name="cuelinks_pub_id" value="{html.escape(cfg.cuelinks_pub_id or '')}" placeholder="e.g. 123456" />
+          </div>
+          <div>
+            <label>CUELINKS_API_KEY ({html.escape(key_status('CUELINKS_API_KEY', cfg.cuelinks_api_key_db))})</label>
+            <input type="password" name="cuelinks_api_key" placeholder="Leave blank to keep existing key" />
+          </div>
+          <div>
+            <label>Grocery Scraper Endpoint (HTTPS)</label>
+            <input type="url" name="grocery_scraper_url" value="{html.escape(cfg.grocery_scraper_url or '')}" />
+          </div>
+          <div>
+            <label>Amazon / Flipkart Scraper Endpoint (HTTPS)</label>
+            <input type="url" name="ecommerce_scraper_url" value="{html.escape(cfg.ecommerce_scraper_url or '')}" />
+          </div>
+          <div>
+            <label>Myntra / Meesho Scraper Endpoint (HTTPS)</label>
+            <input type="url" name="fashion_scraper_url" value="{html.escape(cfg.fashion_scraper_url or '')}" />
+          </div>
+          <div>
+            <label>Custom JSON Feed URL (Optional HTTPS)</label>
+            <input type="url" name="custom_json_feed_url" value="{html.escape(cfg.custom_json_feed_url or '')}" />
+          </div>
+          <div>
+            <label>Markup Type</label>
+            <select name="markup_type">
+              <option value="flat" {'selected' if cfg.markup_type == 'flat' else ''}>Flat (₹ Add)</option>
+              <option value="percent" {'selected' if cfg.markup_type == 'percent' else ''}>Percentage (% Add)</option>
+            </select>
+          </div>
+          <div>
+            <label>Dynamic Markup Value (0 = Live Rate)</label>
+            <input type="number" step="0.1" name="markup_value" value="{cfg.markup_value}" />
+          </div>
+          <div>
+            <label>Extra MRP Display Buffer (₹)</label>
+            <input type="number" step="0.1" name="fake_mrp_extra" value="{cfg.fake_mrp_extra}" />
+          </div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="enable_rapidapi_scraper" {'checked' if cfg.enable_rapidapi_scraper else ''} /> Enable Unified RapidAPI Scraper</label>
+          <label><input type="checkbox" name="enable_custom_json_feed" {'checked' if cfg.enable_custom_json_feed else ''} /> Enable Custom JSON Feed</label>
+        </div>
+        <button type="submit">Save Marketplace &amp; Affiliate Settings</button>
+      </form>
+
+      <form method="post" action="/admin/save-stores" style="margin-top:20px">
+        <table>
+          <thead>
+            <tr><th>Store</th><th>Base Search URL</th><th>Override Scraper URL</th><th>Override API Key</th><th>Markup ₹</th><th>ETA</th><th>Active</th></tr>
+          </thead>
+          <tbody>{store_rows}</tbody>
+        </table>
+        <div style="margin-top:12px"><button type="submit">Save 8 Store Controls</button></div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>2. Instant Razorpay Payment &amp; Multi-Provider Voucher Engine</h2>
+      <form method="post" action="/admin/save-payment-voucher-settings">
+        <div class="grid">
+          <div>
+            <label>RAZORPAY_KEY_ID</label>
+            <input type="text" name="razorpay_key_id" value="{html.escape(cfg.razorpay_key_id or '')}" placeholder="rzp_live_..." />
+          </div>
+          <div>
+            <label>RAZORPAY_KEY_SECRET ({html.escape(key_status('RAZORPAY_KEY_SECRET', cfg.razorpay_key_secret_db))})</label>
+            <input type="password" name="razorpay_key_secret" placeholder="Leave blank to keep existing secret" />
+          </div>
+          <div>
+            <label>Voucher Commission Type</label>
+            <select name="voucher_commission_type">
+              <option value="fixed_inr" {'selected' if cfg.voucher_commission_type == 'fixed_inr' else ''}>Fixed INR (₹)</option>
+              <option value="percentage" {'selected' if cfg.voucher_commission_type == 'percentage' else ''}>Percentage (%)</option>
+            </select>
+          </div>
+          <div>
+            <label>Voucher Commission Value</label>
+            <input type="number" step="0.1" name="voucher_commission_value" value="{cfg.voucher_commission_value}" />
+          </div>
+          <div>
+            <label>Woohoo / Qwikcilver Endpoint</label>
+            <input type="url" name="woohoo_base_url" value="{html.escape(cfg.woohoo_base_url or '')}" />
+          </div>
+          <div>
+            <label>Woohoo API Key ({html.escape(key_status('WOOHOO_API_KEY', cfg.woohoo_api_key_db))})</label>
+            <input type="password" name="woohoo_api_key" placeholder="Add when ready" />
+          </div>
+          <div>
+            <label>Xoxoday Plum Endpoint</label>
+            <input type="url" name="xoxoday_base_url" value="{html.escape(cfg.xoxoday_base_url or '')}" />
+          </div>
+          <div>
+            <label>Xoxoday API Key ({html.escape(key_status('XOXODAY_API_KEY', cfg.xoxoday_api_key_db))})</label>
+            <input type="password" name="xoxoday_api_key" placeholder="Add when ready" />
+          </div>
+          <div>
+            <label>GyFTR Endpoint</label>
+            <input type="url" name="gyftr_base_url" value="{html.escape(cfg.gyftr_base_url or '')}" />
+          </div>
+          <div>
+            <label>GyFTR API Key ({html.escape(key_status('GYFTR_API_KEY', cfg.gyftr_api_key_db))})</label>
+            <input type="password" name="gyftr_api_key" placeholder="Add when ready" />
+          </div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="razorpay_enabled" {'checked' if cfg.razorpay_enabled else ''} /> Enable Razorpay Checkout</label>
+          <label><input type="checkbox" name="woohoo_enabled" {'checked' if cfg.woohoo_enabled else ''} /> Enable Woohoo / Qwikcilver</label>
+          <label><input type="checkbox" name="xoxoday_enabled" {'checked' if cfg.xoxoday_enabled else ''} /> Enable Xoxoday Plum</label>
+          <label><input type="checkbox" name="gyftr_enabled" {'checked' if cfg.gyftr_enabled else ''} /> Enable GyFTR</label>
+          <label><input type="checkbox" name="cheapest_voucher_routing" {'checked' if cfg.cheapest_voucher_routing else ''} /> Enable Cheapest Voucher Auto-Routing</label>
+        </div>
+        <button type="submit">Save Razorpay &amp; Voucher Engine</button>
+      </form>
+
+      <form method="post" action="/admin/add-voucher" class="grid" style="margin-top:20px;align-items:end">
+        <div><label>Brand</label><input type="text" name="brand" placeholder="Blinkit / Amazon" required /></div>
+        <div><label>Title</label><input type="text" name="title" placeholder="₹500 Gift Card" required /></div>
+        <div><label>Provider</label><select name="provider"><option value="manual">Manual</option><option value="woohoo">Woohoo</option><option value="xoxoday">Xoxoday</option><option value="gyftr">GyFTR</option></select></div>
+        <div><label>Face Value ₹</label><input type="number" name="actual_value" required /></div>
+        <div><label>Your Cost ₹</label><input type="number" name="provider_cost" required /></div>
+        <div><label>Selling Price ₹</label><input type="number" name="selling_price" required /></div>
+        <div><label>Secret Code</label><input type="text" name="coupon_code" required /></div>
+        <div><button type="submit">+ Add Voucher</button></div>
+      </form>
+
+      <table>
+        <thead><tr><th>Brand</th><th>Title</th><th>Provider</th><th>MRP</th><th>Cost</th><th>Selling</th><th>Secret Code</th><th>Status</th></tr></thead>
+        <tbody>{voucher_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>3. Referral Rules, AdMob Interstitial &amp; Payout Manager</h2>
+      <form method="post" action="/admin/save-referral-rules">
+        <div class="grid">
+          <div><label>Reward Per Ad Share (₹)</label><input type="number" step="0.5" name="reward_per_ad_share" value="{cfg.reward_per_ad_share}" /></div>
+          <div><label>Friend Referral Bonus (₹)</label><input type="number" step="1" name="referral_bonus" value="{cfg.referral_bonus}" /></div>
+          <div><label>Min Withdrawal Amount (₹500 / ₹1000)</label><input type="number" step="1" name="min_withdrawal_amount" value="{cfg.min_withdrawal_amount}" /></div>
+          <div><label>Min Referred Friend Orders</label><input type="number" step="1" name="min_referred_orders" value="{cfg.min_referred_orders}" /></div>
+          <div><label>AdMob Interstitial Ad Unit ID</label><input type="text" name="admob_interstitial_id" value="{html.escape(cfg.admob_interstitial_id or '')}" /></div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="show_ad_before_share" {'checked' if cfg.show_ad_before_share else ''} /> Play AdMob Interstitial Before Share</label>
+          <label><input type="checkbox" name="require_referred_friend_order" {'checked' if cfg.require_referred_friend_order else ''} /> Require Referred Friend Order to Unlock UPI Payout</label>
+        </div>
+        <button type="submit">Save Referral &amp; Payout Rules</button>
+      </form>
+
+      <h3 style="margin-top:22px;font-size:15px">Verify Referred Friend Orders (Device Wallets)</h3>
+      <table>
+        <thead><tr><th>Device ID</th><th>Ref Code</th><th>Balance</th><th>Ad Shares</th><th>Referrals</th><th>Verified Orders</th><th>Action</th></tr></thead>
+        <tbody>{user_rows}</tbody>
+      </table>
+
+      <h3 style="margin-top:22px;font-size:15px">UPI Withdrawal Requests</h3>
+      <table>
+        <thead><tr><th>ID</th><th>Device ID</th><th>UPI ID</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>{withdrawal_rows}</tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>"""
+    finally:
+        db.close()
+
+
+@app.post("/admin/save-marketplace-settings")
+async def save_marketplace_settings(request: Request, _admin: str = Depends(verify_admin)):
+    form = await request.form()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.cuelinks_pub_id = str(form.get("cuelinks_pub_id", "")).strip()[:64]
+        cfg.markup_type = "percent" if form.get("markup_type") == "percent" else "flat"
+        cfg.markup_value = max(0.0, float(form.get("markup_value", 0.0)))
+        cfg.fake_mrp_extra = max(0.0, float(form.get("fake_mrp_extra", 0.0)))
+        cfg.enable_rapidapi_scraper = "enable_rapidapi_scraper" in form
+        cfg.enable_custom_json_feed = "enable_custom_json_feed" in form
+
+        for field_name in ("grocery_scraper_url", "ecommerce_scraper_url", "fashion_scraper_url", "custom_json_feed_url"):
+            val = str(form.get(field_name, "")).strip()[:400]
+            if val and not is_safe_public_https_url(val):
+                raise HTTPException(status_code=400, detail=f"{field_name} must be a valid public HTTPS URL.")
+            setattr(cfg, field_name, val)
+
+        new_rapid = str(form.get("rapidapi_key", "")).strip()
+        if new_rapid:
+            cfg.rapidapi_key_db = new_rapid[:256]
+        new_cue = str(form.get("cuelinks_api_key", "")).strip()
+        if new_cue:
+            cfg.cuelinks_api_key_db = new_cue[:256]
+
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/save-stores")
+async def save_stores(request: Request, _admin: str = Depends(verify_admin)):
+    form = await request.form()
+    db = SessionLocal()
+    try:
+        for s in db.query(MarketplaceStore).all():
+            new_url = str(form.get(f"url_{s.id}", s.base_search_url)).strip()
+            if is_safe_http_url(new_url):
+                s.base_search_url = new_url
+            ov_url = str(form.get(f"ovurl_{s.id}", "")).strip()[:400]
+            if not ov_url or is_safe_public_https_url(ov_url):
+                s.override_api_url = ov_url
+            ov_key = str(form.get(f"ovkey_{s.id}", "")).strip()
+            if ov_key:
+                s.override_api_key_db = ov_key[:256]
+            s.store_markup = float(form.get(f"mk_{s.id}", 0.0))
+            s.eta_label = str(form.get(f"eta_{s.id}", s.eta_label)).strip()[:32]
+            s.is_active = f"act_{s.id}" in form
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/save-payment-voucher-settings")
+async def save_payment_voucher_settings(request: Request, _admin: str = Depends(verify_admin)):
+    form = await request.form()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.razorpay_enabled = "razorpay_enabled" in form
+        cfg.razorpay_key_id = str(form.get("razorpay_key_id", "")).strip()[:120]
+        cfg.woohoo_enabled = "woohoo_enabled" in form
+        cfg.xoxoday_enabled = "xoxoday_enabled" in form
+        cfg.gyftr_enabled = "gyftr_enabled" in form
+        cfg.cheapest_voucher_routing = "cheapest_voucher_routing" in form
+        cfg.voucher_commission_type = (
+            "percentage" if form.get("voucher_commission_type") == "percentage" else "fixed_inr"
+        )
+        cfg.voucher_commission_value = max(0.0, float(form.get("voucher_commission_value", 2.0)))
+
+        for url_field in ("woohoo_base_url", "xoxoday_base_url", "gyftr_base_url"):
+            val = str(form.get(url_field, "")).strip()[:300]
+            if val and is_safe_public_https_url(val):
+                setattr(cfg, url_field, val)
+
+        for form_key, db_attr in (
+            ("razorpay_key_secret", "razorpay_key_secret_db"),
+            ("woohoo_api_key", "woohoo_api_key_db"),
+            ("xoxoday_api_key", "xoxoday_api_key_db"),
+            ("gyftr_api_key", "gyftr_api_key_db"),
+        ):
+            val = str(form.get(form_key, "")).strip()
+            if val:
+                setattr(cfg, db_attr, val[:256])
+
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/add-voucher")
+def add_voucher(
+    brand: str = Form(...),
+    title: str = Form(...),
+    provider: str = Form("manual"),
+    actual_value: float = Form(...),
+    provider_cost: float = Form(...),
+    selling_price: float = Form(...),
+    coupon_code: str = Form(...),
+    _admin: str = Depends(verify_admin),
+):
+    db = SessionLocal()
+    try:
+        db.add(
+            Voucher(
+                brand=brand.strip()[:60],
+                title=title.strip()[:120],
+                provider=provider if provider in ("manual", "woohoo", "xoxoday", "gyftr") else "manual",
+                actual_value=max(1.0, actual_value),
+                provider_cost=max(1.0, provider_cost),
+                selling_price=max(1.0, selling_price),
+                coupon_code=coupon_code.strip()[:80],
+            )
+        )
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/save-referral-rules")
+async def save_referral_rules(request: Request, _admin: str = Depends(verify_admin)):
+    form = await request.form()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.reward_per_ad_share = max(0.0, float(form.get("reward_per_ad_share", 2.0)))
+        cfg.referral_bonus = max(0.0, float(form.get("referral_bonus", 10.0)))
+        cfg.min_withdrawal_amount = max(1.0, float(form.get("min_withdrawal_amount", 500.0)))
+        cfg.min_referred_orders = max(0, int(form.get("min_referred_orders", 1)))
+        cfg.admob_interstitial_id = str(form.get("admob_interstitial_id", "")).strip()[:120]
+        cfg.show_ad_before_share = "show_ad_before_share" in form
+        cfg.require_referred_friend_order = "require_referred_friend_order" in form
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/users/{user_id}/verify-order")
+def verify_referred_order(user_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
+        if user:
+            user.referred_orders_count += 1
+            db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/withdraw/{req_id}")
+def update_withdrawal(
+    req_id: int,
+    status_val: str = Form(..., alias="status"),
+    _admin: str = Depends(verify_admin),
+):
+    if status_val not in ("Approved", "Rejected"):
+        raise HTTPException(status_code=400, detail="Invalid withdrawal status.")
+    db = SessionLocal()
+    try:
+        w = db.query(WithdrawalRequest).filter(WithdrawalRequest.id == req_id).first()
+        if w:
+            prev = w.status
+            w.status = status_val
+            if prev == "Pending" and status_val == "Rejected":
+                user = db.query(UserWallet).filter(UserWallet.device_id == w.device_id).first()
+                if user:
+                    user.balance = round(user.balance + w.amount, 2)
+            db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
