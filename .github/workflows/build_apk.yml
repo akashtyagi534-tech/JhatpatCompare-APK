@@ -1,0 +1,64 @@
+name: Build JhatpatCompare Release APK
+
+# Target Repository: https://github.com/akashtyagi534-tech/JhatpatCompare-APK
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Railway Backend URL (overrides RAILWAY_API_URL repository variable)'
+        required: false
+        default: ''
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout JhatpatCompare-APK Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Initialize Android Project & Preserve JhatpatCompare Manifest
+        working-directory: ./flutter_app
+        run: |
+          cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
+          flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
+          cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+      - name: Install Dependencies & Generate 3D App Launcher Icons
+        working-directory: ./flutter_app
+        run: |
+          flutter pub get
+          dart run flutter_launcher_icons
+
+      - name: Build Release APK with Dynamic Railway Backend Domain
+        working-directory: ./flutter_app
+        env:
+          INPUT_URL: ${{ github.event.inputs.api_base_url }}
+          VAR_URL: ${{ vars.RAILWAY_API_URL }}
+          SECRET_URL: ${{ secrets.RAILWAY_API_URL }}
+        run: |
+          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://your-app-name.up.railway.app}}}"
+          TARGET_URL="${TARGET_URL%/}"
+          echo "Building JhatpatCompare APK for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --dart-define=API_BASE_URL="${TARGET_URL}"
+
+      - name: Upload JhatpatCompare Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JhatpatCompare-Release-APK
+          path: flutter_app/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
