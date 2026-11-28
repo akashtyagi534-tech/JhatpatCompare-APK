@@ -41,13 +41,47 @@ jobs:
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
-          # Ensure minSdk is at least 24 for GMA SDK v25, Geolocator, and Razorpay
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle.kts
-          elif [ -f android/app/build.gradle ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle
-            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle
-          fi
+          # Ensure minSdk is at least 24 and disable crashing AGP lintVital tasks
+          python3 - <<'PY'
+          import os, re
+
+          kts_app = "android/app/build.gradle.kts"
+          groovy_app = "android/app/build.gradle"
+
+          if os.path.exists(kts_app):
+              txt = open(kts_app, encoding="utf-8").read()
+              txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+              if "checkReleaseBuilds" not in txt:
+                  txt = re.sub(
+                      r'(android\s*\{)',
+                      '\\1\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }',
+                      txt,
+                      count=1,
+                  )
+              open(kts_app, "w", encoding="utf-8").write(txt)
+          elif os.path.exists(groovy_app):
+              txt = open(groovy_app, encoding="utf-8").read()
+              txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+              txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
+              if "checkReleaseBuilds" not in txt:
+                  txt = re.sub(
+                      r'(android\s*\{)',
+                      '\\1\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }',
+                      txt,
+                      count=1,
+                  )
+              open(groovy_app, "w", encoding="utf-8").write(txt)
+
+          # Disable lintVital tasks across all plugin subprojects (prevents AGP LintDriver Psi crash)
+          kts_root = "android/build.gradle.kts"
+          groovy_root = "android/build.gradle"
+          if os.path.exists(kts_root):
+              with open(kts_root, "a", encoding="utf-8") as f:
+                  f.write('\nallprojects {\n    tasks.configureEach {\n        if (name.contains("lintVital", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n')
+          elif os.path.exists(groovy_root):
+              with open(groovy_root, "a", encoding="utf-8") as f:
+                  f.write('\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n')
+          PY
 
           # Allow third-party Android SDK namespace compatibility on modern AGP
           if [ -f android/gradle.properties ]; then
