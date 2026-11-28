@@ -43,8 +43,14 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
+          mkdir -p /tmp/JhatpatSplashRes
+          if [ -d android/app/src/main/res/drawable ]; then cp -r android/app/src/main/res/drawable /tmp/JhatpatSplashRes/; fi
+          if [ -d android/app/src/main/res/drawable-v21 ]; then cp -r android/app/src/main/res/drawable-v21 /tmp/JhatpatSplashRes/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21
+          if [ -d /tmp/JhatpatSplashRes/drawable ]; then cp -rf /tmp/JhatpatSplashRes/drawable/* android/app/src/main/res/drawable/; fi
+          if [ -d /tmp/JhatpatSplashRes/drawable-v21 ]; then cp -rf /tmp/JhatpatSplashRes/drawable-v21/* android/app/src/main/res/drawable-v21/; fi
 
           # Prepare a proper RSA 2048-bit release signing keystore (never ship debug-signed APKs)
           STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
@@ -107,6 +113,14 @@ jobs:
                   txt = re.sub(r'(android\s*\{)', key_loader + '\n\\1', txt, count=1)
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+              txt = re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 35', txt)
+              if "isCoreLibraryDesugaringEnabled" not in txt:
+                  txt = re.sub(
+                      r'(compileOptions\s*\{)',
+                      '\\1\n        isCoreLibraryDesugaringEnabled = true',
+                      txt,
+                      count=1,
+                  )
 
               # Enforce 64-bit arm64-v8a only
               if "abiFilters" not in txt:
@@ -149,6 +163,16 @@ jobs:
                   count=1,
                   flags=re.S,
               )
+              if 'desugar_jdk_libs' not in txt:
+                  if re.search(r'dependencies\s*\{', txt):
+                      txt = re.sub(
+                          r'(dependencies\s*\{)',
+                          '\\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                          txt,
+                          count=1,
+                      )
+                  else:
+                      txt += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
               open(kts_app, "w", encoding="utf-8").write(txt)
 
           elif os.path.exists(groovy_app):
@@ -165,6 +189,15 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
+              txt = txt.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35")
+              txt = txt.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
+              if "coreLibraryDesugaringEnabled" not in txt:
+                  txt = re.sub(
+                      r'(compileOptions\s*\{)',
+                      '\\1\n        coreLibraryDesugaringEnabled true',
+                      txt,
+                      count=1,
+                  )
 
               if "abiFilters" not in txt:
                   txt = re.sub(
@@ -204,6 +237,16 @@ jobs:
                   count=1,
                   flags=re.S,
               )
+              if 'desugar_jdk_libs' not in txt:
+                  if re.search(r'dependencies\s*\{', txt):
+                      txt = re.sub(
+                          r'(dependencies\s*\{)',
+                          '\\1\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"',
+                          txt,
+                          count=1,
+                      )
+                  else:
+                      txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n'
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
           # Disable lintVital tasks across all plugin subprojects
@@ -222,11 +265,44 @@ jobs:
               echo "android.packageNamespacingViolationRestriction=NON_FATAL" >> android/gradle.properties
           fi
 
-      - name: Install Dependencies & Generate 3D App Launcher Icons
+      - name: Install Dependencies & Generate Full-Bleed 3D App Launcher Icons & Splash Assets
         working-directory: ./flutter_app
         run: |
           flutter pub get
           dart run flutter_launcher_icons
+          python3 -c "import PIL" 2>/dev/null || pip3 install --quiet pillow
+          # Enforce 100% edge-to-edge full-bleed icons (zero white borders) across all mipmaps + native splash logo
+          python3 - <<'PY'
+          import os, shutil, subprocess
+
+          logo = "assets/logo.png"
+          res_dir = "android/app/src/main/res"
+          if not os.path.exists(logo):
+              raise SystemExit(0)
+
+          targets = [
+              ("mipmap-mdpi/ic_launcher.png", 48),
+              ("mipmap-hdpi/ic_launcher.png", 72),
+              ("mipmap-xhdpi/ic_launcher.png", 96),
+              ("mipmap-xxhdpi/ic_launcher.png", 144),
+              ("mipmap-xxxhdpi/ic_launcher.png", 192),
+              ("drawable/splash_logo.png", 384),
+          ]
+
+          try:
+              from PIL import Image
+              img = Image.open(logo).convert("RGBA")
+              for rel, sz in targets:
+                  out_path = os.path.join(res_dir, rel)
+                  os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                  img.resize((sz, sz), Image.Resampling.LANCZOS).save(out_path, "PNG")
+          except Exception:
+              if shutil.which("convert"):
+                  for rel, sz in targets:
+                      out_path = os.path.join(res_dir, rel)
+                      os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                      subprocess.run(["convert", logo, "-resize", f"{sz}x{sz}!", out_path], check=False)
+          PY
 
       - name: Build Pure 64-bit (arm64-v8a) Release APK
         working-directory: ./flutter_app

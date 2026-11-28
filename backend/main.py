@@ -13,12 +13,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote, quote_plus, urlparse
 
+import json
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, text
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
+
+APP_ADS_TXT_LINE = "google.com, pub-8854269216923512, DIRECT, f08c47fec0942fa0"
 
 # ---------------------------------------------------------------------------
 # JhatpatCompare — Production FastAPI Backend + Master Admin Panel (/admin)
@@ -37,6 +40,25 @@ UPI_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$")
 PINCODE_PATTERN = re.compile(r"^\d{6}$")
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{5,40}$")
 AD_REWARD_COOLDOWN_SECONDS = 15
+
+DEFAULT_LIVE_ADMOB_APP_ID = "ca-app-pub-8854269216923512~1132551909"
+DEFAULT_LIVE_ADMOB_BANNER_ID = "ca-app-pub-8854269216923512/2521655195"
+DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID = "ca-app-pub-8854269216923512/2653196333"
+DEFAULT_LIVE_ADMOB_APP_OPEN_ID = "ca-app-pub-8854269216923512/3451593487"
+
+LEGACY_TEST_ADMOB_IDS = {
+    "ca-app-pub-3940256099942544~3347511713",
+    "ca-app-pub-3940256099942544/6300978111",
+    "ca-app-pub-3940256099942544/1033173712",
+    "ca-app-pub-3940256099942544/9257395921",
+}
+
+
+def resolve_live_admob_id(stored: Optional[str], fallback: str) -> str:
+    clean = (stored or "").strip()
+    if not clean or clean in LEGACY_TEST_ADMOB_IDS:
+        return fallback
+    return clean
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +88,8 @@ class AppConfig(Base):
         String(400),
         default="https://real-time-product-search.p.rapidapi.com/search",
     )
+    swiggy_scraper_url = Column(String(400), default="")
+    zomato_scraper_url = Column(String(400), default="")
     custom_json_feed_url = Column(String(400), default="")
 
     # Cuelinks Guaranteed Affiliate Commission Wrapper
@@ -90,15 +114,19 @@ class AppConfig(Base):
     ads_enabled = Column(Boolean, default=True)
     admob_app_id = Column(
         String(120),
-        default="ca-app-pub-3940256099942544~3347511713",
+        default=DEFAULT_LIVE_ADMOB_APP_ID,
     )
     admob_banner_id = Column(
         String(120),
-        default="ca-app-pub-3940256099942544/6300978111",
+        default=DEFAULT_LIVE_ADMOB_BANNER_ID,
     )
     admob_interstitial_id = Column(
         String(120),
-        default="ca-app-pub-3940256099942544/1033173712",
+        default=DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID,
+    )
+    admob_app_open_id = Column(
+        String(120),
+        default=DEFAULT_LIVE_ADMOB_APP_OPEN_ID,
     )
     web_adsense_client_id = Column(String(120), default="")
     web_adsense_slot_id = Column(String(120), default="")
@@ -112,6 +140,18 @@ class AppConfig(Base):
     min_withdrawal_amount = Column(Float, default=500.0)
     require_referred_friend_order = Column(Boolean, default=True)
     min_referred_orders = Column(Integer, default=1)
+
+    # Android App Version Control & Force Update Settings
+    latest_app_version = Column(String(24), default="2.0.0")
+    force_update = Column(Boolean, default=False)
+    play_store_url = Column(
+        String(400),
+        default="https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare",
+    )
+    update_message = Column(
+        String(300),
+        default="A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
+    )
 
     # Write-Only Admin Key Overrides (Server Env Variables always take priority if set)
     rapidapi_key_db = Column(String(256), default="")
@@ -157,11 +197,29 @@ class UserWallet(Base):
     device_id = Column(String(40), unique=True, index=True, nullable=False)
     referral_code = Column(String(24), unique=True, index=True, nullable=False)
     referred_by = Column(String(24), nullable=True)
+    full_name = Column(String(80), default="")
+    mobile_number = Column(String(20), index=True, default="")
+    google_email = Column(String(120), index=True, default="")
+    password_hash = Column(String(256), default="")
+    login_method = Column(String(20), default="guest")
+    preferred_store = Column(String(40), default="")
+    total_searches = Column(Integer, default=0)
     balance = Column(Float, default=0.0)
+    total_money_saved = Column(Float, default=0.0)
+    deals_clicked_count = Column(Integer, default=0)
+    last_basket_json = Column(Text, default="")
     ad_share_count = Column(Integer, default=0)
     referral_count = Column(Integer, default=0)
     referred_orders_count = Column(Integer, default=0)
     last_ad_reward_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    token = Column(String(80), primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    expires_at_ms = Column(Integer, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -172,6 +230,52 @@ class WithdrawalRequest(Base):
     upi_id = Column(String(100), nullable=False)
     amount = Column(Float, nullable=False)
     status = Column(String(20), default="Pending")  # Pending, Approved, Rejected
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DealNotification(Base):
+    __tablename__ = "deal_notifications"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(140), nullable=False)
+    message = Column(String(450), nullable=False)
+    deep_link_query = Column(String(140), default="")
+    deep_link_url = Column(String(500), default="")
+    category = Column(String(30), default="all")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DevicePushToken(Base):
+    __tablename__ = "device_push_tokens"
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(40), unique=True, index=True, nullable=False)
+    fcm_token = Column(String(512), nullable=False)
+    platform = Column(String(24), default="android")
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PromoCoupon(Base):
+    __tablename__ = "promo_coupons"
+    id = Column(Integer, primary_key=True, index=True)
+    platform = Column(String(60), nullable=False)
+    code = Column(String(40), unique=True, nullable=False)
+    title = Column(String(160), nullable=False)
+    description = Column(String(280), default="")
+    min_order = Column(Integer, default=0)
+    brand_color = Column(String(20), default="#059669")
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ScratchClaim(Base):
+    __tablename__ = "scratch_claims"
+    __table_args__ = (UniqueConstraint("device_id", "claim_date", name="uq_scratch_device_day"),)
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(40), index=True, nullable=False)
+    claim_date = Column(String(16), nullable=False)
+    reward_type = Column(String(20), nullable=False)
+    reward_value = Column(Float, default=0.0)
+    reward_title = Column(String(200), nullable=False)
+    coupon_code = Column(String(40), default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -187,7 +291,9 @@ async def scoped_public_cors(request: Request, call_next):
     if request.url.path.startswith("/api/") or request.url.path == "/health":
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Cache-Control, Pragma"
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 
@@ -199,21 +305,57 @@ def ensure_schema_migrations() -> None:
             ("ads_enabled", "ALTER TABLE app_config ADD COLUMN ads_enabled BOOLEAN DEFAULT TRUE"),
             (
                 "admob_app_id",
-                "ALTER TABLE app_config ADD COLUMN admob_app_id VARCHAR(120) DEFAULT 'ca-app-pub-3940256099942544~3347511713'",
+                f"ALTER TABLE app_config ADD COLUMN admob_app_id VARCHAR(120) DEFAULT '{DEFAULT_LIVE_ADMOB_APP_ID}'",
             ),
             (
                 "admob_banner_id",
-                "ALTER TABLE app_config ADD COLUMN admob_banner_id VARCHAR(120) DEFAULT 'ca-app-pub-3940256099942544/6300978111'",
+                f"ALTER TABLE app_config ADD COLUMN admob_banner_id VARCHAR(120) DEFAULT '{DEFAULT_LIVE_ADMOB_BANNER_ID}'",
             ),
+            (
+                "admob_app_open_id",
+                f"ALTER TABLE app_config ADD COLUMN admob_app_open_id VARCHAR(120) DEFAULT '{DEFAULT_LIVE_ADMOB_APP_OPEN_ID}'",
+            ),
+            ("swiggy_scraper_url", "ALTER TABLE app_config ADD COLUMN swiggy_scraper_url VARCHAR(400) DEFAULT ''"),
+            ("zomato_scraper_url", "ALTER TABLE app_config ADD COLUMN zomato_scraper_url VARCHAR(400) DEFAULT ''"),
             ("web_adsense_client_id", "ALTER TABLE app_config ADD COLUMN web_adsense_client_id VARCHAR(120) DEFAULT ''"),
             ("web_adsense_slot_id", "ALTER TABLE app_config ADD COLUMN web_adsense_slot_id VARCHAR(120) DEFAULT ''"),
             ("custom_sponsor_enabled", "ALTER TABLE app_config ADD COLUMN custom_sponsor_enabled BOOLEAN DEFAULT FALSE"),
             ("custom_sponsor_title", "ALTER TABLE app_config ADD COLUMN custom_sponsor_title VARCHAR(140) DEFAULT ''"),
             ("custom_sponsor_image_url", "ALTER TABLE app_config ADD COLUMN custom_sponsor_image_url TEXT DEFAULT ''"),
             ("custom_sponsor_click_url", "ALTER TABLE app_config ADD COLUMN custom_sponsor_click_url VARCHAR(500) DEFAULT ''"),
+            ("latest_app_version", "ALTER TABLE app_config ADD COLUMN latest_app_version VARCHAR(24) DEFAULT '2.0.0'"),
+            ("force_update", "ALTER TABLE app_config ADD COLUMN force_update BOOLEAN DEFAULT FALSE"),
+            (
+                "play_store_url",
+                "ALTER TABLE app_config ADD COLUMN play_store_url VARCHAR(400) DEFAULT 'https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare'",
+            ),
+            (
+                "update_message",
+                "ALTER TABLE app_config ADD COLUMN update_message VARCHAR(300) DEFAULT 'A new version of JhatpatCompare is available with faster live price comparisons and improved deals.'",
+            ),
         ]
         for col_name, ddl in migrations:
             if col_name not in cols:
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(ddl))
+                except Exception:
+                    pass
+        user_cols = {c["name"] for c in inspect(engine).get_columns("users")}
+        user_migrations = [
+            ("total_money_saved", "ALTER TABLE users ADD COLUMN total_money_saved FLOAT DEFAULT 0.0"),
+            ("deals_clicked_count", "ALTER TABLE users ADD COLUMN deals_clicked_count INTEGER DEFAULT 0"),
+            ("last_basket_json", "ALTER TABLE users ADD COLUMN last_basket_json TEXT DEFAULT ''"),
+            ("full_name", "ALTER TABLE users ADD COLUMN full_name VARCHAR(80) DEFAULT ''"),
+            ("mobile_number", "ALTER TABLE users ADD COLUMN mobile_number VARCHAR(20) DEFAULT ''"),
+            ("google_email", "ALTER TABLE users ADD COLUMN google_email VARCHAR(120) DEFAULT ''"),
+            ("password_hash", "ALTER TABLE users ADD COLUMN password_hash VARCHAR(256) DEFAULT ''"),
+            ("login_method", "ALTER TABLE users ADD COLUMN login_method VARCHAR(20) DEFAULT 'guest'"),
+            ("preferred_store", "ALTER TABLE users ADD COLUMN preferred_store VARCHAR(40) DEFAULT ''"),
+            ("total_searches", "ALTER TABLE users ADD COLUMN total_searches INTEGER DEFAULT 0"),
+        ]
+        for col_name, ddl in user_migrations:
+            if col_name not in user_cols:
                 try:
                     with engine.begin() as conn:
                         conn.execute(text(ddl))
@@ -227,8 +369,19 @@ def init_db() -> None:
     ensure_schema_migrations()
     db = SessionLocal()
     try:
-        if not db.query(AppConfig).first():
+        cfg = db.query(AppConfig).first()
+        if not cfg:
             db.add(AppConfig())
+        else:
+            # Auto-upgrade legacy Google test IDs or blanks to live production AdMob IDs
+            if not (cfg.admob_app_id or "").strip() or (cfg.admob_app_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
+                cfg.admob_app_id = DEFAULT_LIVE_ADMOB_APP_ID
+            if not (cfg.admob_banner_id or "").strip() or (cfg.admob_banner_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
+                cfg.admob_banner_id = DEFAULT_LIVE_ADMOB_BANNER_ID
+            if not (cfg.admob_interstitial_id or "").strip() or (cfg.admob_interstitial_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
+                cfg.admob_interstitial_id = DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID
+            if not (cfg.admob_app_open_id or "").strip() or (cfg.admob_app_open_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
+                cfg.admob_app_open_id = DEFAULT_LIVE_ADMOB_APP_OPEN_ID
 
         if db.query(MarketplaceStore).count() == 0:
             db.add_all(
@@ -259,8 +412,15 @@ def init_db() -> None:
                         name="Flipkart Minutes",
                         category="grocery",
                         base_search_url="https://www.flipkart.com/search?q=",
-                        eta_label="12 mins",
-                        brand_color="#2563EB",
+                        eta_label="10–15 mins",
+                        brand_color="#2874F0",
+                    ),
+                    MarketplaceStore(
+                        name="Instamart",
+                        category="grocery",
+                        base_search_url="https://www.swiggy.com/instamart/search?query=",
+                        eta_label="10–15 mins",
+                        brand_color="#FC8019",
                     ),
                     # Shopping & Electronics Stores
                     MarketplaceStore(
@@ -292,8 +452,79 @@ def init_db() -> None:
                         eta_label="3-4 Days",
                         brand_color="#9333EA",
                     ),
+                    # Food & Dining Delivery Stores
+                    MarketplaceStore(
+                        name="Swiggy",
+                        category="food",
+                        base_search_url="https://www.swiggy.com/search?query=",
+                        eta_label="25–35 mins",
+                        brand_color="#FC8019",
+                    ),
+                    MarketplaceStore(
+                        name="Zomato",
+                        category="food",
+                        base_search_url="https://www.zomato.com/search?q=",
+                        eta_label="25–40 mins",
+                        brand_color="#E23744",
+                    ),
                 ]
             )
+        else:
+            # Auto-ensure Flipkart Minutes (10–15 mins, #2874F0), Instamart, Swiggy, and Zomato exist on existing DBs
+            fm_store = (
+                db.query(MarketplaceStore)
+                .filter(MarketplaceStore.name == "Flipkart Minutes")
+                .first()
+            )
+            if not fm_store:
+                db.add(
+                    MarketplaceStore(
+                        name="Flipkart Minutes",
+                        category="grocery",
+                        base_search_url="https://www.flipkart.com/search?q=",
+                        eta_label="10–15 mins",
+                        brand_color="#2874F0",
+                        is_active=True,
+                    )
+                )
+            else:
+                if fm_store.eta_label in ("12 mins", "10 mins", ""):
+                    fm_store.eta_label = "10–15 mins"
+                if fm_store.brand_color in ("#2563EB", ""):
+                    fm_store.brand_color = "#2874F0"
+
+            instamart_store = (
+                db.query(MarketplaceStore)
+                .filter(MarketplaceStore.name == "Instamart")
+                .first()
+            )
+            if not instamart_store:
+                db.add(
+                    MarketplaceStore(
+                        name="Instamart",
+                        category="grocery",
+                        base_search_url="https://www.swiggy.com/instamart/search?query=",
+                        eta_label="10–15 mins",
+                        brand_color="#FC8019",
+                        is_active=True,
+                    )
+                )
+
+            for food_name, food_url, food_eta, food_color in (
+                ("Swiggy", "https://www.swiggy.com/search?query=", "25–35 mins", "#FC8019"),
+                ("Zomato", "https://www.zomato.com/search?q=", "25–40 mins", "#E23744"),
+            ):
+                if not db.query(MarketplaceStore).filter(MarketplaceStore.name == food_name).first():
+                    db.add(
+                        MarketplaceStore(
+                            name=food_name,
+                            category="food",
+                            base_search_url=food_url,
+                            eta_label=food_eta,
+                            brand_color=food_color,
+                            is_active=True,
+                        )
+                    )
 
         if db.query(Voucher).count() == 0:
             db.add_all(
@@ -315,6 +546,24 @@ def init_db() -> None:
                         provider_cost=232,
                         selling_price=235,
                         coupon_code="ZPT-7712-M10P",
+                    ),
+                    Voucher(
+                        brand="Swiggy",
+                        title="₹250 Swiggy Food & Instamart e-Gift",
+                        provider="manual",
+                        actual_value=250,
+                        provider_cost=230,
+                        selling_price=235,
+                        coupon_code="SWG-4821-F90C",
+                    ),
+                    Voucher(
+                        brand="Zomato",
+                        title="₹250 Zomato Dining & Delivery Gift Card",
+                        provider="manual",
+                        actual_value=250,
+                        provider_cost=232,
+                        selling_price=236,
+                        coupon_code="ZMT-6394-D12K",
                     ),
                     Voucher(
                         brand="Amazon",
@@ -353,6 +602,49 @@ def init_db() -> None:
                         coupon_code="BBK-4410-Q92R",
                     ),
                 ]
+            )
+        else:
+            for v_brand, v_title, v_cost, v_sell, v_code in (
+                ("Swiggy", "₹250 Swiggy Food & Instamart e-Gift", 230, 235, "SWG-4821-F90C"),
+                ("Zomato", "₹250 Zomato Dining & Delivery Gift Card", 232, 236, "ZMT-6394-D12K"),
+            ):
+                if not db.query(Voucher).filter(Voucher.brand == v_brand).first():
+                    db.add(
+                        Voucher(
+                            brand=v_brand,
+                            title=v_title,
+                            provider="manual",
+                            actual_value=250,
+                            provider_cost=v_cost,
+                            selling_price=v_sell,
+                            coupon_code=v_code,
+                        )
+                    )
+
+        if db.query(PromoCoupon).count() == 0:
+            db.add_all(
+                [
+                    PromoCoupon(platform="Blinkit", code="BLINKUPI50", title="Flat ₹50 off via UPI", description="Valid on Blinkit grocery orders ₹499+", min_order=499, brand_color="#F8CB46"),
+                    PromoCoupon(platform="Zepto", code="ZEPTOFREE", title="Free Delivery + ₹40 off", description="Valid on Zepto Super Saver cart ₹299+", min_order=299, brand_color="#7C3AED"),
+                    PromoCoupon(platform="Flipkart Minutes", code="FKMIN50", title="₹50 Instant Off", description="Valid on Flipkart Minutes 10-min delivery", min_order=399, brand_color="#2874F0"),
+                    PromoCoupon(platform="Instamart", code="INSTA75", title="₹75 off on Monthly Staples", description="Valid on Swiggy Instamart ₹599+", min_order=599, brand_color="#FC8019"),
+                    PromoCoupon(platform="BigBasket", code="BBSAVE100", title="₹100 Bank/UPI Discount", description="Valid on BigBasket orders ₹999+", min_order=999, brand_color="#65A30D"),
+                    PromoCoupon(platform="Swiggy", code="TRYNEW", title="Up to 60% off + Free Delivery", description="Valid on select Swiggy restaurants ₹159+", min_order=159, brand_color="#FC8019"),
+                    PromoCoupon(platform="Zomato", code="ZOMATO50", title="Flat ₹100 off on Dining & Delivery", description="Valid on Zomato orders ₹249+ with UPI", min_order=249, brand_color="#E23744"),
+                    PromoCoupon(platform="Amazon", code="AMZPAY5", title="5% Unlimited Cashback", description="Amazon Pay ICICI & UPI instant cashback", min_order=500, brand_color="#EA580C"),
+                    PromoCoupon(platform="Flipkart", code="SUPERCOIN10", title="Extra ₹100 off with SuperCoins", description="Apply at Flipkart payment screen", min_order=799, brand_color="#1D4ED8"),
+                ]
+            )
+
+        if db.query(DealNotification).count() == 0:
+            db.add(
+                DealNotification(
+                    title="⚡ Flash Deal: Aashirvaad Atta 5kg",
+                    message="Compare live rates on Flipkart Minutes, Blinkit, Zepto & Instamart and save up to ₹45 instantly!",
+                    deep_link_query="Aashirvaad Shudh Chakki Atta 5kg",
+                    deep_link_url="",
+                    category="grocery",
+                )
             )
 
         db.commit()
@@ -529,7 +821,7 @@ def wrap_cuelinks_affiliate_url(target_url: str, cfg: AppConfig) -> str:
     if not pub_id:
         return target_url
     encoded = quote(target_url, safe="")
-    return f"https://linksredirect.com/?pub_id={quote_plus(pub_id)}&source=linkkit&url={encoded}"
+    return f"https://linksredirect.com/?cid={quote_plus(pub_id)}&source=linkkit&url={encoded}"
 
 
 def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 0.0) -> tuple[float, float]:
@@ -554,253 +846,617 @@ def compute_voucher_selling_price(provider_cost: float, actual_value: float, cfg
 # All-in-One Product Catalog Fallback (Quick Commerce + Fashion + Electronics)
 # ---------------------------------------------------------------------------
 ALL_IN_ONE_CATALOG = [
-    # Morning Essentials
+    # Exact Smartphone Models (Amazon & Flipkart — never fake grocery prices)
     {
-        "keywords": ("milk", "amul milk", "toned milk", "taaza", "doodh"),
+        "exact_keywords": ("iphone 13", "apple iphone 13", "apple iphone 13 128gb", "apple iphone 13 (128gb)"),
+        "suggestion_aliases": ("iphone", "apple", "mobile", "phone", "smartphone", "ios"),
+        "category": "electronics",
+        "brand": "Apple",
+        "variant": "128GB",
+        "title": "Apple iPhone 13 (128GB)",
+        "search_query": "Apple iPhone 13 128GB",
+        "image_query": "iPhone 13 smartphone",
+        "rates": {"Amazon": 44999.0, "Flipkart": 43999.0},
+    },
+    {
+        "exact_keywords": ("iphone 14", "apple iphone 14", "apple iphone 14 128gb", "apple iphone 14 (128gb)"),
+        "suggestion_aliases": ("iphone", "apple", "mobile", "phone", "smartphone", "ios"),
+        "category": "electronics",
+        "brand": "Apple",
+        "variant": "128GB",
+        "title": "Apple iPhone 14 (128GB)",
+        "search_query": "Apple iPhone 14 128GB",
+        "image_query": "iPhone 14 smartphone",
+        "rates": {"Amazon": 54999.0, "Flipkart": 52999.0},
+    },
+    {
+        "exact_keywords": ("iphone 15", "apple iphone 15", "apple iphone 15 128gb", "apple iphone 15 (128gb)"),
+        "suggestion_aliases": ("iphone", "apple", "mobile", "phone", "smartphone", "ios"),
+        "category": "electronics",
+        "brand": "Apple",
+        "variant": "128GB",
+        "title": "Apple iPhone 15 (128GB)",
+        "search_query": "Apple iPhone 15 128GB",
+        "image_query": "iPhone 15 smartphone",
+        "rates": {"Amazon": 61499.0, "Flipkart": 59999.0},
+    },
+    {
+        "exact_keywords": ("iphone 16", "apple iphone 16", "apple iphone 16 128gb", "apple iphone 16 (128gb)"),
+        "suggestion_aliases": ("iphone", "apple", "mobile", "phone", "smartphone", "ios"),
+        "category": "electronics",
+        "brand": "Apple",
+        "variant": "128GB",
+        "title": "Apple iPhone 16 (128GB)",
+        "search_query": "Apple iPhone 16 128GB",
+        "image_query": "iPhone 16 smartphone",
+        "rates": {"Amazon": 74900.0, "Flipkart": 73999.0},
+    },
+    {
+        "exact_keywords": ("redmi 13c", "redmi 13c 5g", "redmi 13c 5g 6gb 128gb", "redmi 13c 5g (6gb, 128gb)"),
+        "suggestion_aliases": ("redmi", "xiaomi", "mi", "mobile", "phone", "smartphone", "5g mobile"),
+        "category": "electronics",
+        "brand": "Redmi",
+        "variant": "6GB, 128GB",
+        "title": "Redmi 13C 5G (6GB, 128GB)",
+        "search_query": "Redmi 13C 5G 6GB 128GB",
+        "image_query": "Xiaomi Redmi smartphone",
+        "rates": {"Amazon": 10499.0, "Flipkart": 10299.0},
+    },
+    {
+        "exact_keywords": ("redmi note 13", "redmi note 13 5g", "redmi note 13 5g 6gb 128gb", "redmi note 13 5g (6gb, 128gb)"),
+        "suggestion_aliases": ("redmi", "xiaomi", "mi", "mobile", "phone", "smartphone", "5g"),
+        "category": "electronics",
+        "brand": "Redmi",
+        "variant": "6GB, 128GB",
+        "title": "Redmi Note 13 5G (6GB, 128GB)",
+        "search_query": "Redmi Note 13 5G 6GB 128GB",
+        "image_query": "Redmi Note smartphone",
+        "rates": {"Amazon": 15999.0, "Flipkart": 15499.0},
+    },
+    {
+        "exact_keywords": ("vivo t4x", "vivo t4x 5g", "vivo t4x 5g 8gb 128gb", "vivo t4x 5g (8gb, 128gb)"),
+        "suggestion_aliases": ("vivo", "mobile", "phone", "smartphone", "5g mobile"),
+        "category": "electronics",
+        "brand": "vivo",
+        "variant": "8GB, 128GB",
+        "title": "vivo T4x 5G (8GB, 128GB)",
+        "search_query": "vivo T4x 5G 8GB 128GB",
+        "image_query": "Vivo smartphone",
+        "rates": {"Flipkart": 14999.0, "Amazon": 15499.0},
+    },
+    {
+        "exact_keywords": ("samsung galaxy s23", "galaxy s23", "samsung s23", "samsung galaxy s23 (8gb, 128gb)"),
+        "suggestion_aliases": ("samsung", "galaxy", "s23", "mobile", "phone", "smartphone", "android"),
+        "category": "electronics",
+        "brand": "Samsung",
+        "variant": "8GB, 128GB",
+        "title": "Samsung Galaxy S23 (8GB, 128GB)",
+        "search_query": "Samsung Galaxy S23 8GB 128GB",
+        "image_query": "Samsung Galaxy S23",
+        "rates": {"Amazon": 42999.0, "Flipkart": 41999.0},
+    },
+    {
+        "exact_keywords": ("samsung galaxy m35", "galaxy m35", "samsung m35", "samsung galaxy m35 5g (6gb, 128gb)"),
+        "suggestion_aliases": ("samsung", "galaxy", "m35", "mobile", "phone", "smartphone"),
+        "category": "electronics",
+        "brand": "Samsung",
+        "variant": "6GB, 128GB",
+        "title": "Samsung Galaxy M35 5G (6GB, 128GB)",
+        "search_query": "Samsung Galaxy M35 5G 6GB 128GB",
+        "image_query": "Samsung Galaxy smartphone",
+        "rates": {"Amazon": 14999.0, "Flipkart": 15490.0},
+    },
+    {
+        "exact_keywords": ("oneplus nord ce 4 lite", "nord ce 4 lite", "oneplus nord ce 4 lite 5g (8gb, 128gb)"),
+        "suggestion_aliases": ("oneplus", "nord", "mobile", "phone", "smartphone", "5g"),
+        "category": "electronics",
+        "brand": "OnePlus",
+        "variant": "8GB, 128GB",
+        "title": "OnePlus Nord CE 4 Lite 5G (8GB, 128GB)",
+        "search_query": "OnePlus Nord CE 4 Lite 5G 128GB",
+        "image_query": "OnePlus Nord smartphone",
+        "rates": {"Amazon": 17999.0, "Flipkart": 18299.0},
+    },
+    {
+        "exact_keywords": ("realme narzo 70x", "narzo 70x", "realme narzo 70x 5g (6gb, 128gb)"),
+        "suggestion_aliases": ("realme", "narzo", "mobile", "phone", "smartphone", "5g"),
+        "category": "electronics",
+        "brand": "Realme",
+        "variant": "6GB, 128GB",
+        "title": "Realme Narzo 70x 5G (6GB, 128GB)",
+        "search_query": "Realme Narzo 70x 5G 128GB",
+        "image_query": "Realme smartphone",
+        "rates": {"Amazon": 12499.0, "Flipkart": 12999.0},
+    },
+    {
+        "exact_keywords": ("boat airdopes 141", "airdopes 141", "boat airdopes 141 anc tws earbuds"),
+        "suggestion_aliases": ("earbuds", "boat", "airdopes", "tws", "bluetooth earbuds", "headphones"),
+        "category": "electronics",
+        "brand": "boAt",
+        "variant": "ANC 42H",
+        "title": "boAt Airdopes 141 ANC TWS Earbuds",
+        "search_query": "boAt Airdopes 141 ANC Earbuds",
+        "image_query": "wireless earbuds headphones",
+        "rates": {"Amazon": 1299.0, "Flipkart": 1249.0, "Blinkit": 1399.0, "Zepto": 1349.0},
+    },
+    {
+        "exact_keywords": ("oneplus nord buds 2r", "nord buds 2r", "oneplus nord buds 2r tws earbuds"),
+        "suggestion_aliases": ("earbuds", "oneplus buds", "tws", "bluetooth earbuds", "airpods"),
+        "category": "electronics",
+        "brand": "OnePlus",
+        "variant": "38H Playback",
+        "title": "OnePlus Nord Buds 2r TWS Earbuds",
+        "search_query": "OnePlus Nord Buds 2r Earbuds",
+        "image_query": "wireless earbuds headphones",
+        "rates": {"Amazon": 1799.0, "Flipkart": 1749.0, "Blinkit": 1899.0},
+    },
+
+    # Morning Essentials (Exact Pack Variants)
+    {
+        "exact_keywords": ("amul taaza toned milk 1l", "amul milk 1l", "toned milk 1l", "amul taaza 1l"),
+        "suggestion_aliases": ("milk", "amul milk", "toned milk", "taaza", "doodh", "dairy"),
         "category": "grocery",
-        "title": "Amul Taaza Toned Milk · 500 ml Pouch",
+        "brand": "Amul",
+        "variant": "1L",
+        "title": "Amul Taaza Toned Milk 1L",
+        "search_query": "Amul Taaza Toned Milk 1L",
         "image_query": "milk glass bottle dairy",
-        "rates": {"Blinkit": 27.0, "Zepto": 28.0, "BigBasket": 27.5, "Flipkart Minutes": 26.5},
+        "rates": {"Blinkit": 56.0, "Zepto": 57.0, "BigBasket": 55.0, "Flipkart Minutes": 54.0, "Instamart": 56.0},
     },
     {
-        "keywords": ("bread", "white bread", "brown bread", "harvest gold", "britannia bread"),
+        "exact_keywords": ("amul taaza toned milk 500ml", "amul milk 500ml", "toned milk 500ml", "amul taaza 500ml", "amul milk", "toned milk"),
+        "suggestion_aliases": ("milk", "amul milk", "toned milk", "taaza", "doodh", "dairy"),
         "category": "grocery",
-        "title": "Harvest Gold Fresh White Bread · 400 g Pack",
+        "brand": "Amul",
+        "variant": "500ml",
+        "title": "Amul Taaza Toned Milk 500ml",
+        "search_query": "Amul Taaza Toned Milk 500ml",
+        "image_query": "milk glass bottle dairy",
+        "rates": {"Blinkit": 27.0, "Zepto": 28.0, "BigBasket": 27.5, "Flipkart Minutes": 26.5, "Instamart": 27.5},
+    },
+    {
+        "exact_keywords": ("amul gold full cream milk 1l", "amul gold milk 1l", "full cream milk 1l"),
+        "suggestion_aliases": ("milk", "amul gold", "full cream milk", "doodh"),
+        "category": "grocery",
+        "brand": "Amul",
+        "variant": "1L",
+        "title": "Amul Gold Full Cream Milk 1L",
+        "search_query": "Amul Gold Full Cream Milk 1L",
+        "image_query": "milk glass bottle dairy",
+        "rates": {"Blinkit": 68.0, "Zepto": 69.0, "BigBasket": 67.0, "Flipkart Minutes": 66.0, "Instamart": 68.0},
+    },
+    {
+        "exact_keywords": ("harvest gold white bread 400g", "white bread 400g", "harvest gold bread", "white bread"),
+        "suggestion_aliases": ("bread", "white bread", "harvest gold", "breakfast"),
+        "category": "grocery",
+        "brand": "Harvest Gold",
+        "variant": "400g",
+        "title": "Harvest Gold White Bread 400g",
+        "search_query": "Harvest Gold White Bread 400g",
         "image_query": "sliced white bread loaf",
-        "rates": {"Blinkit": 45.0, "Zepto": 43.0, "BigBasket": 44.0, "Flipkart Minutes": 42.0},
+        "rates": {"Blinkit": 45.0, "Zepto": 43.0, "BigBasket": 44.0, "Flipkart Minutes": 42.0, "Instamart": 44.0},
     },
     {
-        "keywords": ("eggs", "egg", "white eggs", "farm fresh eggs"),
+        "exact_keywords": ("farm fresh white eggs 12 pcs", "farm fresh eggs 12 pcs", "white eggs 12 pcs", "eggs 12 pcs"),
+        "suggestion_aliases": ("eggs", "egg", "white eggs", "tray", "breakfast"),
         "category": "grocery",
-        "title": "Farm Fresh White Eggs · 12 Pieces Tray",
+        "brand": "Farm Fresh",
+        "variant": "12 pcs",
+        "title": "Farm Fresh White Eggs 12 pcs",
+        "search_query": "Farm Fresh White Eggs 12 pcs",
         "image_query": "Eggs as food",
-        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 88.0, "Flipkart Minutes": 86.0},
+        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 88.0, "Flipkart Minutes": 86.0, "Instamart": 90.0},
     },
     {
-        "keywords": ("butter", "amul butter", "salted butter"),
+        "exact_keywords": ("amul pasteurised butter 100g", "amul butter 100g", "amul salted butter 100g", "amul butter"),
+        "suggestion_aliases": ("butter", "amul butter", "salted butter", "dairy"),
         "category": "grocery",
-        "title": "Amul Pasteurised Salted Butter · 100 g Pack",
+        "brand": "Amul",
+        "variant": "100g",
+        "title": "Amul Pasteurised Butter 100g",
+        "search_query": "Amul Pasteurised Butter 100g",
         "image_query": "Butter dish",
-        "rates": {"Blinkit": 58.0, "Zepto": 57.0, "BigBasket": 58.0, "Flipkart Minutes": 56.0},
+        "rates": {"Blinkit": 58.0, "Zepto": 57.0, "BigBasket": 58.0, "Flipkart Minutes": 56.0, "Instamart": 58.0},
     },
     {
-        "keywords": ("tea", "coffee", "tea/coffee", "chai", "tata tea", "red label", "nescafe"),
+        "exact_keywords": ("tata tea gold assam leaf tea 250g", "tata tea gold 250g", "tata tea gold"),
+        "suggestion_aliases": ("tea", "coffee", "chai", "tata tea", "tea/coffee"),
         "category": "grocery",
-        "title": "Tata Tea Gold Assam Leaf Tea · 250 g",
+        "brand": "Tata Tea",
+        "variant": "250g",
+        "title": "Tata Tea Gold Assam Leaf Tea 250g",
+        "search_query": "Tata Tea Gold 250g",
         "image_query": "Masala chai",
-        "rates": {"Blinkit": 158.0, "Zepto": 152.0, "BigBasket": 149.0, "Flipkart Minutes": 147.0, "Amazon": 155.0},
+        "rates": {"Blinkit": 158.0, "Zepto": 152.0, "BigBasket": 149.0, "Flipkart Minutes": 147.0, "Instamart": 154.0, "Amazon": 155.0},
     },
     {
-        "keywords": ("poha", "flattened rice", "thick poha"),
+        "exact_keywords": ("tata sampann thick poha 500g", "thick poha 500g", "tata sampann poha"),
+        "suggestion_aliases": ("poha", "thick poha", "flattened rice", "breakfast"),
         "category": "grocery",
-        "title": "Tata Sampann High Fibre Thick Poha · 500 g",
+        "brand": "Tata Sampann",
+        "variant": "500g",
+        "title": "Tata Sampann Thick Poha 500g",
+        "search_query": "Tata Sampann Thick Poha 500g",
         "image_query": "Poha Indian breakfast dish",
-        "rates": {"Blinkit": 54.0, "Zepto": 51.0, "BigBasket": 49.0, "Flipkart Minutes": 48.0, "Amazon": 55.0},
+        "rates": {"Blinkit": 54.0, "Zepto": 51.0, "BigBasket": 49.0, "Flipkart Minutes": 48.0, "Instamart": 52.0, "Amazon": 55.0},
     },
     {
-        "keywords": ("fruits", "fruit", "shimla apple", "apples", "fresh fruits"),
+        "exact_keywords": ("royal gala apple 1kg", "royal gala apples 1kg", "fresh fruits shimla apples", "royal gala apple"),
+        "suggestion_aliases": ("apple", "apples", "royal gala", "fruit", "fruits", "fresh fruits"),
         "category": "grocery",
-        "title": "Fresh Shimla Royal Gala Apples · 1 kg Pack",
+        "brand": "Fresh Produce",
+        "variant": "1kg",
+        "title": "Royal Gala Apple 1kg",
+        "search_query": "Royal Gala Apple 1kg",
         "image_query": "fresh red apples fruit",
-        "rates": {"Blinkit": 179.0, "Zepto": 168.0, "BigBasket": 164.0, "Flipkart Minutes": 169.0},
+        "rates": {"Blinkit": 189.0, "Zepto": 179.0, "BigBasket": 174.0, "Flipkart Minutes": 176.0, "Instamart": 182.0},
     },
-    # Afternoon / Lunch & Kitchen Staples
     {
-        "keywords": ("dal", "toor dal", "moong dal", "arhar dal", "lentils"),
+        "exact_keywords": ("shimla red apple 1kg", "shimla apple 1kg", "shimla apples 1kg", "shimla red apple"),
+        "suggestion_aliases": ("apple", "apples", "shimla apple", "fruit", "fruits", "fresh fruits"),
         "category": "grocery",
-        "title": "Tata Sampann Unpolished Toor Dal · 1 kg",
+        "brand": "Fresh Produce",
+        "variant": "1kg",
+        "title": "Shimla Red Apple 1kg",
+        "search_query": "Shimla Red Apple 1kg",
+        "image_query": "fresh red apples fruit",
+        "rates": {"Blinkit": 169.0, "Zepto": 162.0, "BigBasket": 158.0, "Flipkart Minutes": 164.0, "Instamart": 165.0},
+    },
+
+    # Afternoon / Lunch & Kitchen Staples (Exact Pack Variants)
+    {
+        "exact_keywords": ("tata sampann unpolished toor dal 1kg", "tata sampann toor dal 1kg", "toor dal 1kg"),
+        "suggestion_aliases": ("dal", "toor dal", "arhar dal", "lentils", "pulses"),
+        "category": "grocery",
+        "brand": "Tata Sampann",
+        "variant": "1kg",
+        "title": "Tata Sampann Unpolished Toor Dal 1kg",
+        "search_query": "Tata Sampann Toor Dal 1kg",
         "image_query": "toor dal yellow lentils",
-        "rates": {"Blinkit": 184.0, "Zepto": 178.0, "BigBasket": 174.0, "Flipkart Minutes": 172.0, "Amazon": 189.0},
+        "rates": {"Blinkit": 184.0, "Zepto": 178.0, "BigBasket": 174.0, "Flipkart Minutes": 172.0, "Instamart": 180.0, "Amazon": 189.0},
     },
     {
-        "keywords": ("basmati rice", "rice", "india gate", "daawat"),
+        "exact_keywords": ("india gate classic basmati rice 1kg", "basmati rice 1kg", "india gate basmati rice 1kg"),
+        "suggestion_aliases": ("rice", "basmati rice", "india gate", "chawal"),
         "category": "grocery",
-        "title": "India Gate Classic Basmati Rice · 1 kg",
+        "brand": "India Gate",
+        "variant": "1kg",
+        "title": "India Gate Classic Basmati Rice 1kg",
+        "search_query": "India Gate Classic Basmati Rice 1kg",
         "image_query": "Basmati",
-        "rates": {"Blinkit": 168.0, "Zepto": 162.0, "BigBasket": 159.0, "Flipkart Minutes": 157.0, "Amazon": 165.0},
+        "rates": {"Blinkit": 168.0, "Zepto": 162.0, "BigBasket": 159.0, "Flipkart Minutes": 157.0, "Instamart": 164.0, "Amazon": 165.0},
     },
     {
-        "keywords": ("atta", "aashirvaad", "wheat flour", "chakki"),
+        "exact_keywords": ("india gate classic basmati rice 5kg", "basmati rice 5kg", "india gate basmati rice 5kg"),
+        "suggestion_aliases": ("rice", "basmati rice", "india gate", "chawal"),
         "category": "grocery",
-        "title": "Aashirvaad Shudh Chakki Whole Wheat Atta · 5 kg",
+        "brand": "India Gate",
+        "variant": "5kg",
+        "title": "India Gate Classic Basmati Rice 5kg",
+        "search_query": "India Gate Classic Basmati Rice 5kg",
+        "image_query": "Basmati",
+        "rates": {"Blinkit": 799.0, "Zepto": 785.0, "BigBasket": 769.0, "Flipkart Minutes": 775.0, "Instamart": 789.0, "Amazon": 789.0},
+    },
+    {
+        "exact_keywords": ("aashirvaad shudh chakki atta 5kg", "aashirvaad atta 5kg", "chakki atta 5kg"),
+        "suggestion_aliases": ("atta", "aashirvaad", "wheat flour", "chakki atta", "flour"),
+        "category": "grocery",
+        "brand": "Aashirvaad",
+        "variant": "5kg",
+        "title": "Aashirvaad Shudh Chakki Atta 5kg",
+        "search_query": "Aashirvaad Shudh Chakki Atta 5kg",
         "image_query": "Atta flour",
-        "rates": {"Blinkit": 238.0, "Zepto": 232.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Amazon": 244.0},
+        "rates": {"Blinkit": 238.0, "Zepto": 232.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Instamart": 234.0, "Amazon": 244.0},
     },
     {
-        "keywords": ("mustard oil", "sunflower oil", "fortune oil", "cooking oil"),
+        "exact_keywords": ("aashirvaad shudh chakki atta 10kg", "aashirvaad atta 10kg", "chakki atta 10kg"),
+        "suggestion_aliases": ("atta", "aashirvaad", "wheat flour", "chakki atta", "flour"),
         "category": "grocery",
-        "title": "Fortune Sunlite Refined Sunflower Oil · 1 L Pouch",
+        "brand": "Aashirvaad",
+        "variant": "10kg",
+        "title": "Aashirvaad Shudh Chakki Atta 10kg",
+        "search_query": "Aashirvaad Shudh Chakki Atta 10kg",
+        "image_query": "Atta flour",
+        "rates": {"Blinkit": 458.0, "Zepto": 449.0, "BigBasket": 442.0, "Flipkart Minutes": 439.0, "Instamart": 452.0, "Amazon": 465.0},
+    },
+    {
+        "exact_keywords": ("fortune chakki fresh atta 5kg", "fortune atta 5kg"),
+        "suggestion_aliases": ("atta", "fortune atta", "wheat flour", "chakki"),
+        "category": "grocery",
+        "brand": "Fortune",
+        "variant": "5kg",
+        "title": "Fortune Chakki Fresh Atta 5kg",
+        "search_query": "Fortune Chakki Fresh Atta 5kg",
+        "image_query": "Atta flour",
+        "rates": {"Blinkit": 229.0, "Zepto": 224.0, "BigBasket": 219.0, "Flipkart Minutes": 218.0, "Instamart": 225.0, "Amazon": 232.0},
+    },
+    {
+        "exact_keywords": ("fortune sunlite refined sunflower oil 1l", "fortune sunlite sunflower oil 1l", "fortune cooking oil 1l", "sunflower oil 1l"),
+        "suggestion_aliases": ("oil", "cooking oil", "sunflower oil", "fortune oil", "mustard oil"),
+        "category": "grocery",
+        "brand": "Fortune",
+        "variant": "1L",
+        "title": "Fortune Sunlite Refined Sunflower Oil 1L",
+        "search_query": "Fortune Sunlite Sunflower Oil 1L",
         "image_query": "Cooking oil",
-        "rates": {"Blinkit": 138.0, "Zepto": 134.0, "BigBasket": 131.0, "Flipkart Minutes": 133.0, "Amazon": 139.0},
+        "rates": {"Blinkit": 138.0, "Zepto": 134.0, "BigBasket": 131.0, "Flipkart Minutes": 133.0, "Instamart": 136.0, "Amazon": 139.0},
     },
     {
-        "keywords": ("paneer", "malai paneer", "fresh paneer", "cottage cheese"),
+        "exact_keywords": ("amul malai fresh paneer 200g", "fresh paneer 200g", "amul paneer 200g"),
+        "suggestion_aliases": ("paneer", "fresh paneer", "malai paneer", "cottage cheese"),
         "category": "grocery",
-        "title": "Amul Malai Fresh Paneer · 200 g Pack",
+        "brand": "Amul",
+        "variant": "200g",
+        "title": "Amul Malai Fresh Paneer 200g",
+        "search_query": "Amul Malai Fresh Paneer 200g",
         "image_query": "Paneer",
-        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 90.0, "Flipkart Minutes": 87.0},
+        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 90.0, "Flipkart Minutes": 87.0, "Instamart": 91.0},
     },
     {
-        "keywords": ("curd", "dahi", "yogurt", "amul masti"),
+        "exact_keywords": ("amul masti fresh pouch dahi curd 400g", "amul masti dahi curd 400g", "amul dahi curd 400g", "dahi curd 400g"),
+        "suggestion_aliases": ("curd", "dahi", "yogurt", "amul masti"),
         "category": "grocery",
-        "title": "Amul Masti Fresh Pouch Dahi Curd · 400 g",
+        "brand": "Amul",
+        "variant": "400g",
+        "title": "Amul Masti Fresh Pouch Dahi Curd 400g",
+        "search_query": "Amul Masti Dahi Curd 400g",
         "image_query": "Dahi curd",
-        "rates": {"Blinkit": 36.0, "Zepto": 35.0, "BigBasket": 35.0, "Flipkart Minutes": 34.0},
+        "rates": {"Blinkit": 36.0, "Zepto": 35.0, "BigBasket": 35.0, "Flipkart Minutes": 34.0, "Instamart": 36.0},
     },
     {
-        "keywords": ("cold drinks", "cold drink", "coca cola", "coke", "pepsi", "soft drink"),
+        "exact_keywords": ("coca-cola original soft drink 750ml", "coca cola soft drink 750ml", "cold drinks coca cola", "coca cola 750ml"),
+        "suggestion_aliases": ("cold drinks", "cold drink", "coca cola", "coke", "soft drink"),
         "category": "grocery",
-        "title": "Coca-Cola Original Taste Soft Drink · 750 ml",
+        "brand": "Coca-Cola",
+        "variant": "750ml",
+        "title": "Coca-Cola Original Soft Drink 750ml",
+        "search_query": "Coca Cola Soft Drink 750ml",
         "image_query": "Coca-Cola",
-        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 41.0, "Flipkart Minutes": 39.0},
+        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 41.0, "Flipkart Minutes": 39.0, "Instamart": 41.0},
     },
+
     # Evening Cravings & Snacks
     {
-        "keywords": ("snacks", "chips", "lays", "lay's", "potato chips"),
+        "exact_keywords": ("lay's magic masala potato chips 90g", "lays magic masala potato chips 90g", "potato chips snacks", "lays magic masala"),
+        "suggestion_aliases": ("snacks", "chips", "lays", "potato chips"),
         "category": "grocery",
-        "title": "Lay's India's Magic Masala Potato Chips · 90 g",
+        "brand": "Lay's",
+        "variant": "90g",
+        "title": "Lay's Magic Masala Potato Chips 90g",
+        "search_query": "Lays Magic Masala Potato Chips 90g",
         "image_query": "Potato chip",
-        "rates": {"Blinkit": 48.0, "Zepto": 45.0, "BigBasket": 46.0, "Flipkart Minutes": 44.0},
+        "rates": {"Blinkit": 48.0, "Zepto": 45.0, "BigBasket": 46.0, "Flipkart Minutes": 44.0, "Instamart": 47.0},
     },
     {
-        "keywords": ("biscuits", "biscuit", "butter biscuits", "cookies", "good day", "parle"),
+        "exact_keywords": ("britannia good day butter biscuits 200g", "butter biscuits", "good day butter biscuits"),
+        "suggestion_aliases": ("biscuits", "biscuit", "good day", "cookies", "butter biscuits"),
         "category": "grocery",
-        "title": "Britannia Good Day Cashew Butter Biscuits · 200 g",
+        "brand": "Britannia",
+        "variant": "200g",
+        "title": "Britannia Good Day Butter Biscuits 200g",
+        "search_query": "Britannia Good Day Butter Biscuits 200g",
         "image_query": "Digestive biscuit",
-        "rates": {"Blinkit": 42.0, "Zepto": 39.0, "BigBasket": 40.0, "Flipkart Minutes": 38.0, "Amazon": 41.0},
+        "rates": {"Blinkit": 42.0, "Zepto": 39.0, "BigBasket": 40.0, "Flipkart Minutes": 38.0, "Instamart": 40.0, "Amazon": 41.0},
     },
     {
-        "keywords": ("maggi", "noodles", "instant noodles", "yippee"),
+        "exact_keywords": ("maggi 2-minute masala noodles (pack of 4)", "maggi 2-minute masala noodles pack of 4", "maggi noodles", "maggi masala"),
+        "suggestion_aliases": ("maggi", "noodles", "instant noodles", "snacks"),
         "category": "grocery",
-        "title": "Maggi 2-Minute Masala Instant Noodles · Pack of 4",
+        "brand": "Maggi",
+        "variant": "Pack of 4",
+        "title": "Maggi 2-Minute Masala Noodles (Pack of 4)",
+        "search_query": "Maggi 2-Minute Masala Noodles Pack of 4",
         "image_query": "Instant noodles",
-        "rates": {"Blinkit": 56.0, "Zepto": 54.0, "BigBasket": 55.0, "Flipkart Minutes": 52.0, "Amazon": 58.0},
+        "rates": {"Blinkit": 56.0, "Zepto": 54.0, "BigBasket": 55.0, "Flipkart Minutes": 52.0, "Instamart": 55.0, "Amazon": 58.0},
     },
     {
-        "keywords": ("namkeen", "bhujia", "haldiram", "sev"),
+        "exact_keywords": ("haldiram's classic aloo bhujia namkeen 400g", "haldiram aloo bhujia namkeen 400g", "haldiram namkeen bhujia"),
+        "suggestion_aliases": ("namkeen", "bhujia", "haldiram", "snacks"),
         "category": "grocery",
-        "title": "Haldiram's Classic Aloo Bhujia Namkeen · 400 g",
+        "brand": "Haldiram's",
+        "variant": "400g",
+        "title": "Haldiram's Classic Aloo Bhujia Namkeen 400g",
+        "search_query": "Haldiram Aloo Bhujia Namkeen 400g",
         "image_query": "Bikaneri bhujia",
-        "rates": {"Blinkit": 108.0, "Zepto": 102.0, "BigBasket": 104.0, "Flipkart Minutes": 99.0, "Amazon": 110.0},
+        "rates": {"Blinkit": 108.0, "Zepto": 102.0, "BigBasket": 104.0, "Flipkart Minutes": 99.0, "Instamart": 105.0, "Amazon": 110.0},
     },
     {
-        "keywords": ("samosa", "frozen samosa", "frozen snacks", "samosa/frozen snacks", "mccain", "french fries"),
+        "exact_keywords": ("mccain crispy punjabi samosa 360g", "frozen samosa snacks", "mccain punjabi samosa"),
+        "suggestion_aliases": ("samosa", "frozen samosa", "frozen snacks", "mccain", "snacks"),
         "category": "grocery",
-        "title": "McCain Crispy Punjabi Samosa & Frozen Snacks · 360 g",
+        "brand": "McCain",
+        "variant": "360g",
+        "title": "McCain Crispy Punjabi Samosa 360g",
+        "search_query": "McCain Crispy Punjabi Samosa 360g",
         "image_query": "Samosa",
-        "rates": {"Blinkit": 145.0, "Zepto": 138.0, "BigBasket": 139.0, "Flipkart Minutes": 134.0},
+        "rates": {"Blinkit": 145.0, "Zepto": 138.0, "BigBasket": 139.0, "Flipkart Minutes": 134.0, "Instamart": 140.0},
     },
+
     # Dinner & Late Night Essentials
     {
-        "keywords": ("ice cream", "vanilla ice cream", "kwality", "amul ice cream"),
+        "exact_keywords": ("amul classic vanilla ice cream 750ml", "amul vanilla ice cream 750ml", "vanilla ice cream"),
+        "suggestion_aliases": ("ice cream", "vanilla ice cream", "amul ice cream", "dessert"),
         "category": "grocery",
-        "title": "Amul Real Milk Classic Vanilla Ice Cream · 750 ml Tub",
+        "brand": "Amul",
+        "variant": "750ml",
+        "title": "Amul Classic Vanilla Ice Cream 750ml",
+        "search_query": "Amul Vanilla Ice Cream 750ml",
         "image_query": "Ice cream",
-        "rates": {"Blinkit": 165.0, "Zepto": 158.0, "BigBasket": 160.0, "Flipkart Minutes": 154.0},
+        "rates": {"Blinkit": 165.0, "Zepto": 158.0, "BigBasket": 160.0, "Flipkart Minutes": 154.0, "Instamart": 162.0},
     },
     {
-        "keywords": ("chocolates", "chocolate", "dairy milk", "dairy milk chocolates", "cadbury", "silk"),
+        "exact_keywords": ("cadbury dairy milk silk chocolate 150g", "dairy milk chocolates", "dairy milk silk 150g"),
+        "suggestion_aliases": ("chocolate", "chocolates", "dairy milk", "cadbury", "silk"),
         "category": "grocery",
-        "title": "Cadbury Dairy Milk Silk Chocolate Bar · 150 g",
+        "brand": "Cadbury",
+        "variant": "150g",
+        "title": "Cadbury Dairy Milk Silk Chocolate 150g",
+        "search_query": "Cadbury Dairy Milk Silk Chocolate 150g",
         "image_query": "Chocolate bar",
-        "rates": {"Blinkit": 185.0, "Zepto": 176.0, "BigBasket": 179.0, "Flipkart Minutes": 172.0, "Amazon": 182.0},
+        "rates": {"Blinkit": 185.0, "Zepto": 176.0, "BigBasket": 179.0, "Flipkart Minutes": 172.0, "Instamart": 178.0, "Amazon": 182.0},
     },
     {
-        "keywords": ("ready-to-eat", "ready to eat", "ready-to-eat meals", "mtr", "dal makhani", "instant meal"),
+        "exact_keywords": ("mtr ready-to-eat dal makhani 300g", "mtr ready to eat dal makhani 300g", "ready to eat dal makhani"),
+        "suggestion_aliases": ("ready to eat", "ready-to-eat", "dal makhani", "mtr", "meals"),
         "category": "grocery",
-        "title": "MTR Ready-to-Eat Dal Makhani Meal · 300 g Pouch",
+        "brand": "MTR",
+        "variant": "300g",
+        "title": "MTR Ready-to-Eat Dal Makhani 300g",
+        "search_query": "MTR Ready to Eat Dal Makhani 300g",
         "image_query": "Dal makhani",
-        "rates": {"Blinkit": 125.0, "Zepto": 118.0, "BigBasket": 119.0, "Flipkart Minutes": 115.0, "Amazon": 122.0},
+        "rates": {"Blinkit": 125.0, "Zepto": 118.0, "BigBasket": 119.0, "Flipkart Minutes": 115.0, "Instamart": 120.0, "Amazon": 122.0},
     },
-    # Fashion & Electronics Staples
+
+    # Fashion Staples
     {
-        "keywords": ("t-shirt", "tshirt", "polo tee", "men's t-shirt"),
+        "exact_keywords": ("u.s. polo assn. cotton slim fit men's t-shirt", "us polo cotton slim fit mens t-shirt", "cotton slim fit polo t-shirt"),
+        "suggestion_aliases": ("t-shirt", "tshirt", "polo tee", "shirt", "clothes"),
         "category": "fashion",
-        "title": "Solid Cotton Slim Fit Polo Men's T-Shirt",
+        "brand": "U.S. Polo Assn.",
+        "variant": "Slim Fit Cotton",
+        "title": "U.S. Polo Assn. Cotton Slim Fit Men's T-Shirt",
+        "search_query": "US Polo Cotton Slim Fit Mens T-Shirt",
         "image_query": "t-shirt apparel",
-        "rates": {"Myntra": 449.0, "Meesho": 299.0, "Amazon": 399.0, "Flipkart": 379.0},
+        "rates": {"Myntra": 699.0, "Amazon": 649.0, "Flipkart": 629.0},
     },
     {
-        "keywords": ("kurta", "kurti"),
+        "exact_keywords": ("manyavar pure cotton straight casual kurta", "pure cotton straight casual kurta"),
+        "suggestion_aliases": ("kurta", "kurti", "ethnic wear", "clothes"),
         "category": "fashion",
-        "title": "Pure Cotton Straight Casual Kurta",
+        "brand": "Manyavar",
+        "variant": "Pure Cotton",
+        "title": "Manyavar Pure Cotton Straight Casual Kurta",
+        "search_query": "Pure Cotton Straight Casual Kurta",
         "image_query": "indian kurta clothing",
-        "rates": {"Myntra": 699.0, "Meesho": 429.0, "Amazon": 589.0, "Flipkart": 549.0},
+        "rates": {"Myntra": 899.0, "Meesho": 549.0, "Amazon": 799.0, "Flipkart": 749.0},
     },
     {
-        "keywords": ("sneakers", "running shoes"),
+        "exact_keywords": ("campus mesh cushion running sneakers", "campus mesh running sneakers shoes"),
+        "suggestion_aliases": ("sneakers", "shoes", "running shoes", "footwear"),
         "category": "fashion",
-        "title": "Lightweight Mesh Cushion Running Sneakers",
+        "brand": "Campus",
+        "variant": "Mesh Cushion",
+        "title": "Campus Mesh Cushion Running Sneakers",
+        "search_query": "Campus Mesh Running Sneakers Shoes",
         "image_query": "running sneakers shoes",
-        "rates": {"Myntra": 1299.0, "Meesho": 749.0, "Amazon": 1099.0, "Flipkart": 999.0},
-    },
-    {
-        "keywords": ("earbuds", "tws", "bluetooth earbuds", "airpods"),
-        "category": "electronics",
-        "title": "ANC True Wireless Bluetooth 5.3 Earbuds (40H Playback)",
-        "image_query": "wireless earbuds headphones",
-        "rates": {"Amazon": 1199.0, "Flipkart": 1149.0, "Blinkit": 1299.0, "Zepto": 1249.0, "Meesho": 899.0},
+        "rates": {"Myntra": 1299.0, "Meesho": 849.0, "Amazon": 1099.0, "Flipkart": 999.0},
     },
 ]
+
+NO_EXACT_MATCH_MESSAGE = "No exact product match found. Please select a valid product from suggestions"
+
+INVALID_NON_PRODUCT_TERMS = {
+    "aadhaar",
+    "aadhar",
+    "uidai",
+    "pan",
+    "pancard",
+    "pan card",
+    "voter",
+    "voter id",
+    "passport",
+    "driving license",
+    "ration card",
+    "otp",
+    "password",
+    "login",
+    "asdf",
+    "asdfgh",
+    "asdfghjkl",
+    "qwerty",
+    "zxcvbn",
+    "test",
+    "testing",
+    "hello",
+    "hi",
+    "abc",
+    "xyz",
+}
+
+
+def normalize_query_text(raw: str) -> str:
+    cleaned = re.sub(r"[^\w\s.+-]", " ", raw.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_invalid_product_query(raw: str) -> bool:
+    clean = normalize_query_text(raw)
+    if len(clean) < 2:
+        return True
+    if re.fullmatch(r"\d+", clean.replace(" ", "")):
+        return True
+    if clean in INVALID_NON_PRODUCT_TERMS:
+        return True
+    words = [w for w in clean.split(" ") if w]
+    if any(w in INVALID_NON_PRODUCT_TERMS for w in words):
+        return True
+    if len(words) == 1:
+        w = words[0]
+        if re.search(r"(.)\1{4,}", w):
+            return True
+        if len(w) >= 6 and not re.search(r"[aeiouy0-9]", w):
+            return True
+    return False
+
 
 TIME_SLOTS_CONFIG: dict[str, dict[str, Any]] = {
     "morning": {
         "label": "Morning Essentials ☀️",
         "headline": "🔥 Trending Now for Morning · Best Deals Near You (Pincode {pincode})",
         "subheadline": "Fresh breakfast essentials compared live across Zepto, Blinkit, Flipkart Minutes & BigBasket",
-        "default_query": "Amul Milk 500ml",
+        "default_query": "Amul Taaza Toned Milk 500ml",
         "chips": [
-            {"label": "Milk", "query": "Amul Milk 500ml", "category": "grocery"},
-            {"label": "Bread", "query": "White Bread 400g", "category": "grocery"},
-            {"label": "Eggs", "query": "Farm Fresh Eggs 12 pcs", "category": "grocery"},
-            {"label": "Butter", "query": "Amul Butter 100g", "category": "grocery"},
+            {"label": "Milk", "query": "Amul Taaza Toned Milk 500ml", "category": "grocery"},
+            {"label": "Bread", "query": "Harvest Gold White Bread 400g", "category": "grocery"},
+            {"label": "Eggs", "query": "Farm Fresh White Eggs 12 pcs", "category": "grocery"},
+            {"label": "Butter", "query": "Amul Pasteurised Butter 100g", "category": "grocery"},
             {"label": "Tea/Coffee", "query": "Tata Tea Gold 250g", "category": "grocery"},
-            {"label": "Poha", "query": "Thick Poha 500g", "category": "grocery"},
-            {"label": "Fruits", "query": "Fresh Fruits Shimla Apples", "category": "grocery"},
+            {"label": "Poha", "query": "Tata Sampann Thick Poha 500g", "category": "grocery"},
+            {"label": "Fruits", "query": "Royal Gala Apple 1kg", "category": "grocery"},
         ],
     },
     "afternoon": {
         "label": "Lunch & Kitchen Staples 🍛",
         "headline": "🍛 Best Lunch Deals Near You (Pincode {pincode})",
         "subheadline": "Top kitchen staples & midday essentials ranked cheapest-first across quick-commerce stores",
-        "default_query": "Toor Dal 1kg",
+        "default_query": "Tata Sampann Toor Dal 1kg",
         "chips": [
-            {"label": "Dal", "query": "Toor Dal 1kg", "category": "grocery"},
-            {"label": "Basmati Rice", "query": "Basmati Rice 1kg", "category": "grocery"},
-            {"label": "Atta", "query": "Aashirvaad Atta 5kg", "category": "grocery"},
-            {"label": "Cooking Oil", "query": "Fortune Cooking Oil 1L", "category": "grocery"},
-            {"label": "Paneer", "query": "Fresh Paneer 200g", "category": "grocery"},
-            {"label": "Curd", "query": "Amul Dahi Curd 400g", "category": "grocery"},
-            {"label": "Cold Drinks", "query": "Cold Drinks Coca Cola", "category": "grocery"},
+            {"label": "Dal", "query": "Tata Sampann Toor Dal 1kg", "category": "grocery"},
+            {"label": "Basmati Rice", "query": "India Gate Classic Basmati Rice 1kg", "category": "grocery"},
+            {"label": "Atta", "query": "Aashirvaad Shudh Chakki Atta 5kg", "category": "grocery"},
+            {"label": "Cooking Oil", "query": "Fortune Sunlite Sunflower Oil 1L", "category": "grocery"},
+            {"label": "Paneer", "query": "Amul Malai Fresh Paneer 200g", "category": "grocery"},
+            {"label": "Curd", "query": "Amul Masti Dahi Curd 400g", "category": "grocery"},
+            {"label": "Cold Drinks", "query": "Coca Cola Soft Drink 750ml", "category": "grocery"},
         ],
     },
     "evening": {
         "label": "Evening Cravings ☕",
         "headline": "🔥 Trending Now for Evening Snacks · Deals Near You (Pincode {pincode})",
         "subheadline": "Chai-time snacks, instant noodles & crispy bites delivered in 10 minutes at the lowest price",
-        "default_query": "Maggi Noodles",
+        "default_query": "Maggi 2-Minute Masala Noodles Pack of 4",
         "chips": [
-            {"label": "Snacks", "query": "Potato Chips Snacks", "category": "grocery"},
-            {"label": "Biscuits", "query": "Butter Biscuits", "category": "grocery"},
-            {"label": "Maggi", "query": "Maggi Noodles", "category": "grocery"},
-            {"label": "Namkeen", "query": "Haldiram Namkeen Bhujia", "category": "grocery"},
+            {"label": "Snacks", "query": "Lays Magic Masala Potato Chips 90g", "category": "grocery"},
+            {"label": "Biscuits", "query": "Britannia Good Day Butter Biscuits 200g", "category": "grocery"},
+            {"label": "Maggi", "query": "Maggi 2-Minute Masala Noodles Pack of 4", "category": "grocery"},
+            {"label": "Namkeen", "query": "Haldiram Aloo Bhujia Namkeen 400g", "category": "grocery"},
             {"label": "Tea", "query": "Tata Tea Gold 250g", "category": "grocery"},
-            {"label": "Samosa/Frozen Snacks", "query": "Frozen Samosa Snacks", "category": "grocery"},
+            {"label": "Samosa/Frozen Snacks", "query": "McCain Crispy Punjabi Samosa 360g", "category": "grocery"},
         ],
     },
     "night": {
         "label": "Dinner & Late Night Essentials 🌙",
         "headline": "🌙 Dinner & Late Night Deals Near You (Pincode {pincode})",
         "subheadline": "Dinner staples, desserts & late-night cravings compared across 10-minute delivery stores",
-        "default_query": "Fresh Paneer 200g",
+        "default_query": "Amul Malai Fresh Paneer 200g",
         "chips": [
-            {"label": "Atta", "query": "Aashirvaad Atta 5kg", "category": "grocery"},
-            {"label": "Rice", "query": "Basmati Rice 1kg", "category": "grocery"},
-            {"label": "Dal", "query": "Toor Dal 1kg", "category": "grocery"},
-            {"label": "Paneer", "query": "Fresh Paneer 200g", "category": "grocery"},
-            {"label": "Ice Cream", "query": "Vanilla Ice Cream", "category": "grocery"},
-            {"label": "Chocolates", "query": "Dairy Milk Chocolates", "category": "grocery"},
-            {"label": "Ready-to-Eat Meals", "query": "Ready to Eat Dal Makhani", "category": "grocery"},
+            {"label": "Atta", "query": "Aashirvaad Shudh Chakki Atta 5kg", "category": "grocery"},
+            {"label": "Rice", "query": "India Gate Classic Basmati Rice 1kg", "category": "grocery"},
+            {"label": "Dal", "query": "Tata Sampann Toor Dal 1kg", "category": "grocery"},
+            {"label": "Paneer", "query": "Amul Malai Fresh Paneer 200g", "category": "grocery"},
+            {"label": "Ice Cream", "query": "Amul Vanilla Ice Cream 750ml", "category": "grocery"},
+            {"label": "Chocolates", "query": "Cadbury Dairy Milk Silk Chocolate 150g", "category": "grocery"},
+            {"label": "Ready-to-Eat Meals", "query": "MTR Ready to Eat Dal Makhani 300g", "category": "grocery"},
         ],
     },
 }
@@ -822,6 +1478,7 @@ def get_ist_time_context() -> tuple[str, str]:
     ampm = "PM" if now_ist.hour >= 12 else "AM"
     return slot, f"{h12}:{now_ist.minute:02d} {ampm} IST"
 
+
 DYNAMIC_IMAGE_CACHE: dict[str, str] = {}
 MAX_IMAGE_CACHE = 400
 
@@ -830,154 +1487,551 @@ def matches_whole_keyword(query_lower: str, keyword: str) -> bool:
     return bool(re.search(rf"(?:^|\b|\s){re.escape(keyword)}(?:$|\b|\s)", query_lower))
 
 
-def find_best_catalog_match(query_lower: str) -> Optional[dict[str, Any]]:
+def find_exact_catalog_match(raw_query: str) -> Optional[dict[str, Any]]:
+    q_norm = normalize_query_text(raw_query)
+    if not q_norm:
+        return None
     best = None
     best_score = 0
     for entry in ALL_IN_ONE_CATALOG:
-        entry_score = 0
-        for kw in entry["keywords"]:
-            if matches_whole_keyword(query_lower, kw) and len(kw) > entry_score:
-                entry_score = len(kw)
-        if entry_score > best_score:
-            best_score = entry_score
+        title_norm = normalize_query_text(entry["title"])
+        search_norm = normalize_query_text(entry["search_query"])
+        score = 0
+        if q_norm == title_norm or q_norm == search_norm:
+            score = 1000 + len(title_norm)
+        else:
+            for kw in entry["exact_keywords"]:
+                kw_norm = normalize_query_text(kw)
+                if q_norm == kw_norm:
+                    score = max(score, 500 + len(kw_norm))
+                elif matches_whole_keyword(q_norm, kw_norm):
+                    score = max(score, 200 + len(kw_norm))
+        if score > best_score:
+            best_score = score
             best = entry
     return best
 
 
-def simplify_image_query(raw_query: str) -> str:
-    cleaned = re.sub(r"\b\d+\s*(ml|l|ltr|kg|g|gm|gms|pcs|pack|inch|gb|tb|w|mah)\b", " ", raw_query, flags=re.I)
-    cleaned = re.sub(r"[^\w\s-]", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+FOOD_DISH_SUGGESTIONS: list[dict[str, Any]] = [
+    {
+        "title": "Hyderabadi Chicken Biryani",
+        "search_query": "Hyderabadi Chicken Biryani",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Full Plate",
+        "exact_keywords": ("hyderabadi chicken biryani", "chicken biryani", "biryani"),
+        "suggestion_aliases": ("biryani", "chicken biryani", "hyderabadi", "food", "swiggy", "zomato"),
+    },
+    {
+        "title": "Veg Dum Biryani",
+        "search_query": "Veg Dum Biryani",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Full Plate",
+        "exact_keywords": ("veg dum biryani", "veg biryani", "biryani"),
+        "suggestion_aliases": ("biryani", "veg biryani", "dum biryani", "food", "swiggy", "zomato"),
+    },
+    {
+        "title": "Margherita Cheese Pizza",
+        "search_query": "Margherita Cheese Pizza",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Regular / Medium",
+        "exact_keywords": ("margherita cheese pizza", "margherita pizza", "cheese pizza", "pizza"),
+        "suggestion_aliases": ("pizza", "margherita", "dominos", "pizza hut", "food", "swiggy", "zomato"),
+    },
+    {
+        "title": "Farmhouse Veg Pizza",
+        "search_query": "Farmhouse Veg Pizza",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Medium",
+        "exact_keywords": ("farmhouse veg pizza", "farmhouse pizza", "veg pizza"),
+        "suggestion_aliases": ("pizza", "farmhouse", "veg pizza", "dominos", "food"),
+    },
+    {
+        "title": "Crispy Veg Burger Meal",
+        "search_query": "Crispy Veg Burger",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Burger & Fries",
+        "exact_keywords": ("crispy veg burger", "veg burger", "burger meal", "burger"),
+        "suggestion_aliases": ("burger", "mcdonalds", "burger king", "kfc", "food", "swiggy", "zomato"),
+    },
+    {
+        "title": "Paneer Butter Masala",
+        "search_query": "Paneer Butter Masala",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Main Course",
+        "exact_keywords": ("paneer butter masala", "shahi paneer", "kadhai paneer"),
+        "suggestion_aliases": ("paneer", "butter masala", "north indian", "dinner", "curry", "food"),
+    },
+    {
+        "title": "South Indian Masala Dosa",
+        "search_query": "Masala Dosa",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "With Sambar & Chutney",
+        "exact_keywords": ("masala dosa", "south indian masala dosa", "dosa"),
+        "suggestion_aliases": ("dosa", "masala dosa", "idli", "south indian", "breakfast", "food"),
+    },
+    {
+        "title": "Butter Chicken & Garlic Naan",
+        "search_query": "Butter Chicken Naan",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "Combo",
+        "exact_keywords": ("butter chicken", "butter chicken naan", "butter chicken garlic naan"),
+        "suggestion_aliases": ("butter chicken", "chicken", "naan", "north indian", "dinner", "food"),
+    },
+    {
+        "title": "Veg Steamed Momos (8 pcs)",
+        "search_query": "Veg Steamed Momos",
+        "category": "food",
+        "brand": "Swiggy & Zomato",
+        "variant": "8 pcs",
+        "exact_keywords": ("veg steamed momos", "momos", "steamed momos", "tandoori momos"),
+        "suggestion_aliases": ("momos", "momo", "dumplings", "evening snacks", "food"),
+    },
+]
+
+FOOD_QUERY_REGEX = re.compile(
+    r"\b(biryani|pizza|burger|dosa|idli|momos?|paneer butter masala|butter chicken|thali|chowmein|manchurian|pasta|shawarma|sandwich|pav bhaji|chole bhature|swiggy|zomato|restaurant|tandoori|kebab|naan|paratha)\b",
+    flags=re.I,
+)
+
+PINCODE_PREFIX_COORDS: dict[str, tuple[float, float]] = {
+    "11": (28.6139, 77.2090),
+    "12": (28.4595, 77.0266),
+    "20": (28.5355, 77.3910),
+    "30": (26.9124, 75.7873),
+    "38": (23.0225, 72.5714),
+    "40": (19.0760, 72.8777),
+    "41": (18.5204, 73.8567),
+    "45": (22.7196, 75.8577),
+    "46": (23.2599, 77.4126),
+    "48": (23.1815, 79.9864),
+    "50": (17.3850, 78.4867),
+    "56": (12.9716, 77.5946),
+    "60": (13.0827, 80.2707),
+    "70": (22.5726, 88.3639),
+}
 
 
-async def fetch_wikipedia_thumbnail(client: httpx.AsyncClient, search_term: str) -> str:
-    if not search_term:
-        return ""
+def is_food_query(raw: str) -> bool:
+    return bool(FOOD_QUERY_REGEX.search(raw or ""))
+
+
+def resolve_pincode_coords(pincode: str) -> tuple[float, float]:
+    prefix = (pincode or "").strip()[:2]
+    return PINCODE_PREFIX_COORDS.get(prefix, (23.1815, 79.9864))
+
+
+def build_food_quick_links(query: str, cfg: AppConfig) -> list[dict[str, str]]:
+    clean = sanitize_store_search_query(query) or "Biryani"
+    swiggy_direct = f"https://www.swiggy.com/search?query={quote_plus(clean)}"
+    zomato_direct = f"https://www.zomato.com/search?q={quote_plus(clean)}"
+    return [
+        {
+            "platform": "Swiggy",
+            "cta_label": "Order on Swiggy",
+            "brand_color": "#FC8019",
+            "affiliate_url": wrap_cuelinks_affiliate_url(swiggy_direct, cfg),
+        },
+        {
+            "platform": "Zomato",
+            "cta_label": "Order on Zomato",
+            "brand_color": "#E23744",
+            "affiliate_url": wrap_cuelinks_affiliate_url(zomato_direct, cfg),
+        },
+    ]
+
+
+def parse_food_numeric_price(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        num = float(val)
+    else:
+        cleaned = re.sub(r"[^0-9.]", "", str(val or "").replace(",", ""))
+        try:
+            num = float(cleaned)
+        except ValueError:
+            return 0.0
+    if num <= 0:
+        return 0.0
+    # Swiggy menu APIs frequently return prices in paise (e.g. 24900 == ₹249)
+    if num >= 10000:
+        num = round(num / 100.0, 2)
+    return num if 15.0 <= num <= 10000.0 else 0.0
+
+
+def get_product_suggestions(raw_query: str, category: str = "all", limit: int = 7) -> list[dict[str, str]]:
+    q = normalize_query_text(raw_query)
+    if len(q) < 2 or is_invalid_product_query(q):
+        if category == "food":
+            return [
+                {
+                    "title": e["title"],
+                    "search_query": e["search_query"],
+                    "category": "food",
+                    "brand": e["brand"],
+                    "variant": e["variant"],
+                }
+                for e in FOOD_DISH_SUGGESTIONS[:limit]
+            ]
+        return []
+    tokens = [t for t in q.split(" ") if t]
+    catalog_pool: list[dict[str, Any]] = (
+        FOOD_DISH_SUGGESTIONS if category == "food" else [*ALL_IN_ONE_CATALOG, *FOOD_DISH_SUGGESTIONS]
+    )
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for entry in catalog_pool:
+        if category != "all" and entry["category"] != category:
+            continue
+        title_low = entry["title"].lower()
+        brand_low = entry["brand"].lower()
+        alias_text = " ".join((*entry["exact_keywords"], *entry["suggestion_aliases"])).lower()
+        haystack = f"{title_low} {brand_low} {alias_text}"
+        score = 0
+        if title_low == q:
+            score += 100
+        elif title_low.startswith(q):
+            score += 70
+        elif q in title_low:
+            score += 50
+        elif any(a == q for a in entry["suggestion_aliases"]):
+            score += 45
+        elif any(a.startswith(q) or q in a for a in entry["suggestion_aliases"]):
+            score += 32
+        elif all(t in haystack for t in tokens):
+            score += 28
+        else:
+            matched = [t for t in tokens if len(t) >= 2 and t in haystack]
+            if matched and len(matched) >= max(1, (len(tokens) * 3 + 4) // 5):
+                score += len(matched) * 10
+        if score > 0:
+            scored.append((score, entry))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if not scored and category == "food":
+        return [
+            {
+                "title": e["title"],
+                "search_query": e["search_query"],
+                "category": "food",
+                "brand": e["brand"],
+                "variant": e["variant"],
+            }
+            for e in FOOD_DISH_SUGGESTIONS[:limit]
+        ]
+    return [
+        {
+            "title": entry["title"],
+            "search_query": entry["search_query"],
+            "category": entry["category"],
+            "brand": entry["brand"],
+            "variant": entry["variant"],
+        }
+        for _, entry in scored[:limit]
+    ]
+
+
+GENERIC_STOCK_IMAGE_DOMAINS = (
+    "unsplash.com",
+    "images.unsplash.com",
+    "pexels.com",
+    "images.pexels.com",
+    "pixabay.com",
+    "pollinations.ai",
+    "image.pollinations.ai",
+    "wikipedia.org",
+    "wikimedia.org",
+    "upload.wikimedia.org",
+    "picsum.photos",
+    "placehold.co",
+    "via.placeholder.com",
+)
+
+
+def is_real_product_packaging_url(raw_url: str) -> bool:
+    if not raw_url or not is_safe_http_url(raw_url):
+        return False
     try:
-        resp = await client.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": search_term,
-                "gsrlimit": "4",
-                "prop": "pageimages",
-                "piprop": "thumbnail",
-                "pithumbsize": "400",
-                "format": "json",
-            },
-            headers={"User-Agent": "JhatpatCompare/2.0 (https://jhatpatcompare.app)"},
-        )
-        if resp.status_code != 200:
-            return ""
-        pages = resp.json().get("query", {}).get("pages", {})
-        sorted_pages = sorted(pages.values(), key=lambda p: p.get("index", 99))
-        svg_fallback = ""
-        for p in sorted_pages:
-            src = str(p.get("thumbnail", {}).get("source") or "")
-            if not src or not is_safe_http_url(src):
+        host = (urlparse(raw_url).hostname or "").lower()
+        return not any(host == d or host.endswith(f".{d}") for d in GENERIC_STOCK_IMAGE_DOMAINS)
+    except Exception:
+        return False
+
+
+def is_usable_product_image_or_badge(raw_url: str) -> bool:
+    if not raw_url:
+        return False
+    if raw_url.startswith("data:image/svg+xml;utf8,"):
+        return True
+    return is_real_product_packaging_url(raw_url)
+
+
+KNOWN_INDIAN_BRANDS = (
+    "amul", "aashirvaad", "tata", "fortune", "maggi", "britannia", "haldiram",
+    "mother dairy", "harvest gold", "india gate", "coca-cola", "coca cola",
+    "cadbury", "surf excel", "dove", "dettol", "dabur", "patanjali", "nestle",
+    "kwality", "iphone", "apple", "samsung", "redmi", "xiaomi", "vivo",
+    "oneplus", "realme", "boat", "lays", "parle", "kurkure", "saffola",
+    "mdh", "everest", "kissan", "bru", "nescafe", "red label", "taj mahal",
+    "pepsi", "sprite", "thums up", "frooti", "real", "tropicana",
+)
+
+
+def extract_brand_and_pack_tokens(query: str) -> tuple[list[str], list[str], list[str]]:
+    low = query.lower()
+    brands = [b for b in KNOWN_INDIAN_BRANDS if b in low]
+    packs = [
+        re.sub(r"\s+", "", m.group(1))
+        for m in re.finditer(r"\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pack))\b", low)
+    ]
+    words = [w for w in re.sub(r"[^a-z0-9\s]", " ", low).split() if len(w) >= 3 and not w.isdigit()]
+    return brands, packs, words
+
+
+def score_brand_pack_image_candidate(candidate_title: str, query: str) -> int:
+    brands, packs, words = extract_brand_and_pack_tokens(query)
+    cand_low = candidate_title.lower()
+    cand_compact = re.sub(r"\s+", "", cand_low)
+    if brands and not any(b in cand_low for b in brands):
+        return -1
+    score = 0
+    for b in brands:
+        if b in cand_low:
+            score += 60
+    for p in packs:
+        if p in cand_compact:
+            score += 35
+    for w in words:
+        if w in cand_low:
+            score += 10
+    return score
+
+
+def build_branded_initials_badge_url(query: str) -> str:
+    clean = re.sub(r"[<>&\"']", " ", query)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    brands, packs, _ = extract_brand_and_pack_tokens(clean)
+    words = [w for w in clean.split(" ") if w]
+    brand_label = (brands[0] if brands else (words[0] if words else "JP")).upper()
+    if len(words) >= 2:
+        initials = f"{words[0][0]}{words[1][0]}".upper()
+    else:
+        initials = brand_label[:2].upper()
+    pack_label = packs[0].upper() if packs else ""
+    header_line = f"{brand_label} • {pack_label}" if pack_label else brand_label
+    title_line = clean[:26]
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">'
+        '<rect width="240" height="240" rx="28" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="4"/>'
+        '<circle cx="120" cy="96" r="46" fill="#059669"/>'
+        f'<text x="120" y="110" text-anchor="middle" font-family="Arial, sans-serif" font-size="34" font-weight="900" fill="#FFFFFF">{initials}</text>'
+        f'<text x="120" y="172" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="800" fill="#0F172A">{header_line}</text>'
+        f'<text x="120" y="196" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">{title_line}</text>'
+        "</svg>"
+    )
+    return f"data:image/svg+xml;utf8,{quote(svg)}"
+
+
+async def fetch_rapidapi_product_photo(
+    client: httpx.AsyncClient,
+    product_query: str,
+    rapidapi_key: str,
+) -> str:
+    if not product_query or not rapidapi_key:
+        return ""
+    candidates = [
+        (
+            "https://real-time-product-search.p.rapidapi.com/search",
+            "real-time-product-search.p.rapidapi.com",
+            {"q": product_query, "country": "in", "language": "en", "limit": "8"},
+        ),
+        (
+            "https://real-time-amazon-data.p.rapidapi.com/search",
+            "real-time-amazon-data.p.rapidapi.com",
+            {"query": product_query, "country": "IN", "page": "1"},
+        ),
+    ]
+    best_url = ""
+    best_score = -1
+    for url, host, params in candidates:
+        try:
+            resp = await client.get(
+                url,
+                params=params,
+                headers={
+                    "x-rapidapi-key": rapidapi_key,
+                    "x-rapidapi-host": host,
+                },
+                timeout=4.5,
+            )
+            if resp.status_code != 200:
                 continue
-            if ".svg" not in src.lower():
-                return src
-            if not svg_fallback:
-                svg_fallback = src
-        return svg_fallback
-    except Exception:
-        return ""
+            payload = resp.json()
+            data_block = payload.get("data") if isinstance(payload, dict) else None
+            raw_list = (
+                data_block
+                if isinstance(data_block, list)
+                else (data_block.get("products") or data_block.get("items") or [])
+                if isinstance(data_block, dict)
+                else []
+            )
+            for item in raw_list[:10]:
+                if not isinstance(item, dict):
+                    continue
+                img = str(
+                    item.get("product_photo")
+                    or (
+                        item.get("product_photos")[0]
+                        if isinstance(item.get("product_photos"), list) and item.get("product_photos")
+                        else ""
+                    )
+                    or item.get("image_url")
+                    or item.get("image")
+                    or item.get("thumbnail")
+                    or ""
+                ).strip()
+                if not is_real_product_packaging_url(img):
+                    continue
+                item_title = str(item.get("product_title") or item.get("title") or item.get("name") or "").strip()
+                offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
+                store_name = str(offer.get("store_name") or item.get("store_name") or item.get("platform") or "").lower()
+                score = score_brand_pack_image_candidate(item_title or product_query, product_query)
+                if score < 0:
+                    continue
+                if any(s in store_name for s in ("blinkit", "zepto", "bigbasket", "amazon", "flipkart", "instamart")):
+                    score += 20
+                if score > best_score:
+                    best_score = score
+                    best_url = img
+            if best_url and best_score >= 50:
+                return best_url
+        except Exception:
+            continue
+    return best_url
 
 
-async def fetch_wikimedia_commons_image(client: httpx.AsyncClient, search_term: str) -> str:
-    if not search_term:
+async def fetch_openfoodfacts_india_image(client: httpx.AsyncClient, branded_query: str) -> str:
+    """Fetches real Indian retail product packaging photos matching full product title + brand."""
+    clean_search = re.sub(r"\s+", " ", branded_query).strip()
+    if len(clean_search) < 3:
         return ""
+    stripped_pack = re.sub(r"\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|pcs|pack)\b", " ", clean_search, flags=re.I)
+    stripped_pack = re.sub(
+        r"\b(shudh|chakki|malai|fresh|toned|full\s*cream|pasteurised|unpolished|classic|refined|original)\b",
+        " ",
+        stripped_pack,
+        flags=re.I,
+    )
+    stripped_pack = re.sub(r"\s+", " ", stripped_pack).strip()
+    terms = []
+    for t in (clean_search, stripped_pack):
+        if len(t) >= 3 and t not in terms:
+            terms.append(t)
+
+    for term in terms:
+        try:
+            resp = await client.get(
+                "https://world.openfoodfacts.org/cgi/search.pl",
+                params={
+                    "search_terms": term,
+                    "search_simple": "1",
+                    "action": "process",
+                    "json": "1",
+                    "page_size": "6",
+                    "fields": "product_name,brands,quantity,image_front_url,image_front_small_url,image_url",
+                },
+                headers={"User-Agent": "JhatpatCompare/2.0 (https://jhatpatcompare.app)"},
+                timeout=2.8,
+            )
+            if resp.status_code != 200:
+                continue
+            products = resp.json().get("products") or []
+            best_url = ""
+            best_score = -1
+            for prod in products:
+                if not isinstance(prod, dict):
+                    continue
+                img = str(
+                    prod.get("image_front_url") or prod.get("image_url") or prod.get("image_front_small_url") or ""
+                ).strip()
+                if not is_real_product_packaging_url(img) or "invalid" in img.lower():
+                    continue
+                full_label = f"{prod.get('brands', '')} {prod.get('product_name', '')} {prod.get('quantity', '')}".strip()
+                score = score_brand_pack_image_candidate(full_label, branded_query)
+                if score > best_score:
+                    best_score = score
+                    best_url = img
+            if best_url and best_score >= 10:
+                return best_url
+        except Exception:
+            continue
+    return ""
+
+
+async def fetch_bing_retail_pack_image(client: httpx.AsyncClient, query: str, category: str) -> str:
+    clean = re.sub(r"\s+", " ", query).strip()
+    if not clean:
+        return ""
+    if category == "food":
+        suffix = "Indian restaurant dish food photo"
+    elif category in ("electronics", "fashion"):
+        suffix = "official product photo India"
+    else:
+        suffix = "official Indian retail product pack packaging Blinkit BigBasket"
+    thumb_url = f"https://tse2.mm.bing.net/th?q={quote(f'{clean} {suffix}')}&w=400&h=400&c=7&rs=1&p=0"
     try:
-        resp = await client.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrnamespace": "6",
-                "gsrsearch": search_term,
-                "gsrlimit": "4",
-                "prop": "imageinfo",
-                "iiprop": "url",
-                "iiurlwidth": "400",
-                "format": "json",
-            },
-            headers={"User-Agent": "JhatpatCompare/2.0 (https://jhatpatcompare.app)"},
+        resp = await client.head(
+            thumb_url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; JhatpatCompare/2.0)"},
+            timeout=2.5,
         )
-        if resp.status_code != 200:
-            return ""
-        pages = resp.json().get("query", {}).get("pages", {})
-        sorted_pages = sorted(pages.values(), key=lambda p: p.get("index", 99))
-        for p in sorted_pages:
-            infos = p.get("imageinfo") or []
-            if infos and isinstance(infos[0], dict):
-                src = str(infos[0].get("thumburl") or infos[0].get("url") or "")
-                if src and is_safe_http_url(src) and re.search(r"\.(jpe?g|png|webp)(\?|$)", src, flags=re.I):
-                    return src
-        return ""
+        ct = (resp.headers.get("content-type") or "").lower()
+        if resp.status_code == 200 and ct.startswith("image/"):
+            return thumb_url
     except Exception:
-        return ""
+        pass
+    return thumb_url
 
 
-async def resolve_dynamic_product_image(query: str, category: str = "all") -> str:
+async def resolve_dynamic_product_image(
+    query: str,
+    category: str = "all",
+    rapidapi_key: str = "",
+    fallback_visual_query: str = "",
+) -> str:
     clean = query.strip()
     if not clean:
         return ""
-    cache_key = f"{clean.lower()}::{category}"
-    if cache_key in DYNAMIC_IMAGE_CACHE:
-        return DYNAMIC_IMAGE_CACHE[cache_key]
+    cache_key = clean.lower()
+    cached = DYNAMIC_IMAGE_CACHE.get(cache_key)
+    if cached and is_real_product_packaging_url(cached):
+        return cached
 
     resolved = ""
     try:
         async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-            # 1. Pexels API (if PEXELS_API_KEY configured)
-            pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
-            if not resolved and pexels_key:
-                try:
-                    p_resp = await client.get(
-                        "https://api.pexels.com/v1/search",
-                        params={"query": clean, "per_page": "1"},
-                        headers={"Authorization": pexels_key},
-                    )
-                    if p_resp.status_code == 200:
-                        photos = p_resp.json().get("photos") or []
-                        cand = str((photos[0].get("src") or {}).get("medium") or "") if photos else ""
-                        if cand and is_safe_http_url(cand):
-                            resolved = cand
-                except Exception:
-                    pass
+            # 1. Real product packaging photo from RapidAPI store response (Blinkit / Zepto / BigBasket / Amazon / Flipkart)
+            if rapidapi_key:
+                resolved = await fetch_rapidapi_product_photo(client, clean, rapidapi_key)
 
-            # 2. Optional Unsplash API
-            unsplash_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
-            if not resolved and unsplash_key:
-                try:
-                    u_resp = await client.get(
-                        "https://api.unsplash.com/search/photos",
-                        params={"query": clean, "per_page": "1", "orientation": "squarish"},
-                        headers={"Authorization": f"Client-ID {unsplash_key}"},
-                    )
-                    if u_resp.status_code == 200:
-                        items = u_resp.json().get("results") or []
-                        cand = str((items[0].get("urls") or {}).get("small") or "") if items else ""
-                        if cand and is_safe_http_url(cand):
-                            resolved = cand
-                except Exception:
-                    pass
+            # 2. Live OpenFoodFacts search API (`image_front_url`) for branded Indian retail packaging
+            if not resolved and category in ("grocery", "all"):
+                resolved = await fetch_openfoodfacts_india_image(client, clean)
 
-            # 3. Zero-key real dynamic photo resolver via Wikipedia & Wikimedia Commons
-            simplified = simplify_image_query(clean)
+            # 3. Live Bing Product Packaging Image lookup for exact Indian retail pack
             if not resolved:
-                resolved = await fetch_wikipedia_thumbnail(client, simplified or clean)
-            if not resolved and simplified and " " in simplified:
-                words = [w for w in simplified.split(" ") if len(w) >= 3]
-                tail = " ".join(words[-2:])
-                if tail and tail != simplified:
-                    resolved = await fetch_wikipedia_thumbnail(client, tail)
-            if not resolved:
-                resolved = await fetch_wikimedia_commons_image(client, simplified or clean)
+                resolved = await fetch_bing_retail_pack_image(client, clean, category)
     except Exception:
         resolved = ""
+
+    # 4. Only render initials SVG badge if every live image lookup failed
+    if not resolved:
+        return build_branded_initials_badge_url(clean)
 
     if len(DYNAMIC_IMAGE_CACHE) >= MAX_IMAGE_CACHE:
         DYNAMIC_IMAGE_CACHE.pop(next(iter(DYNAMIC_IMAGE_CACHE)))
@@ -986,18 +2040,39 @@ async def resolve_dynamic_product_image(query: str, category: str = "all") -> st
 
 
 def detect_query_category(query: str, requested_category: str) -> str:
-    if requested_category in ("grocery", "fashion", "electronics"):
+    if requested_category in ("grocery", "fashion", "electronics", "food"):
         return requested_category
-    matched = find_best_catalog_match(query.lower())
+    if is_food_query(query):
+        return "food"
+    matched = find_exact_catalog_match(query)
     return matched["category"] if matched else "all"
 
 
-def build_store_search_url(store: MarketplaceStore, query: str, pincode: str) -> str:
-    if store.name.lower() == "myntra":
-        slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-") or "shirts"
+def sanitize_store_search_query(raw: str) -> str:
+    cleaned = re.sub(r"[·•|()]", " ", raw)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def build_store_search_url(store: MarketplaceStore, exact_variant_query: str, pincode: str) -> str:
+    clean_variant = sanitize_store_search_query(exact_variant_query)
+    lower_name = store.name.lower()
+    if lower_name == "flipkart minutes":
+        return f"https://www.flipkart.com/search?q={quote_plus(clean_variant)}&marketplace=HYPERLOCAL"
+    if lower_name == "myntra":
+        slug = re.sub(r"[^a-z0-9]+", "-", clean_variant.lower()).strip("-") or "clothing"
         return f"{store.base_search_url.rstrip('/')}/{slug}"
     sep = "&" if "?" in store.base_search_url else "?"
-    return f"{store.base_search_url}{quote_plus(query)}{sep}pincode={pincode}"
+    return f"{store.base_search_url}{quote_plus(clean_variant)}{sep}pincode={pincode}"
+
+
+def title_matches_query_meaningfully(title: str, query: str) -> bool:
+    title_low = normalize_query_text(title)
+    stop = {"the", "and", "for", "with", "pack", "pcs"}
+    tokens = [t for t in normalize_query_text(query).split(" ") if len(t) >= 2 and t not in stop]
+    if not tokens:
+        return False
+    matched = [t for t in tokens if t in title_low]
+    return len(matched) >= min(2, (len(tokens) + 1) // 2)
 
 
 async def fetch_rapidapi_items(
@@ -1013,16 +2088,24 @@ async def fetch_rapidapi_items(
     parsed = urlparse(endpoint_url)
     extracted: list[dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=6.5, follow_redirects=False) as client:
             resp = await client.get(
                 endpoint_url,
-                params={"q": query, "query": query, "country": "IN", "pincode": pincode, "limit": "5"},
+                params={
+                    "q": query,
+                    "query": query,
+                    "country": "IN",
+                    "gl": "in",
+                    "hl": "en",
+                    "pincode": pincode,
+                    "limit": "6",
+                },
                 headers={
                     "x-rapidapi-key": api_key,
                     "x-rapidapi-host": parsed.hostname or "",
                 },
             )
-            if resp.status_code != 200 or len(resp.content) > 1_000_000:
+            if resp.status_code != 200 or len(resp.content) > 1_200_000:
                 return []
             payload = resp.json()
             raw_list = []
@@ -1035,9 +2118,13 @@ async def fetch_rapidapi_items(
             elif isinstance(payload, list):
                 raw_list = payload
 
-            for item in raw_list[:6]:
+            for item in raw_list[:8]:
                 if not isinstance(item, dict):
                     continue
+                prod_title = str(item.get("product_title") or item.get("title") or item.get("name") or "").strip()[:140]
+                if not prod_title or not title_matches_query_meaningfully(prod_title, query):
+                    continue
+
                 offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
                 raw_price = str(
                     offer.get("price")
@@ -1069,9 +2156,11 @@ async def fetch_rapidapi_items(
                     or item.get("url")
                     or ""
                 )
-                store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or "Live Store")[:60]
-                prod_title = str(item.get("product_title") or item.get("name") or query)[:140]
+                default_store = "Amazon" if "amazon" in (parsed.hostname or "").lower() else "Live Store"
+                store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or default_store)[:60]
                 resolved_img = raw_img if is_safe_http_url(raw_img) else await resolve_dynamic_product_image(prod_title, category)
+                fallback_url = f"https://www.amazon.in/s?k={quote_plus(sanitize_store_search_query(prod_title))}"
+                final_direct_url = raw_url if is_safe_http_url(raw_url) else fallback_url
                 extracted.append(
                     {
                         "platform": store_name,
@@ -1081,9 +2170,15 @@ async def fetch_rapidapi_items(
                         "mrp": mrp,
                         "selling_price": selling,
                         "savings": round(max(0.0, mrp - selling), 2),
-                        "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg) if is_safe_http_url(raw_url) else "",
-                        "delivery_time": str(item.get("delivery") or "Live Offer")[:30],
-                        "brand_color": "#059669",
+                        "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
+                        "delivery_time": str(item.get("delivery") or offer.get("shipping") or "Live Offer")[:30],
+                        "brand_color": (
+                            "#EA580C"
+                            if "amazon" in store_name.lower()
+                            else "#1D4ED8"
+                            if "flipkart" in store_name.lower()
+                            else "#059669"
+                        ),
                         "source": "rapidapi",
                     }
                 )
@@ -1092,42 +2187,289 @@ async def fetch_rapidapi_items(
     return extracted
 
 
+async def fetch_single_food_platform_rapidapi(
+    platform: str,
+    endpoint_url: str,
+    api_key: str,
+    query: str,
+    pincode: str,
+    cfg: AppConfig,
+) -> list[dict[str, Any]]:
+    if not endpoint_url or not api_key or not is_safe_public_https_url(endpoint_url):
+        return []
+    parsed = urlparse(endpoint_url)
+    lat, lng = resolve_pincode_coords(pincode)
+    brand_color = "#FC8019" if platform == "Swiggy" else "#E23744"
+    default_eta = "25–35 mins" if platform == "Swiggy" else "25–40 mins"
+    direct_base = (
+        f"https://www.swiggy.com/search?query={quote_plus(query)}"
+        if platform == "Swiggy"
+        else f"https://www.zomato.com/search?q={quote_plus(query)}"
+    )
+    extracted: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=6.5, follow_redirects=False) as client:
+            resp = await client.get(
+                endpoint_url,
+                params={
+                    "q": query,
+                    "query": query,
+                    "dish": query,
+                    "lat": str(lat),
+                    "lng": str(lng),
+                    "pincode": pincode,
+                    "limit": "5",
+                },
+                headers={
+                    "x-rapidapi-key": api_key,
+                    "x-rapidapi-host": parsed.hostname or "",
+                },
+            )
+            if resp.status_code != 200 or len(resp.content) > 1_200_000:
+                return []
+            payload = resp.json()
+            raw_list: list[Any] = []
+            if isinstance(payload, list):
+                raw_list = payload
+            elif isinstance(payload, dict):
+                data_block = payload.get("data")
+                if isinstance(data_block, list):
+                    raw_list = data_block
+                elif isinstance(data_block, dict):
+                    raw_list = (
+                        data_block.get("dishes")
+                        or data_block.get("restaurants")
+                        or data_block.get("items")
+                        or data_block.get("results")
+                        or []
+                    )
+                else:
+                    raw_list = (
+                        payload.get("dishes")
+                        or payload.get("restaurants")
+                        or payload.get("items")
+                        or payload.get("results")
+                        or []
+                    )
+
+            for item in raw_list[:6]:
+                if not isinstance(item, dict):
+                    continue
+                dish_title = str(
+                    item.get("dish_name")
+                    or item.get("item_name")
+                    or item.get("name")
+                    or item.get("title")
+                    or ""
+                ).strip()[:140]
+                restaurant_name = str(
+                    item.get("restaurant_name")
+                    or (item.get("restaurant") if isinstance(item.get("restaurant"), str) else "")
+                    or (
+                        item.get("restaurant", {}).get("name")
+                        if isinstance(item.get("restaurant"), dict)
+                        else ""
+                    )
+                    or item.get("outlet_name")
+                    or ""
+                ).strip()[:120]
+                if not dish_title and not restaurant_name:
+                    continue
+                base_price = parse_food_numeric_price(
+                    item.get("price")
+                    or item.get("defaultPrice")
+                    or item.get("final_price")
+                    or item.get("dish_price")
+                    or item.get("cost_for_one")
+                    or 0
+                )
+                if base_price <= 0:
+                    continue
+                mrp, selling = apply_price_markup(base_price, cfg)
+                raw_rating = item.get("rating") or item.get("avgRating") or item.get("star_rating")
+                rating_val = 0.0
+                try:
+                    rating_val = round(float(str(raw_rating or "0").replace("★", "").strip()), 1)
+                except ValueError:
+                    rating_val = 0.0
+                eta = str(
+                    item.get("delivery_time")
+                    or item.get("eta")
+                    or (item.get("sla", {}).get("slaString") if isinstance(item.get("sla"), dict) else "")
+                    or default_eta
+                ).strip()[:30]
+                raw_img = str(
+                    item.get("image_url")
+                    or item.get("image")
+                    or item.get("thumbnail")
+                    or item.get("photo")
+                    or ""
+                ).strip()
+                raw_url = str(item.get("url") or item.get("order_url") or item.get("deep_link") or "").strip()
+                final_url = raw_url if is_safe_http_url(raw_url) else direct_base
+                resolved_img = (
+                    raw_img
+                    if is_safe_http_url(raw_img)
+                    else await resolve_dynamic_product_image(dish_title or query, "food")
+                )
+                extracted.append(
+                    {
+                        "platform": platform,
+                        "category": "food",
+                        "product_name": dish_title or f"{query} · {restaurant_name}",
+                        "restaurant_name": restaurant_name or f"{platform} Partner Restaurant",
+                        "rating": rating_val if 1.0 <= rating_val <= 5.0 else None,
+                        "cuisine": str(item.get("cuisine") or item.get("cuisines") or "")[:60] or None,
+                        "image_url": resolved_img,
+                        "mrp": mrp,
+                        "selling_price": selling,
+                        "savings": round(max(0.0, mrp - selling), 2),
+                        "affiliate_url": wrap_cuelinks_affiliate_url(final_url, cfg),
+                        "delivery_time": eta,
+                        "brand_color": brand_color,
+                        "source": "rapidapi",
+                    }
+                )
+    except Exception:
+        return []
+    return extracted
+
+
+async def fetch_rapidapi_food_listings(
+    api_key: str,
+    query: str,
+    pincode: str,
+    cfg: AppConfig,
+) -> list[dict[str, Any]]:
+    if not api_key:
+        return []
+    swiggy_urls = [
+        u
+        for u in (
+            (cfg.swiggy_scraper_url or "").strip(),
+            os.getenv("RAPIDAPI_SWIGGY_URL", "").strip(),
+            "https://swiggy-api-sh.p.rapidapi.com/search",
+            "https://swiggy-food-delivery-api.p.rapidapi.com/search",
+        )
+        if u
+    ]
+    zomato_urls = [
+        u
+        for u in (
+            (cfg.zomato_scraper_url or "").strip(),
+            os.getenv("RAPIDAPI_ZOMATO_URL", "").strip(),
+            "https://zomato-api-sh.p.rapidapi.com/search",
+            "https://zomato-food-delivery-api.p.rapidapi.com/search",
+        )
+        if u
+    ]
+
+    async def try_platform(platform: str, urls: list[str]) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        for url in urls:
+            if url in seen:
+                continue
+            seen.add(url)
+            items = await fetch_single_food_platform_rapidapi(platform, url, api_key, query, pincode, cfg)
+            if items:
+                return items
+        return []
+
+    swiggy_res, zomato_res = await asyncio.gather(
+        try_platform("Swiggy", swiggy_urls),
+        try_platform("Zomato", zomato_urls),
+    )
+    return [*swiggy_res, *zomato_res]
+
+
 # ---------------------------------------------------------------------------
 # Consumer API Endpoints (Zero-Login Architecture)
 # ---------------------------------------------------------------------------
+@app.get("/app-ads.txt", response_class=PlainTextResponse)
+def get_app_ads_txt():
+    return PlainTextResponse(content=f"{APP_ADS_TXT_LINE}\n", media_type="text/plain; charset=utf-8")
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok", "app": "JhatpatCompare", "repo": "akashtyagi534-tech/JhatpatCompare-APK"}
 
 
-DEFAULT_TEST_ADMOB_APP_ID = "ca-app-pub-3940256099942544~3347511713"
-DEFAULT_TEST_ADMOB_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
-DEFAULT_TEST_ADMOB_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
+def get_active_coupons_list(db, platforms: Optional[list[str]] = None) -> list[dict[str, Any]]:
+    rows = db.query(PromoCoupon).filter(PromoCoupon.is_active == True).order_by(PromoCoupon.id.asc()).all()
+    if platforms:
+        pset = {p.lower() for p in platforms}
+        filtered = [c for c in rows if c.platform.lower() in pset]
+        if filtered:
+            rows = filtered
+        else:
+            rows = rows[:6]
+    return [
+        {
+            "id": c.id,
+            "platform": c.platform,
+            "code": c.code,
+            "title": c.title,
+            "description": c.description,
+            "min_order": c.min_order,
+            "brand_color": c.brand_color,
+        }
+        for c in rows
+    ]
 
 
+def get_today_ist_date_str() -> str:
+    ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    return ist_now.strftime("%Y-%m-%d")
+
+
+def build_public_ad_settings_payload(cfg: AppConfig) -> dict[str, Any]:
+    ads_enabled = True if cfg.ads_enabled is None else bool(cfg.ads_enabled)
+    return {
+        "enable_ads": ads_enabled,
+        "ads_enabled": ads_enabled,
+        "admob_app_id": resolve_live_admob_id(cfg.admob_app_id, DEFAULT_LIVE_ADMOB_APP_ID),
+        "admob_banner_id": resolve_live_admob_id(cfg.admob_banner_id, DEFAULT_LIVE_ADMOB_BANNER_ID),
+        "admob_interstitial_id": resolve_live_admob_id(cfg.admob_interstitial_id, DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID),
+        "admob_app_open_id": resolve_live_admob_id(cfg.admob_app_open_id, DEFAULT_LIVE_ADMOB_APP_OPEN_ID),
+        "web_adsense_client_id": (cfg.web_adsense_client_id or "").strip(),
+        "web_adsense_slot_id": (cfg.web_adsense_slot_id or "").strip(),
+        "custom_sponsor_enabled": bool(cfg.custom_sponsor_enabled),
+        "custom_sponsor_title": (cfg.custom_sponsor_title or "").strip(),
+        "custom_sponsor_image_url": (cfg.custom_sponsor_image_url or "").strip(),
+        "custom_sponsor_click_url": (cfg.custom_sponsor_click_url or "").strip(),
+        "interstitial_search_interval": 3,
+        "show_ad_before_voucher": True,
+        "show_ad_before_share": bool(cfg.show_ad_before_share),
+        "app_open_cooldown_hours": 4,
+    }
+
+
+@app.get("/api/settings")
 @app.get("/api/ads/config")
 def get_ads_config():
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
-        ads_enabled = True if cfg.ads_enabled is None else bool(cfg.ads_enabled)
-        app_id = (cfg.admob_app_id or "").strip() or DEFAULT_TEST_ADMOB_APP_ID
-        banner_id = (cfg.admob_banner_id or "").strip() or DEFAULT_TEST_ADMOB_BANNER_ID
-        interstitial_id = (cfg.admob_interstitial_id or "").strip() or DEFAULT_TEST_ADMOB_INTERSTITIAL_ID
+        return build_public_ad_settings_payload(cfg)
+    finally:
+        db.close()
+
+
+DEFAULT_PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare"
+
+
+@app.get("/api/app/version")
+def get_app_version():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
         return {
-            "ads_enabled": ads_enabled,
-            "admob_app_id": app_id,
-            "admob_banner_id": banner_id,
-            "admob_interstitial_id": interstitial_id,
-            "web_adsense_client_id": (cfg.web_adsense_client_id or "").strip(),
-            "web_adsense_slot_id": (cfg.web_adsense_slot_id or "").strip(),
-            "custom_sponsor_enabled": bool(cfg.custom_sponsor_enabled),
-            "custom_sponsor_title": (cfg.custom_sponsor_title or "").strip(),
-            "custom_sponsor_image_url": (cfg.custom_sponsor_image_url or "").strip(),
-            "custom_sponsor_click_url": (cfg.custom_sponsor_click_url or "").strip(),
-            "interstitial_search_interval": 3,
-            "show_ad_before_voucher": True,
-            "show_ad_before_share": bool(cfg.show_ad_before_share),
+            "latest_app_version": (cfg.latest_app_version or "2.0.0").strip(),
+            "force_update": bool(cfg.force_update),
+            "play_store_url": (cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip(),
+            "update_message": (cfg.update_message or "").strip()
+            or "A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
         }
     finally:
         db.close()
@@ -1139,12 +2481,16 @@ def get_app_config():
     try:
         cfg = db.query(AppConfig).first()
         stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
+        ad_payload = build_public_ad_settings_payload(cfg)
         return {
             "app_name": "JhatpatCompare",
-            "ads_enabled": True if cfg.ads_enabled is None else bool(cfg.ads_enabled),
-            "admob_app_id": (cfg.admob_app_id or "").strip() or DEFAULT_TEST_ADMOB_APP_ID,
-            "admob_banner_id": (cfg.admob_banner_id or "").strip() or DEFAULT_TEST_ADMOB_BANNER_ID,
-            "admob_interstitial_id": (cfg.admob_interstitial_id or "").strip() or DEFAULT_TEST_ADMOB_INTERSTITIAL_ID,
+            "enable_ads": ad_payload["enable_ads"],
+            "ads_enabled": ad_payload["ads_enabled"],
+            "admob_app_id": ad_payload["admob_app_id"],
+            "admob_banner_id": ad_payload["admob_banner_id"],
+            "admob_interstitial_id": ad_payload["admob_interstitial_id"],
+            "admob_app_open_id": ad_payload["admob_app_open_id"],
+            "app_open_cooldown_hours": 4,
             "show_ad_before_share": cfg.show_ad_before_share,
             "reward_per_ad_share": cfg.reward_per_ad_share,
             "referral_bonus": cfg.referral_bonus,
@@ -1168,6 +2514,17 @@ def get_app_config():
         db.close()
 
 
+@app.get("/api/suggestions")
+def get_suggestions(q: str = "", category: str = "all"):
+    clean_q = q.strip()[:120]
+    raw_cat = category.strip().lower()
+    clean_cat = raw_cat if raw_cat in ("all", "grocery", "fashion", "electronics", "food") else "all"
+    return {
+        "query": clean_q,
+        "suggestions": get_product_suggestions(clean_q, clean_cat, 8),
+    }
+
+
 @app.get("/api/trending-feed")
 async def get_trending_feed(
     pincode: str = "482001",
@@ -1183,15 +2540,19 @@ async def get_trending_feed(
     try:
         cfg = db.query(AppConfig).first()
         stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
+        unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
 
-        async def build_item(chip: dict[str, str]) -> dict[str, Any]:
-            q_low = chip["query"].lower()
-            matched = find_best_catalog_match(q_low)
+        async def build_item(chip: dict[str, str]) -> Optional[dict[str, Any]]:
+            matched = find_exact_catalog_match(chip["query"])
+            if not matched:
+                return None
             img_url = await resolve_dynamic_product_image(
-                matched["image_query"] if matched else chip["query"],
-                matched["category"] if matched else chip["category"],
+                matched["search_query"],
+                matched["category"],
+                rapidapi_key=unified_rapid_key,
+                fallback_visual_query=matched["image_query"],
             )
-            cheapest_platform = "Blinkit"
+            cheapest_platform = ""
             cheapest_price = 0.0
             cheapest_mrp = 0.0
             cheapest_eta = "10 mins"
@@ -1199,9 +2560,9 @@ async def get_trending_feed(
             stores_count = 0
 
             for store in stores:
-                if matched and store.name not in matched["rates"]:
+                if store.name not in matched["rates"]:
                     continue
-                base_rate = matched["rates"][store.name] if matched else 59.0
+                base_rate = matched["rates"][store.name]
                 mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
                 stores_count += 1
                 if cheapest_price == 0.0 or selling < cheapest_price:
@@ -1212,15 +2573,13 @@ async def get_trending_feed(
                     cheapest_color = store.brand_color
 
             if stores_count == 0:
-                fallback_base = min(matched["rates"].values()) if matched else 59.0
-                cheapest_mrp, cheapest_price = apply_price_markup(fallback_base, cfg, 0.0)
-                stores_count = 1
+                return None
 
             return {
                 "label": chip["label"],
-                "query": chip["query"],
-                "product_name": matched["title"] if matched else chip["query"],
-                "category": matched["category"] if matched else chip["category"],
+                "query": matched["search_query"],
+                "product_name": matched["title"],
+                "category": matched["category"],
                 "image_url": img_url,
                 "cheapest_platform": cheapest_platform,
                 "cheapest_price": cheapest_price,
@@ -1231,7 +2590,8 @@ async def get_trending_feed(
                 "stores_count": stores_count,
             }
 
-        items = await asyncio.gather(*(build_item(c) for c in slot_cfg["chips"]))
+        raw_items = await asyncio.gather(*(build_item(c) for c in slot_cfg["chips"]))
+        items = [it for it in raw_items if it is not None]
         return {
             "slot": active_slot,
             "detected_slot": detected_slot,
@@ -1242,7 +2602,7 @@ async def get_trending_feed(
             "pincode": clean_pin,
             "default_query": slot_cfg["default_query"],
             "chips": slot_cfg["chips"],
-            "items": list(items),
+            "items": items,
         }
     finally:
         db.close()
@@ -1251,27 +2611,120 @@ async def get_trending_feed(
 @app.get("/api/compare")
 @app.get("/api/search")
 async def compare_products(
+    request: Request,
     q: str = "",
     pincode: str = "482001",
     category: str = "all",
+    preferred_store: str = "",
+    lat: str = "",
+    lng: str = "",
+    device_id: str = "",
 ):
     current_slot, _ = get_ist_time_context()
     clean_q = q.strip()[:120] or TIME_SLOTS_CONFIG[current_slot]["default_query"]
     clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
-    clean_cat = category.strip().lower() if category.strip().lower() in ("all", "grocery", "fashion", "electronics") else "all"
+    raw_cat = category.strip().lower()
+    clean_cat = raw_cat if raw_cat in ("all", "grocery", "fashion", "electronics", "food") else "all"
+    clean_preferred = preferred_store.strip()[:40]
 
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
+        cuelinks_wrapped = bool(os.getenv("CUELINKS_PUB_ID", "").strip() or cfg.cuelinks_pub_id)
+        authed_user = resolve_authenticated_user_py(request, db)
+        if not clean_preferred and authed_user and authed_user.preferred_store:
+            clean_preferred = authed_user.preferred_store
+        if authed_user:
+            authed_user.total_searches = (authed_user.total_searches or 0) + 1
+            db.commit()
+        elif device_id and DEVICE_ID_PATTERN.match(device_id.strip()):
+            u_dev = db.query(UserWallet).filter(UserWallet.device_id == device_id.strip()).first()
+            if u_dev:
+                u_dev.total_searches = (u_dev.total_searches or 0) + 1
+                if not clean_preferred and u_dev.preferred_store:
+                    clean_preferred = u_dev.preferred_store
+                db.commit()
+
+        # Immediately reject invalid/gibberish/non-product words (e.g. "aadhaar") — NEVER invent fake prices
+        if is_invalid_product_query(clean_q):
+            return {
+                "query": clean_q,
+                "pincode": clean_pin,
+                "category": clean_cat,
+                "cuelinks_wrapped": cuelinks_wrapped,
+                "no_exact_match": True,
+                "message": NO_EXACT_MATCH_MESSAGE,
+                "suggested_products": [],
+                "results": [],
+            }
+
+        unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+        effective_food = clean_cat == "food" or (clean_cat == "all" and is_food_query(clean_q))
+
+        # Dedicated Food & Dining Comparison (Swiggy vs Zomato via RapidAPI — ZERO fake dish prices!)
+        if effective_food:
+            food_results: list[dict[str, Any]] = []
+            if cfg.enable_rapidapi_scraper and unified_rapid_key:
+                food_results = await fetch_rapidapi_food_listings(unified_rapid_key, clean_q, clean_pin, cfg)
+
+            # Optional per-store override endpoints on Swiggy / Zomato rows
+            food_stores = (
+                db.query(MarketplaceStore)
+                .filter(MarketplaceStore.is_active == True, MarketplaceStore.category == "food")
+                .all()
+            )
+            for store in food_stores:
+                store_key = resolve_secret(f"STORE_KEY_{store.name.upper().replace(' ', '_')}", store.override_api_key_db)
+                if store.override_api_url and (store_key or unified_rapid_key):
+                    extra = await fetch_single_food_platform_rapidapi(
+                        store.name,
+                        store.override_api_url,
+                        store_key or unified_rapid_key,
+                        clean_q,
+                        clean_pin,
+                        cfg,
+                    )
+                    food_results.extend(extra)
+
+            food_results.sort(key=lambda item: item["selling_price"])
+            if food_results:
+                highest = max(r["selling_price"] for r in food_results)
+                cheapest = food_results[0]
+                cheapest["is_cheapest"] = True
+                cheapest["cheapest_save_amount"] = round(max(cheapest["savings"], highest - cheapest["selling_price"]), 2)
+                for item in food_results[1:]:
+                    item["is_cheapest"] = False
+                    item["cheapest_save_amount"] = item["savings"]
+
+            no_exact_food = len(food_results) == 0
+            return {
+                "query": clean_q,
+                "matched_product": food_results[0]["product_name"] if food_results else None,
+                "pincode": clean_pin,
+                "category": "food",
+                "cuelinks_wrapped": cuelinks_wrapped,
+                "no_exact_match": no_exact_food,
+                "message": (
+                    f"Live Swiggy & Zomato menu prices for \"{clean_q}\" require an active RapidAPI food endpoint for pincode {clean_pin}. Order directly via verified links below (we never show guessed prices)."
+                    if no_exact_food
+                    else None
+                ),
+                "food_quick_links": build_food_quick_links(clean_q, cfg),
+                "suggested_products": get_product_suggestions(clean_q, "food", 6) if no_exact_food else [],
+                "active_coupons": get_active_coupons_list(db, ["Swiggy", "Zomato"]),
+                "results": food_results,
+            }
+
         query_stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True)
         if clean_cat != "all":
             query_stores = query_stores.filter(MarketplaceStore.category == clean_cat)
+        else:
+            query_stores = query_stores.filter(MarketplaceStore.category != "food")
         stores = query_stores.order_by(MarketplaceStore.id.asc()).all()
 
         results: list[dict[str, Any]] = []
-        unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
 
-        # 1. Unified RapidAPI Scrapers (Grocery / Amazon-Flipkart / Myntra-Meesho)
+        # 1. Unified RapidAPI Scrapers (Real-Time Product Search / Amazon / Flipkart / Google Shopping India)
         if cfg.enable_rapidapi_scraper and unified_rapid_key:
             endpoints_to_query = []
             if clean_cat in ("all", "grocery") and cfg.grocery_scraper_url:
@@ -1314,7 +2767,7 @@ async def compare_products(
                             for item in feed_items[:80]:
                                 name = str(item.get("name", ""))
                                 price = float(item.get("price", 0))
-                                if clean_q.lower() in name.lower() and price > 0:
+                                if title_matches_query_meaningfully(name, clean_q) and price > 0:
                                     mrp, selling = apply_price_markup(price, cfg)
                                     raw_url = str(item.get("url", ""))
                                     raw_img = str(item.get("image_url", ""))
@@ -1342,77 +2795,576 @@ async def compare_products(
             except Exception:
                 pass
 
-        # 4. Active Marketplace Listings + Guaranteed Cuelinks Affiliate Wrapping
-        matched_seed = find_best_catalog_match(clean_q.lower())
+        # 4. Exact Verified Variant Catalog Match ONLY (ZERO fake/random fallback prices!)
+        matched_seed = find_exact_catalog_match(clean_q)
         inferred_cat = detect_query_category(clean_q, clean_cat)
-        dynamic_img_for_query = await resolve_dynamic_product_image(
-            matched_seed["image_query"] if matched_seed else clean_q,
-            matched_seed["category"] if matched_seed else inferred_cat,
-        )
-
-        for store in stores:
-            # When category == "all", match stores relevant to inferred product type if matched_seed exists
-            if clean_cat == "all" and matched_seed and store.name not in matched_seed["rates"]:
-                continue
-
-            if matched_seed and store.name in matched_seed["rates"]:
-                base_rate = matched_seed["rates"][store.name]
-                prod_title = matched_seed["title"]
-                prod_img = dynamic_img_for_query
-                prod_cat = matched_seed["category"]
-            else:
-                seed_hash = sum(ord(ch) for ch in f"{clean_q.lower()}:{store.name}:{clean_pin[:3]}")
-                anchor_map = {
-                    "Blinkit": 54.0,
-                    "Zepto": 52.0,
-                    "BigBasket": 55.0,
-                    "Flipkart Minutes": 51.0,
-                    "Amazon": 499.0,
-                    "Flipkart": 479.0,
-                    "Myntra": 549.0,
-                    "Meesho": 349.0,
-                }
-                base_rate = max(10.0, anchor_map.get(store.name, 199.0) + ((seed_hash % 25) - 10))
-                prod_title = f"{clean_q.title()} — {store.name} Best Match"
-                prod_img = dynamic_img_for_query
-                prod_cat = store.category
-
-            mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
-            direct_store_url = build_store_search_url(store, clean_q, clean_pin)
-            affiliate_url = wrap_cuelinks_affiliate_url(direct_store_url, cfg)
-
-            results.append(
-                {
-                    "platform": store.name,
-                    "category": prod_cat,
-                    "product_name": prod_title,
-                    "image_url": prod_img,
-                    "mrp": mrp,
-                    "selling_price": selling,
-                    "savings": round(max(0.0, mrp - selling), 2),
-                    "affiliate_url": affiliate_url,
-                    "delivery_time": store.eta_label,
-                    "brand_color": store.brand_color,
-                    "source": "marketplace",
-                }
+        if matched_seed:
+            existing_platforms = {str(r.get("platform", "")).lower() for r in results}
+            rapid_primary_image = next(
+                (str(r.get("image_url") or "") for r in results if r.get("source") == "rapidapi" and is_real_product_packaging_url(str(r.get("image_url") or ""))),
+                "",
+            )
+            dynamic_img_for_product = rapid_primary_image or await resolve_dynamic_product_image(
+                matched_seed["title"] or matched_seed["search_query"],
+                matched_seed["category"],
+                rapidapi_key=unified_rapid_key,
+                fallback_visual_query=matched_seed["image_query"],
             )
 
+            for store in stores:
+                if store.name not in matched_seed["rates"]:
+                    continue
+                if store.name.lower() in existing_platforms:
+                    continue
+
+                base_rate = matched_seed["rates"][store.name]
+                mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
+                direct_store_url = build_store_search_url(store, matched_seed["search_query"], clean_pin)
+                affiliate_url = wrap_cuelinks_affiliate_url(direct_store_url, cfg)
+
+                results.append(
+                    {
+                        "platform": store.name,
+                        "category": matched_seed["category"],
+                        "product_name": matched_seed["title"],
+                        "image_url": dynamic_img_for_product,
+                        "mrp": mrp,
+                        "selling_price": selling,
+                        "savings": round(max(0.0, mrp - selling), 2),
+                        "affiliate_url": affiliate_url,
+                        "delivery_time": store.eta_label,
+                        "brand_color": store.brand_color,
+                        "source": "marketplace",
+                    }
+                )
+
         results.sort(key=lambda item: item["selling_price"])
+        canonical_image = ""
+        preferred_store_image_used = False
         if results:
+            # Smart Preferred-Store Image Priority + Unified Canonical Image across every store row
+            if clean_preferred:
+                pref_row = next(
+                    (
+                        r
+                        for r in results
+                        if str(r.get("platform", "")).lower() == clean_preferred.lower()
+                        and is_real_product_packaging_url(str(r.get("image_url") or ""))
+                    ),
+                    None,
+                )
+                if pref_row:
+                    canonical_image = str(pref_row["image_url"])
+                    preferred_store_image_used = True
+            if not canonical_image:
+                best_live = next(
+                    (
+                        r
+                        for r in results
+                        if r.get("source") == "rapidapi" and is_real_product_packaging_url(str(r.get("image_url") or ""))
+                    ),
+                    None,
+                )
+                if best_live:
+                    canonical_image = str(best_live["image_url"])
+            if not canonical_image:
+                first_real = next(
+                    (r for r in results if is_real_product_packaging_url(str(r.get("image_url") or ""))),
+                    None,
+                )
+                if first_real:
+                    canonical_image = str(first_real["image_url"])
+            if not canonical_image:
+                first_valid = next(
+                    (r for r in results if is_usable_product_image_or_badge(str(r.get("image_url") or ""))),
+                    None,
+                )
+                canonical_image = str(first_valid["image_url"]) if first_valid else build_branded_initials_badge_url(clean_q)
+
             highest = max(r["selling_price"] for r in results)
             cheapest = results[0]
             cheapest["is_cheapest"] = True
             cheapest["cheapest_save_amount"] = round(max(cheapest["savings"], highest - cheapest["selling_price"]), 2)
-            for item in results[1:]:
-                item["is_cheapest"] = False
-                item["cheapest_save_amount"] = item["savings"]
+            for idx, item in enumerate(results):
+                if idx > 0:
+                    item["is_cheapest"] = False
+                    item["cheapest_save_amount"] = item["savings"]
+                if canonical_image:
+                    item["image_url"] = canonical_image
+                item["is_preferred_store"] = bool(
+                    clean_preferred and str(item.get("platform", "")).lower() == clean_preferred.lower()
+                )
 
+        no_exact_match = len(results) == 0
         return {
             "query": clean_q,
+            "matched_product": matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else None),
+            "canonical_image_url": canonical_image,
+            "preferred_store": clean_preferred,
+            "preferred_store_image_used": preferred_store_image_used,
             "pincode": clean_pin,
             "category": inferred_cat if clean_cat == "all" else clean_cat,
-            "cuelinks_wrapped": bool(os.getenv("CUELINKS_PUB_ID", "").strip() or cfg.cuelinks_pub_id),
+            "cuelinks_wrapped": cuelinks_wrapped,
+            "no_exact_match": no_exact_match,
+            "message": NO_EXACT_MATCH_MESSAGE if no_exact_match else None,
+            "suggested_products": get_product_suggestions(clean_q, clean_cat, 6) if no_exact_match else [],
+            "active_coupons": get_active_coupons_list(
+                db, [r["platform"] for r in results] if results else None
+            ),
             "results": results,
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Smart Basket, AI List Scanner, Barcode, GPS Geocode, Notifications, Coupons, Scratch Card & Savings
+# ---------------------------------------------------------------------------
+@app.post("/api/basket/compare")
+async def compare_smart_basket(request: Request):
+    body = await request.json()
+    raw_items = body.get("items") if isinstance(body.get("items"), list) else []
+    raw_pin = str(body.get("pincode") or "482001").strip()
+    clean_pin = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
+    device_id = str(body.get("device_id") or "").strip()
+
+    cleaned_items: list[dict[str, Any]] = []
+    for entry in raw_items[:25]:
+        if isinstance(entry, str):
+            name = entry.strip()[:120]
+            qty = 1
+        elif isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()[:120]
+            try:
+                qty = max(1, min(20, int(entry.get("qty") or 1)))
+            except Exception:
+                qty = 1
+        else:
+            continue
+        if name:
+            cleaned_items.append({"name": name, "qty": qty})
+
+    if not cleaned_items:
+        raise HTTPException(status_code=400, detail="Please add at least one item to your Smart Basket.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        if DEVICE_ID_PATTERN.match(device_id):
+            u = db.query(UserWallet).filter(UserWallet.device_id == device_id).first()
+            if u:
+                u.last_basket_json = json.dumps(cleaned_items)
+                db.commit()
+
+        target_names = {"blinkit", "zepto", "flipkart minutes", "bigbasket", "instamart", "swiggy", "zomato"}
+        all_stores = [
+            s
+            for s in db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
+            if s.name.lower() in target_names
+        ]
+        unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+        store_buckets: dict[str, dict[str, Any]] = {
+            s.name: {"store": s, "items": [], "total_price": 0.0, "matched_count": 0}
+            for s in all_stores
+        }
+        unmatched: list[str] = []
+
+        for item in cleaned_items:
+            matched_any = False
+            if is_food_query(item["name"]) and cfg.enable_rapidapi_scraper and unified_rapid_key:
+                live_food = await fetch_rapidapi_food_listings(unified_rapid_key, item["name"], clean_pin, cfg)
+                best_by_plat: dict[str, dict[str, Any]] = {}
+                for f in live_food:
+                    cur = best_by_plat.get(f["platform"])
+                    if not cur or f["selling_price"] < cur["selling_price"]:
+                        best_by_plat[f["platform"]] = f
+                for plat_name, bucket in store_buckets.items():
+                    hit = best_by_plat.get(plat_name)
+                    if hit:
+                        matched_any = True
+                        line_total = round(hit["selling_price"] * item["qty"], 2)
+                        bucket["items"].append({
+                            "name": item["name"],
+                            "matched_title": hit["product_name"],
+                            "qty": item["qty"],
+                            "unit_price": hit["selling_price"],
+                            "line_total": line_total,
+                            "available": True,
+                        })
+                        bucket["total_price"] = round(bucket["total_price"] + line_total, 2)
+                        bucket["matched_count"] += 1
+
+            matched_seed = find_exact_catalog_match(item["name"])
+            if matched_seed:
+                for plat_name, bucket in store_buckets.items():
+                    if plat_name not in matched_seed["rates"]:
+                        continue
+                    if any(x["name"] == item["name"] for x in bucket["items"]):
+                        continue
+                    matched_any = True
+                    base_rate = matched_seed["rates"][plat_name]
+                    _, selling = calculate_display_prices(base_rate, cfg, bucket["store"].platform_markup)
+                    line_total = round(selling * item["qty"], 2)
+                    bucket["items"].append({
+                        "name": item["name"],
+                        "matched_title": matched_seed["title"],
+                        "qty": item["qty"],
+                        "unit_price": selling,
+                        "line_total": line_total,
+                        "available": True,
+                    })
+                    bucket["total_price"] = round(bucket["total_price"] + line_total, 2)
+                    bucket["matched_count"] += 1
+
+            if not matched_any:
+                unmatched.append(item["name"])
+
+        primary_term = cleaned_items[0]["name"]
+        ranked = []
+        for bucket in store_buckets.values():
+            if bucket["matched_count"] <= 0:
+                continue
+            s = bucket["store"]
+            direct_url = build_store_search_url(s, primary_term, clean_pin)
+            ranked.append({
+                "platform": s.name,
+                "category": s.category,
+                "brand_color": s.brand_color,
+                "delivery_time": s.eta_label,
+                "matched_count": bucket["matched_count"],
+                "total_items": len(cleaned_items),
+                "total_price": bucket["total_price"],
+                "savings_vs_highest": 0.0,
+                "is_cheapest": False,
+                "affiliate_url": wrap_cuelinks_url(direct_url, cfg),
+                "items": bucket["items"],
+            })
+
+        ranked.sort(key=lambda x: (-x["matched_count"], x["total_price"]))
+        if ranked:
+            top_matched = ranked[0]["matched_count"]
+            comparable = [r for r in ranked if r["matched_count"] == top_matched]
+            highest = max(r["total_price"] for r in comparable)
+            ranked[0]["is_cheapest"] = True
+            for r in comparable:
+                r["savings_vs_highest"] = round(max(0.0, highest - r["total_price"]), 2)
+
+        return {
+            "pincode": clean_pin,
+            "items_requested": len(cleaned_items),
+            "cheapest_store": ranked[0] if ranked else None,
+            "stores": ranked,
+            "unmatched_items": unmatched,
+            "active_coupons": get_active_coupons_list(db, [r["platform"] for r in ranked]),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/scan-list")
+async def scan_grocery_list_or_cart(request: Request):
+    body = await request.json()
+    raw_b64 = str(body.get("image_base64") or "").strip()
+    raw_mime = str(body.get("mime_type") or "image/jpeg").strip().lower()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="Please upload or capture an image of a grocery list or cart screenshot.")
+    mime_type = raw_mime if raw_mime in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
+    cleaned_b64 = re.sub(r"^data:image/[a-zA-Z0-9.+-]+;base64,", "", raw_b64)
+    if len(cleaned_b64) > 10_000_000:
+        raise HTTPException(status_code=400, detail="Image is too large (max 7 MB).")
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        raise HTTPException(status_code=503, detail="Gemini AI Vision is not configured on the server (GEMINI_API_KEY missing).")
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"inline_data": {"mime_type": mime_type, "data": cleaned_b64}},
+                    {
+                        "text": (
+                            'Extract every grocery, household, electronics, or restaurant food item visible in this handwritten list, receipt, or shopping cart screenshot (English, Hindi, or Hinglish). '
+                            'Respond strictly as JSON: {"source_hint":"handwritten_list","items":[{"name":"Aashirvaad Atta 5kg","qty":1,"category":"grocery"}]}. '
+                            'Ignore totals, taxes, delivery fees, and store headers.'
+                        )
+                    },
+                ]
+            }
+        ],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+                headers={"x-goog-api-key": gemini_key, "Content-Type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Gemini Vision API returned HTTP {resp.status_code}.")
+            data = resp.json()
+            raw_text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "{}")
+            )
+            parsed = json.loads(raw_text)
+            raw_items = parsed.get("items") if isinstance(parsed, dict) else []
+            items = []
+            for it in (raw_items or [])[:25]:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or "").strip()[:120]
+                if len(name) < 2:
+                    continue
+                try:
+                    qty = max(1, min(20, int(it.get("qty") or 1)))
+                except Exception:
+                    qty = 1
+                cat = str(it.get("category") or "grocery").lower()
+                if cat not in ("grocery", "food", "electronics", "fashion"):
+                    cat = "grocery"
+                items.append({"name": name, "qty": qty, "category": cat})
+            if not items:
+                raise HTTPException(status_code=422, detail="Could not read any grocery or food items from this photo.")
+            return {"source_hint": str(parsed.get("source_hint") or "image_scan")[:60], "items": items}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI Scanner failed: {exc}")
+
+
+INDIAN_BARCODE_CATALOG: dict[str, dict[str, str]] = {
+    "8901725111113": {"product_name": "Aashirvaad Shudh Chakki Atta 5kg", "brand": "Aashirvaad", "category": "grocery"},
+    "8901262010016": {"product_name": "Amul Taaza Toned Milk 1L", "brand": "Amul", "category": "grocery"},
+    "8901262010023": {"product_name": "Amul Pasteurised Butter 100g", "brand": "Amul", "category": "grocery"},
+    "8901058851441": {"product_name": "Maggi 2-Minute Masala Noodles 280g", "brand": "Maggi", "category": "grocery"},
+    "8901030865046": {"product_name": "Tata Salt Vacuum Evaporated 1kg", "brand": "Tata", "category": "grocery"},
+    "8906007280015": {"product_name": "Fortune Sunlite Refined Sunflower Oil 1L", "brand": "Fortune", "category": "grocery"},
+    "8901491101837": {"product_name": "Lay's India's Magic Masala Chips 50g", "brand": "Lay's", "category": "grocery"},
+    "8901764012273": {"product_name": "Coca-Cola Soft Drink 750ml", "brand": "Coca-Cola", "category": "grocery"},
+}
+
+
+@app.get("/api/barcode/{code}")
+async def lookup_barcode(code: str):
+    clean = re.sub(r"\D", "", code or "")
+    if len(clean) < 8 or len(clean) > 14:
+        raise HTTPException(status_code=400, detail="Invalid barcode format.")
+    if clean in INDIAN_BARCODE_CATALOG:
+        return {"barcode": clean, "found": True, **INDIAN_BARCODE_CATALOG[clean]}
+    try:
+        async with httpx.AsyncClient(timeout=4.5) as client:
+            resp = await client.get(
+                f"https://world.openfoodfacts.org/api/v2/product/{quote(clean)}.json",
+                headers={"User-Agent": "JhatpatCompare/2.0"},
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                prod = payload.get("product") or {}
+                if payload.get("status") == 1 and prod.get("product_name"):
+                    brand = (prod.get("brands") or "").split(",")[0].strip()
+                    qty = (prod.get("quantity") or "").strip()
+                    full = " ".join(x for x in [brand, str(prod.get("product_name")).strip(), qty] if x)[:120]
+                    return {"barcode": clean, "found": True, "product_name": full, "brand": brand or "Verified", "category": "grocery"}
+    except Exception:
+        pass
+    return {"barcode": clean, "found": False, "product_name": "", "brand": "", "category": "all"}
+
+
+@app.get("/api/location/reverse")
+async def reverse_geocode_location(lat: float, lng: float):
+    if lat < -90 or lat > 90 or lng < -180 or lng > 180:
+        raise HTTPException(status_code=400, detail="Invalid coordinates.")
+    try:
+        async with httpx.AsyncClient(timeout=4.5) as client:
+            resp = await client.get(
+                f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat:.6f}&lon={lng:.6f}&zoom=16&addressdetails=1",
+                headers={"User-Agent": "JhatpatCompare/2.0"},
+            )
+            if resp.status_code == 200:
+                addr = (resp.json().get("address") or {})
+                raw_pin = re.sub(r"\D", "", str(addr.get("postcode") or ""))
+                pincode = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
+                city = addr.get("city") or addr.get("town") or addr.get("village") or addr.get("state_district") or "India"
+                area = addr.get("suburb") or addr.get("neighbourhood") or ""
+                return {"pincode": pincode, "city": city, "area": area, "lat": lat, "lng": lng, "source": "gps"}
+    except Exception:
+        pass
+    return {"pincode": "482001", "city": "Jabalpur", "area": "", "lat": lat, "lng": lng, "source": "gps"}
+
+
+@app.get("/api/notifications")
+def list_deal_notifications(limit: int = 30):
+    safe_limit = max(1, min(50, limit))
+    db = SessionLocal()
+    try:
+        rows = db.query(DealNotification).order_by(DealNotification.id.desc()).limit(safe_limit).all()
+        return {
+            "notifications": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "message": n.message,
+                    "deep_link_query": n.deep_link_query,
+                    "deep_link_url": n.deep_link_url,
+                    "category": n.category,
+                    "created_at": n.created_at.isoformat() if n.created_at else "",
+                }
+                for n in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/notifications/register-token")
+async def register_push_token(request: Request):
+    body = await request.json()
+    device_id = str(body.get("device_id") or "").strip()
+    fcm_token = str(body.get("fcm_token") or "").strip()
+    platform = str(body.get("platform") or "android").strip()[:20]
+    if not DEVICE_ID_PATTERN.match(device_id) or len(fcm_token) < 20 or len(fcm_token) > 512:
+        raise HTTPException(status_code=400, detail="Valid device_id and fcm_token are required.")
+    db = SessionLocal()
+    try:
+        row = db.query(DevicePushToken).filter(DevicePushToken.device_id == device_id).first()
+        if row:
+            row.fcm_token = fcm_token
+            row.platform = platform
+            row.updated_at = datetime.utcnow()
+        else:
+            db.add(DevicePushToken(device_id=device_id, fcm_token=fcm_token, platform=platform))
+        db.commit()
+        return {"status": "registered"}
+    finally:
+        db.close()
+
+
+@app.get("/api/coupons")
+def list_active_coupons(platform: str = ""):
+    db = SessionLocal()
+    try:
+        return {"coupons": get_active_coupons_list(db, [platform] if platform.strip() else None)}
+    finally:
+        db.close()
+
+
+DAILY_SCRATCH_REWARDS = [
+    {"reward_type": "coins", "reward_value": 3.0, "reward_title": "₹3 Bonus Wallet Coins Credited!", "coupon_code": ""},
+    {"reward_type": "coins", "reward_value": 5.0, "reward_title": "₹5 Bonus Wallet Coins Credited!", "coupon_code": ""},
+    {"reward_type": "coins", "reward_value": 2.0, "reward_title": "₹2 Daily Login Bonus Credited!", "coupon_code": ""},
+    {"reward_type": "coupon", "reward_value": 50.0, "reward_title": "Blinkit ₹50 UPI Discount Code Unlocked!", "coupon_code": "BLINKUPI50"},
+    {"reward_type": "coupon", "reward_value": 100.0, "reward_title": "Zomato ₹100 Off Dining & Delivery Code!", "coupon_code": "ZOMATO50"},
+    {"reward_type": "coupon", "reward_value": 75.0, "reward_title": "Instamart ₹75 Off Staples Code!", "coupon_code": "INSTA75"},
+]
+
+
+@app.get("/api/scratch-card/status")
+def scratch_card_status(device_id: str = ""):
+    claim_date = get_today_ist_date_str()
+    clean_dev = device_id.strip()
+    if not DEVICE_ID_PATTERN.match(clean_dev):
+        return {"claimed_today": False, "claim_date": claim_date, "today_reward": None}
+    db = SessionLocal()
+    try:
+        row = db.query(ScratchClaim).filter(ScratchClaim.device_id == clean_dev, ScratchClaim.claim_date == claim_date).first()
+        return {
+            "claimed_today": bool(row),
+            "claim_date": claim_date,
+            "today_reward": (
+                {
+                    "reward_type": row.reward_type,
+                    "reward_value": row.reward_value,
+                    "reward_title": row.reward_title,
+                    "coupon_code": row.coupon_code,
+                }
+                if row
+                else None
+            ),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/scratch-card/claim")
+async def claim_scratch_card(request: Request):
+    body = await request.json()
+    clean_dev = str(body.get("device_id") or "").strip()
+    if not DEVICE_ID_PATTERN.match(clean_dev):
+        raise HTTPException(status_code=400, detail="Valid device_id is required.")
+    claim_date = get_today_ist_date_str()
+    db = SessionLocal()
+    try:
+        existing = db.query(ScratchClaim).filter(ScratchClaim.device_id == clean_dev, ScratchClaim.claim_date == claim_date).first()
+        if existing:
+            return {
+                "already_claimed": True,
+                "claim_date": claim_date,
+                "reward": {
+                    "reward_type": existing.reward_type,
+                    "reward_value": existing.reward_value,
+                    "reward_title": existing.reward_title,
+                    "coupon_code": existing.coupon_code,
+                },
+            }
+        user = db.query(UserWallet).filter(UserWallet.device_id == clean_dev).first()
+        if not user:
+            my_code = "JHP" + clean_dev[-5:].upper()
+            if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
+                my_code = "JHP" + secrets.token_hex(3).upper()
+            user = UserWallet(device_id=clean_dev, referral_code=my_code)
+            db.add(user)
+            db.flush()
+
+        chosen = DAILY_SCRATCH_REWARDS[secrets.randbelow(len(DAILY_SCRATCH_REWARDS))]
+        db.add(
+            ScratchClaim(
+                device_id=clean_dev,
+                claim_date=claim_date,
+                reward_type=chosen["reward_type"],
+                reward_value=chosen["reward_value"],
+                reward_title=chosen["reward_title"],
+                coupon_code=chosen["coupon_code"],
+            )
+        )
+        if chosen["reward_type"] == "coins" and chosen["reward_value"] > 0:
+            user.balance = round((user.balance or 0.0) + chosen["reward_value"], 2)
+        db.commit()
+        return {"already_claimed": False, "claim_date": claim_date, "reward": chosen}
+    finally:
+        db.close()
+
+
+@app.post("/api/wallet/track-saving")
+async def track_user_saving(request: Request):
+    body = await request.json()
+    clean_dev = str(body.get("device_id") or "").strip()
+    if not DEVICE_ID_PATTERN.match(clean_dev):
+        raise HTTPException(status_code=400, detail="Valid device_id is required.")
+    try:
+        saved = max(0.0, min(25000.0, round(float(body.get("saved_amount") or 0), 2)))
+    except Exception:
+        saved = 0.0
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.device_id == clean_dev).first()
+        if not user:
+            my_code = "JHP" + clean_dev[-5:].upper()
+            if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
+                my_code = "JHP" + secrets.token_hex(3).upper()
+            user = UserWallet(device_id=clean_dev, referral_code=my_code)
+            db.add(user)
+            db.flush()
+        user.total_money_saved = round((user.total_money_saved or 0.0) + saved, 2)
+        user.deals_clicked_count = (user.deals_clicked_count or 0) + 1
+        db.commit()
+        return {
+            "total_money_saved": user.total_money_saved,
+            "deals_clicked_count": user.deals_clicked_count,
         }
     finally:
         db.close()
@@ -1629,6 +3581,8 @@ def register_wallet(device_id: str = Form(...), apply_ref_code: Optional[str] = 
             "referral_code": user.referral_code,
             "referred_by": user.referred_by,
             "balance": user.balance,
+            "total_money_saved": user.total_money_saved or 0.0,
+            "deals_clicked_count": user.deals_clicked_count or 0,
             "ad_share_count": user.ad_share_count,
             "referral_count": user.referral_count,
             "referred_orders_count": user.referred_orders_count,
@@ -1893,6 +3847,14 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
             <input type="url" name="fashion_scraper_url" value="{html.escape(cfg.fashion_scraper_url or '')}" />
           </div>
           <div>
+            <label>Swiggy RapidAPI (API.SH) Endpoint (HTTPS)</label>
+            <input type="url" name="swiggy_scraper_url" value="{html.escape(cfg.swiggy_scraper_url or '')}" placeholder="https://swiggy-api.p.rapidapi.com/search" />
+          </div>
+          <div>
+            <label>Zomato RapidAPI (API.SH) Endpoint (HTTPS)</label>
+            <input type="url" name="zomato_scraper_url" value="{html.escape(cfg.zomato_scraper_url or '')}" placeholder="https://zomato-api.p.rapidapi.com/search" />
+          </div>
+          <div>
             <label>Custom JSON Feed URL (Optional HTTPS)</label>
             <input type="url" name="custom_json_feed_url" value="{html.escape(cfg.custom_json_feed_url or '')}" />
           </div>
@@ -2013,9 +3975,13 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
           <div><label>Friend Referral Bonus (₹)</label><input type="number" step="1" name="referral_bonus" value="{cfg.referral_bonus}" /></div>
           <div><label>Min Withdrawal Amount (₹500 / ₹1000)</label><input type="number" step="1" name="min_withdrawal_amount" value="{cfg.min_withdrawal_amount}" /></div>
           <div><label>Min Referred Friend Orders</label><input type="number" step="1" name="min_referred_orders" value="{cfg.min_referred_orders}" /></div>
-          <div><label>AdMob Interstitial Ad Unit ID</label><input type="text" name="admob_interstitial_id" value="{html.escape(cfg.admob_interstitial_id or '')}" /></div>
+          <div><label>AdMob App ID</label><input type="text" name="admob_app_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_id, DEFAULT_LIVE_ADMOB_APP_ID))}" /></div>
+          <div><label>AdMob Banner Ad Unit ID</label><input type="text" name="admob_banner_id" value="{html.escape(resolve_live_admob_id(cfg.admob_banner_id, DEFAULT_LIVE_ADMOB_BANNER_ID))}" /></div>
+          <div><label>AdMob Interstitial Ad Unit ID</label><input type="text" name="admob_interstitial_id" value="{html.escape(resolve_live_admob_id(cfg.admob_interstitial_id, DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID))}" /></div>
+          <div><label>AdMob App Open Ad Unit ID</label><input type="text" name="admob_app_open_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_open_id, DEFAULT_LIVE_ADMOB_APP_OPEN_ID))}" /></div>
         </div>
         <div class="checks">
+          <label><input type="checkbox" name="ads_enabled" {'checked' if (True if cfg.ads_enabled is None else cfg.ads_enabled) else ''} /> Enable Google AdMob Ads (Master Switch)</label>
           <label><input type="checkbox" name="show_ad_before_share" {'checked' if cfg.show_ad_before_share else ''} /> Play AdMob Interstitial Before Share</label>
           <label><input type="checkbox" name="require_referred_friend_order" {'checked' if cfg.require_referred_friend_order else ''} /> Require Referred Friend Order to Unlock UPI Payout</label>
         </div>
@@ -2054,7 +4020,14 @@ async def save_marketplace_settings(request: Request, _admin: str = Depends(veri
         cfg.enable_rapidapi_scraper = "enable_rapidapi_scraper" in form
         cfg.enable_custom_json_feed = "enable_custom_json_feed" in form
 
-        for field_name in ("grocery_scraper_url", "ecommerce_scraper_url", "fashion_scraper_url", "custom_json_feed_url"):
+        for field_name in (
+            "grocery_scraper_url",
+            "ecommerce_scraper_url",
+            "fashion_scraper_url",
+            "swiggy_scraper_url",
+            "zomato_scraper_url",
+            "custom_json_feed_url",
+        ):
             val = str(form.get(field_name, "")).strip()[:400]
             if val and not is_safe_public_https_url(val):
                 raise HTTPException(status_code=400, detail=f"{field_name} must be a valid public HTTPS URL.")
@@ -2175,7 +4148,14 @@ async def save_referral_rules(request: Request, _admin: str = Depends(verify_adm
         cfg.referral_bonus = max(0.0, float(form.get("referral_bonus", 10.0)))
         cfg.min_withdrawal_amount = max(1.0, float(form.get("min_withdrawal_amount", 500.0)))
         cfg.min_referred_orders = max(0, int(form.get("min_referred_orders", 1)))
+        cfg.ads_enabled = "ads_enabled" in form
+        if form.get("admob_app_id") is not None:
+            cfg.admob_app_id = str(form.get("admob_app_id", "")).strip()[:120]
+        if form.get("admob_banner_id") is not None:
+            cfg.admob_banner_id = str(form.get("admob_banner_id", "")).strip()[:120]
         cfg.admob_interstitial_id = str(form.get("admob_interstitial_id", "")).strip()[:120]
+        if form.get("admob_app_open_id") is not None:
+            cfg.admob_app_open_id = str(form.get("admob_app_open_id", "")).strip()[:120]
         cfg.show_ad_before_share = "show_ad_before_share" in form
         cfg.require_referred_friend_order = "require_referred_friend_order" in form
         db.commit()
@@ -2322,6 +4302,8 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "grocery_scraper_url": cfg.grocery_scraper_url or "",
                 "ecommerce_scraper_url": cfg.ecommerce_scraper_url or "",
                 "fashion_scraper_url": cfg.fashion_scraper_url or "",
+                "swiggy_scraper_url": cfg.swiggy_scraper_url or "",
+                "zomato_scraper_url": cfg.zomato_scraper_url or "",
                 "custom_json_feed_url": cfg.custom_json_feed_url or "",
                 "cuelinks_pub_id": cfg.cuelinks_pub_id or "",
                 "razorpay_enabled": cfg.razorpay_enabled,
@@ -2335,10 +4317,12 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "voucher_commission_type": cfg.voucher_commission_type,
                 "voucher_commission_value": cfg.voucher_commission_value,
                 "cheapest_voucher_routing": cfg.cheapest_voucher_routing,
+                "enable_ads": True if cfg.ads_enabled is None else bool(cfg.ads_enabled),
                 "ads_enabled": True if cfg.ads_enabled is None else bool(cfg.ads_enabled),
-                "admob_app_id": cfg.admob_app_id or "",
-                "admob_banner_id": cfg.admob_banner_id or "",
-                "admob_interstitial_id": cfg.admob_interstitial_id or "",
+                "admob_app_id": resolve_live_admob_id(cfg.admob_app_id, DEFAULT_LIVE_ADMOB_APP_ID),
+                "admob_banner_id": resolve_live_admob_id(cfg.admob_banner_id, DEFAULT_LIVE_ADMOB_BANNER_ID),
+                "admob_interstitial_id": resolve_live_admob_id(cfg.admob_interstitial_id, DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID),
+                "admob_app_open_id": resolve_live_admob_id(cfg.admob_app_open_id, DEFAULT_LIVE_ADMOB_APP_OPEN_ID),
                 "web_adsense_client_id": cfg.web_adsense_client_id or "",
                 "web_adsense_slot_id": cfg.web_adsense_slot_id or "",
                 "custom_sponsor_enabled": bool(cfg.custom_sponsor_enabled),
@@ -2351,6 +4335,11 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "min_withdrawal_amount": cfg.min_withdrawal_amount,
                 "require_referred_friend_order": cfg.require_referred_friend_order,
                 "min_referred_orders": cfg.min_referred_orders,
+                "latest_app_version": (cfg.latest_app_version or "2.0.0").strip(),
+                "force_update": bool(cfg.force_update),
+                "play_store_url": (cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip(),
+                "update_message": (cfg.update_message or "").strip()
+                or "A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
                 "secrets": {
                     "rapidapi": secret_state("RAPIDAPI_KEY", cfg.rapidapi_key_db),
                     "cuelinks": secret_state("CUELINKS_API_KEY", cfg.cuelinks_api_key_db),
@@ -2412,7 +4401,398 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 }
                 for w in withdrawals
             ],
+            "notifications": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "message": n.message,
+                    "deep_link_query": n.deep_link_query,
+                    "deep_link_url": n.deep_link_url,
+                    "category": n.category,
+                    "created_at": n.created_at.isoformat() if n.created_at else "",
+                }
+                for n in db.query(DealNotification).order_by(DealNotification.id.desc()).limit(30).all()
+            ],
+            "leads": [
+                {
+                    "id": u.id,
+                    "device_id": u.device_id,
+                    "full_name": u.full_name or "Guest User",
+                    "mobile_number": u.mobile_number or "",
+                    "google_email": u.google_email or "",
+                    "login_method": "google" if u.login_method == "google" else ("mobile" if u.mobile_number else "guest"),
+                    "has_password": bool(u.password_hash),
+                    "balance": u.balance or 0.0,
+                    "total_money_saved": u.total_money_saved or 0.0,
+                    "total_searches": u.total_searches or 0,
+                    "preferred_store": u.preferred_store or "",
+                    "referral_code": u.referral_code,
+                    "created_at": u.created_at.isoformat() if u.created_at else "",
+                }
+                for u in db.query(UserWallet).order_by(UserWallet.id.desc()).limit(500).all()
+            ],
         }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Zero-OTP Mobile Number + Password & Google Account Auth + Cloud Wallet Sync + Admin Leads
+# ---------------------------------------------------------------------------
+USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+
+def normalize_indian_mobile(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    digits = re.sub(r"\D", "", raw)
+    ten = digits[2:] if len(digits) == 12 and digits.startswith("91") else digits
+    return f"+91{ten}" if re.match(r"^[6-9]\d{9}$", ten) else ""
+
+
+def create_user_session_token_py(db, user_id: int) -> str:
+    token = secrets.token_hex(32)
+    exp = int(time.time() * 1000) + USER_SESSION_TTL_MS
+    db.add(UserSession(token=token, user_id=user_id, expires_at_ms=exp))
+    db.commit()
+    return token
+
+
+def resolve_authenticated_user_py(request: Request, db) -> Optional[UserWallet]:
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    token = auth[7:].strip()
+    if not token:
+        return None
+    sess = db.query(UserSession).filter(UserSession.token == token).first()
+    if not sess:
+        return None
+    if sess.expires_at_ms < int(time.time() * 1000):
+        db.delete(sess)
+        db.commit()
+        return None
+    return db.query(UserWallet).filter(UserWallet.id == sess.user_id).first()
+
+
+def format_public_auth_user_py(user: UserWallet) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "device_id": user.device_id,
+        "full_name": user.full_name or "Jhatpat User",
+        "mobile_number": user.mobile_number or "",
+        "google_email": user.google_email or "",
+        "login_method": "google" if user.login_method == "google" else "mobile",
+        "referral_code": user.referral_code,
+        "referred_by": user.referred_by,
+        "balance": user.balance or 0.0,
+        "total_money_saved": user.total_money_saved or 0.0,
+        "deals_clicked_count": user.deals_clicked_count or 0,
+        "total_searches": user.total_searches or 0,
+        "preferred_store": user.preferred_store or "",
+        "created_at": user.created_at.isoformat() if user.created_at else "",
+    }
+
+
+def merge_guest_into_account_py(db, account: UserWallet, guest_device_id: str) -> UserWallet:
+    if not guest_device_id or not DEVICE_ID_PATTERN.match(guest_device_id):
+        return account
+    if guest_device_id == account.device_id:
+        return account
+    guest = db.query(UserWallet).filter(UserWallet.device_id == guest_device_id).first()
+    if not guest or guest.id == account.id or guest.mobile_number:
+        return account
+    account.balance = round((account.balance or 0.0) + (guest.balance or 0.0), 2)
+    account.total_money_saved = round((account.total_money_saved or 0.0) + (guest.total_money_saved or 0.0), 2)
+    account.deals_clicked_count = (account.deals_clicked_count or 0) + (guest.deals_clicked_count or 0)
+    account.ad_share_count = (account.ad_share_count or 0) + (guest.ad_share_count or 0)
+    account.total_searches = (account.total_searches or 0) + (guest.total_searches or 0)
+    if not account.preferred_store and guest.preferred_store:
+        account.preferred_store = guest.preferred_store
+    db.query(WithdrawalRequest).filter(WithdrawalRequest.device_id == guest.device_id).update(
+        {WithdrawalRequest.device_id: account.device_id}
+    )
+    guest.balance = 0.0
+    guest.total_money_saved = 0.0
+    db.commit()
+    db.refresh(account)
+    return account
+
+
+@app.post("/api/auth/register")
+async def auth_register_py(request: Request):
+    body = await request.json()
+    full_name = str(body.get("full_name") or "").strip()[:80]
+    mobile = normalize_indian_mobile(body.get("mobile_number"))
+    password = str(body.get("password") or "")
+    device_id = str(body.get("device_id") or "").strip()
+
+    if len(full_name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your full name (at least 2 characters).")
+    if not mobile:
+        raise HTTPException(status_code=400, detail="Please enter a valid 10-digit Indian mobile number.")
+    if len(password) < 6 or len(password) > 72:
+        raise HTTPException(status_code=400, detail="Password must be between 6 and 72 characters.")
+
+    db = SessionLocal()
+    try:
+        if db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first():
+            raise HTTPException(status_code=409, detail="This mobile number is already registered. Please sign in instead.")
+
+        pw_hash = hash_admin_password(password)
+        guest = (
+            db.query(UserWallet).filter(UserWallet.device_id == device_id).first()
+            if DEVICE_ID_PATTERN.match(device_id)
+            else None
+        )
+        if guest and not guest.mobile_number:
+            guest.full_name = full_name
+            guest.mobile_number = mobile
+            guest.password_hash = pw_hash
+            guest.login_method = "mobile"
+            db.commit()
+            user = guest
+        else:
+            acct_dev = f"MOB_{mobile[-10:]}"
+            ref_code = f"JHP{mobile[-5:]}"
+            if db.query(UserWallet).filter(UserWallet.referral_code == ref_code).first():
+                ref_code = "JHP" + secrets.token_hex(3).upper()
+            user = UserWallet(
+                device_id=acct_dev,
+                referral_code=ref_code,
+                full_name=full_name,
+                mobile_number=mobile,
+                password_hash=pw_hash,
+                login_method="mobile",
+                balance=0.0,
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            user = merge_guest_into_account_py(db, user, device_id)
+
+        token = create_user_session_token_py(db, user.id)
+        return {
+            "status": "registered",
+            "token": token,
+            "user": format_public_auth_user_py(user),
+            "message": f"Welcome {user.full_name}! Your cloud wallet is synced to {user.mobile_number}.",
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/auth/login")
+async def auth_login_py(request: Request):
+    body = await request.json()
+    mobile = normalize_indian_mobile(body.get("mobile_number"))
+    password = str(body.get("password") or "")
+    device_id = str(body.get("device_id") or "").strip()
+
+    if not mobile or not password:
+        raise HTTPException(status_code=400, detail="Please enter your 10-digit mobile number and password.")
+
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first()
+        if not user or not user.password_hash or not verify_admin_password_hash(password, user.password_hash):
+            raise HTTPException(status_code=401, detail="Invalid mobile number or password.")
+        user = merge_guest_into_account_py(db, user, device_id)
+        token = create_user_session_token_py(db, user.id)
+        return {
+            "status": "authenticated",
+            "token": token,
+            "user": format_public_auth_user_py(user),
+            "message": f"Welcome back, {user.full_name or 'Shopper'}! Your cloud wallet & savings are restored.",
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/auth/google")
+async def auth_google_py(request: Request):
+    body = await request.json()
+    full_name = str(body.get("full_name") or "").strip()[:80]
+    email = str(body.get("google_email") or "").strip().lower()[:120]
+    mobile = normalize_indian_mobile(body.get("mobile_number"))
+    password = str(body.get("password") or "")
+    device_id = str(body.get("device_id") or "").strip()
+
+    if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        raise HTTPException(status_code=400, detail="Please provide a valid Google email address.")
+
+    db = SessionLocal()
+    try:
+        existing_email = db.query(UserWallet).filter(UserWallet.google_email == email).first()
+        if existing_email and existing_email.mobile_number:
+            user = merge_guest_into_account_py(db, existing_email, device_id)
+            token = create_user_session_token_py(db, user.id)
+            return {
+                "status": "authenticated",
+                "needs_mobile_link": False,
+                "token": token,
+                "user": format_public_auth_user_py(user),
+            }
+
+        if not mobile:
+            return {
+                "status": "needs_mobile_link",
+                "needs_mobile_link": True,
+                "google_email": email,
+                "full_name": full_name or email.split("@")[0],
+            }
+
+        pw_hash = hash_admin_password(password) if len(password) >= 6 else ""
+        by_mobile = db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first()
+        if by_mobile:
+            by_mobile.google_email = email
+            if not by_mobile.full_name:
+                by_mobile.full_name = full_name or email.split("@")[0]
+            by_mobile.login_method = "google"
+            if pw_hash:
+                by_mobile.password_hash = pw_hash
+            db.commit()
+            user = merge_guest_into_account_py(db, by_mobile, device_id)
+        else:
+            acct_dev = f"MOB_{mobile[-10:]}"
+            ref_code = f"JHP{mobile[-5:]}"
+            if db.query(UserWallet).filter(UserWallet.referral_code == ref_code).first():
+                ref_code = "JHP" + secrets.token_hex(3).upper()
+            user = UserWallet(
+                device_id=acct_dev,
+                referral_code=ref_code,
+                full_name=full_name or email.split("@")[0],
+                mobile_number=mobile,
+                google_email=email,
+                password_hash=pw_hash,
+                login_method="google",
+                balance=0.0,
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            user = merge_guest_into_account_py(db, user, device_id)
+
+        token = create_user_session_token_py(db, user.id)
+        return {
+            "status": "authenticated",
+            "needs_mobile_link": False,
+            "token": token,
+            "user": format_public_auth_user_py(user),
+            "message": f"Google account linked to {user.mobile_number}. Cloud wallet synced!",
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/auth/me")
+def auth_me_py(request: Request):
+    db = SessionLocal()
+    try:
+        user = resolve_authenticated_user_py(request, db)
+        if not user:
+            raise HTTPException(status_code=401, detail="Not signed in.")
+        return {"user": format_public_auth_user_py(user)}
+    finally:
+        db.close()
+
+
+@app.post("/api/auth/preferred-store")
+async def auth_preferred_store_py(request: Request):
+    body = await request.json()
+    store = str(body.get("preferred_store") or "").strip()[:40]
+    device_id = str(body.get("device_id") or "").strip()
+    db = SessionLocal()
+    try:
+        authed = resolve_authenticated_user_py(request, db)
+        if authed:
+            authed.preferred_store = store
+            db.commit()
+            return {"status": "ok", "preferred_store": store}
+        if DEVICE_ID_PATTERN.match(device_id):
+            u = db.query(UserWallet).filter(UserWallet.device_id == device_id).first()
+            if u:
+                u.preferred_store = store
+                db.commit()
+            return {"status": "ok", "preferred_store": store}
+        raise HTTPException(status_code=400, detail="Valid user session or device_id required.")
+    finally:
+        db.close()
+
+
+def sanitize_csv_cell_py(raw: Any) -> str:
+    s = re.sub(r"\r?\n", " ", str(raw if raw is not None else "")).strip()
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        s = "'" + s
+    return '"' + s.replace('"', '""') + '"'
+
+
+@app.post("/api/admin/users/{user_id}/reset-password")
+async def admin_reset_user_password_py(user_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    new_pw = str(body.get("new_password") or "").strip()
+    if len(new_pw) < 6 or len(new_pw) > 72:
+        raise HTTPException(status_code=400, detail="New temporary password must be 6-72 characters.")
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        user.password_hash = hash_admin_password(new_pw)
+        db.query(UserSession).filter(UserSession.user_id == user_id).delete()
+        db.commit()
+        return {
+            "status": "ok",
+            "message": f"Password reset for {user.full_name or user.mobile_number}. Share the new temporary password with the customer.",
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/admin/users/export.csv")
+def admin_export_users_csv_py(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        rows = db.query(UserWallet).order_by(UserWallet.id.desc()).all()
+        header = [
+            "ID",
+            "Full Name",
+            "Mobile Number (+91)",
+            "Google Email",
+            "Login Method",
+            "Wallet Balance (INR)",
+            "Total Money Saved (INR)",
+            "Total Searches",
+            "Preferred Store",
+            "Referral Code",
+            "Joined Date",
+        ]
+        lines = [",".join(sanitize_csv_cell_py(h) for h in header)]
+        for u in rows:
+            lines.append(
+                ",".join(
+                    sanitize_csv_cell_py(v)
+                    for v in [
+                        u.id,
+                        u.full_name or "Guest User",
+                        u.mobile_number or "",
+                        u.google_email or "",
+                        u.login_method or ("mobile" if u.mobile_number else "guest"),
+                        f"{(u.balance or 0.0):.2f}",
+                        f"{(u.total_money_saved or 0.0):.2f}",
+                        u.total_searches or 0,
+                        u.preferred_store or "Auto",
+                        u.referral_code or "",
+                        u.created_at.isoformat() if u.created_at else "",
+                    ]
+                )
+            )
+        content = "\ufeff" + "\r\n".join(lines) + "\r\n"
+        return PlainTextResponse(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="jhatpatcompare-users-leads.csv"'},
+        )
     finally:
         db.close()
 
@@ -2430,7 +4810,14 @@ async def api_save_marketplace(request: Request, _admin: str = Depends(verify_ad
         cfg.enable_rapidapi_scraper = bool(body.get("enable_rapidapi_scraper", cfg.enable_rapidapi_scraper))
         cfg.enable_custom_json_feed = bool(body.get("enable_custom_json_feed", cfg.enable_custom_json_feed))
 
-        for field_name in ("grocery_scraper_url", "ecommerce_scraper_url", "fashion_scraper_url", "custom_json_feed_url"):
+        for field_name in (
+            "grocery_scraper_url",
+            "ecommerce_scraper_url",
+            "fashion_scraper_url",
+            "swiggy_scraper_url",
+            "zomato_scraper_url",
+            "custom_json_feed_url",
+        ):
             if field_name in body:
                 val = str(body.get(field_name) or "").strip()[:400]
                 if val and not is_safe_public_https_url(val):
@@ -2574,10 +4961,12 @@ async def api_save_ads_settings(request: Request, _admin: str = Depends(verify_a
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
-        cfg.ads_enabled = bool(body.get("ads_enabled", True))
+        cfg.ads_enabled = bool(body.get("ads_enabled", body.get("enable_ads", True)))
         cfg.admob_app_id = str(body.get("admob_app_id") or "").strip()[:120]
         cfg.admob_banner_id = str(body.get("admob_banner_id") or "").strip()[:120]
         cfg.admob_interstitial_id = str(body.get("admob_interstitial_id") or "").strip()[:120]
+        if "admob_app_open_id" in body:
+            cfg.admob_app_open_id = str(body.get("admob_app_open_id") or "").strip()[:120]
         cfg.web_adsense_client_id = str(body.get("web_adsense_client_id") or "").strip()[:120]
         cfg.web_adsense_slot_id = str(body.get("web_adsense_slot_id") or "").strip()[:120]
         cfg.custom_sponsor_enabled = bool(body.get("custom_sponsor_enabled", False))
@@ -2588,6 +4977,30 @@ async def api_save_ads_settings(request: Request, _admin: str = Depends(verify_a
             cfg.show_ad_before_share = bool(body.get("show_ad_before_share"))
         db.commit()
         return {"status": "ok", "message": "AdMob & Web Ad settings saved live."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/settings/app-version")
+async def api_save_app_version(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    latest_version = str(body.get("latest_app_version") or "2.0.0").strip()[:24]
+    if not re.match(r"^\d+\.\d+\.\d+([+-][A-Za-z0-9._-]+)?$", latest_version):
+        raise HTTPException(status_code=400, detail="Latest App Version must be semantic version (e.g. 2.0.0 or 2.1.0).")
+    play_url = str(body.get("play_store_url") or DEFAULT_PLAY_STORE_URL).strip()[:400]
+    if play_url and not is_safe_http_url(play_url):
+        raise HTTPException(status_code=400, detail="Play Store URL must start with http:// or https://.")
+    update_msg = str(body.get("update_message") or "").strip()[:300]
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.latest_app_version = latest_version
+        cfg.force_update = bool(body.get("force_update", False))
+        cfg.play_store_url = play_url or DEFAULT_PLAY_STORE_URL
+        cfg.update_message = update_msg
+        db.commit()
+        return {"status": "ok", "message": "App Version Control settings saved live."}
     finally:
         db.close()
 
@@ -2627,3 +5040,98 @@ async def api_update_withdrawal(req_id: int, request: Request, _admin: str = Dep
         return {"status": "ok", "withdrawal_status": w.status}
     finally:
         db.close()
+
+
+@app.post("/api/admin/notifications/broadcast")
+async def api_broadcast_deal_notification(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    title = str(body.get("title") or "").strip()[:120]
+    message = str(body.get("message") or "").strip()[:400]
+    deep_link_query = str(body.get("deep_link_query") or "").strip()[:120]
+    raw_url = str(body.get("deep_link_url") or "").strip()[:500]
+    deep_link_url = raw_url if (raw_url and is_safe_http_url(raw_url)) else ""
+    cat = str(body.get("category") or "all").strip().lower()
+    if cat not in ("all", "grocery", "food", "electronics", "fashion"):
+        cat = "all"
+    if not title or not message:
+        raise HTTPException(status_code=400, detail="Both Deal Title and Offer Message are required.")
+
+    db = SessionLocal()
+    try:
+        notif = DealNotification(
+            title=title,
+            message=message,
+            deep_link_query=deep_link_query,
+            deep_link_url=deep_link_url,
+            category=cat,
+        )
+        db.add(notif)
+        db.commit()
+        db.refresh(notif)
+
+        fcm_sent = 0
+        fcm_key = os.getenv("FCM_SERVER_KEY", "").strip()
+        if fcm_key:
+            tokens = [
+                r.fcm_token
+                for r in db.query(DevicePushToken).order_by(DevicePushToken.updated_at.desc()).limit(500).all()
+            ]
+            fcm_payload: dict[str, Any] = {
+                "notification": {"title": title, "body": message},
+                "data": {
+                    "deep_link_query": deep_link_query,
+                    "deep_link_url": deep_link_url,
+                    "category": cat,
+                    "notification_id": str(notif.id),
+                },
+            }
+            if tokens:
+                fcm_payload["registration_ids"] = tokens
+            else:
+                fcm_payload["to"] = "/topics/jhatpat_deals"
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.post(
+                        "https://fcm.googleapis.com/fcm/send",
+                        headers={"Authorization": f"key={fcm_key}", "Content-Type": "application/json"},
+                        json=fcm_payload,
+                    )
+                    if resp.status_code == 200:
+                        fcm_sent = len(tokens) if tokens else 1
+            except Exception:
+                pass
+
+        return {
+            "status": "broadcasted",
+            "fcm_sent": fcm_sent,
+            "notification": {
+                "id": notif.id,
+                "title": notif.title,
+                "message": notif.message,
+                "deep_link_query": notif.deep_link_query,
+                "deep_link_url": notif.deep_link_url,
+                "category": notif.category,
+                "created_at": notif.created_at.isoformat() if notif.created_at else "",
+            },
+            "message": (
+                f"Deal notification broadcasted to {fcm_sent} FCM device(s) & live in-app alert feed."
+                if fcm_sent > 0
+                else "Deal notification published live to all app users in the Deals & Alerts feed!"
+            ),
+        }
+    finally:
+        db.close()
+
+
+@app.delete("/api/admin/notifications/{notif_id}")
+def api_delete_deal_notification(notif_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        row = db.query(DealNotification).filter(DealNotification.id == notif_id).first()
+        if row:
+            db.delete(row)
+            db.commit()
+        return {"status": "deleted"}
+    finally:
+        db.close()
+

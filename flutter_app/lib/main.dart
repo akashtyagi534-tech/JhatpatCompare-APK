@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -8,11 +10,16 @@ import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:in_app_update/in_app_update.dart';
 import 'package:razorpay_flutter/razorpay_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+
+import 'jhatpat_extras.dart';
 
 // Dynamically injected by GitHub Actions:
 // https://github.com/akashtyagi534-tech/JhatpatCompare-APK
@@ -21,10 +28,64 @@ const String kBaseUrl = String.fromEnvironment(
   defaultValue: 'https://jhatpatcompare-apk-production.up.railway.app',
 );
 
-const String kDefaultTestBannerAdUnitId =
-    'ca-app-pub-3940256099942544/6300978111';
-const String kDefaultTestInterstitialAdUnitId =
-    'ca-app-pub-3940256099942544/1033173712';
+const String kCurrentAppVersion = String.fromEnvironment(
+  'APP_VERSION',
+  defaultValue: '2.0.0',
+);
+
+const String kDefaultPlayStoreUrl =
+    'https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare';
+
+const String kDefaultLiveAdmobAppId =
+    'ca-app-pub-8854269216923512~1132551909';
+const String kDefaultLiveBannerAdUnitId =
+    'ca-app-pub-8854269216923512/2521655195';
+const String kDefaultLiveInterstitialAdUnitId =
+    'ca-app-pub-8854269216923512/2653196333';
+const String kDefaultLiveAppOpenAdUnitId =
+    'ca-app-pub-8854269216923512/3451593487';
+
+const Map<String, String> kLiveNoCacheHeaders = {
+  'Cache-Control': 'no-cache, no-store, must-revalidate',
+  'Pragma': 'no-cache',
+};
+
+Future<http.Response> liveApiGet(
+  String path, {
+  Map<String, String>? query,
+  Map<String, String>? headers,
+  Duration timeout = const Duration(seconds: 10),
+}) {
+  final params = <String, String>{
+    ...?query,
+    '_ts': DateTime.now().millisecondsSinceEpoch.toString(),
+  };
+  final uri = Uri.parse('$kBaseUrl$path').replace(queryParameters: params);
+  final mergedHeaders = <String, String>{
+    ...kLiveNoCacheHeaders,
+    ...?headers,
+  };
+  return http.get(uri, headers: mergedHeaders).timeout(timeout);
+}
+
+bool isVersionOlder(String current, String latest) {
+  List<int> parseSemVer(String raw) {
+    final cleaned = raw.trim().split('+').first.split('-').first;
+    final parts = cleaned.split('.');
+    return List<int>.generate(
+      3,
+      (i) => i < parts.length ? (int.tryParse(parts[i]) ?? 0) : 0,
+    );
+  }
+
+  final cur = parseSemVer(current);
+  final lat = parseSemVer(latest);
+  for (int i = 0; i < 3; i++) {
+    if (cur[i] < lat[i]) return true;
+    if (cur[i] > lat[i]) return false;
+  }
+  return false;
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,6 +105,170 @@ Color parseHexColor(String? hex, {Color fallback = const Color(0xFF059669)}) {
   return parsed != null ? Color(parsed) : fallback;
 }
 
+// ---------------------------------------------------------------------------
+// LIVE ADMOB APP OPEN AD MANAGER (After 2.5s Splash + 4-Hour Resume Cooldown)
+// ---------------------------------------------------------------------------
+class JhatpatAppOpenAdManager {
+  JhatpatAppOpenAdManager._();
+  static final JhatpatAppOpenAdManager instance = JhatpatAppOpenAdManager._();
+
+  static const String _kLastShownPrefKey = 'jhatpat_last_app_open_ms';
+  static const Duration _kMaxAdAge = Duration(hours: 4);
+
+  AppOpenAd? _appOpenAd;
+  DateTime? _loadedAt;
+  bool _isLoading = false;
+  bool _isShowing = false;
+  bool _adsEnabled = true;
+  String _adUnitId = kDefaultLiveAppOpenAdUnitId;
+  int _cooldownHours = 4;
+
+  void updateSettings(Map<String, dynamic> settings) {
+    final enabled = (settings['enable_ads'] ?? settings['ads_enabled'] ?? true) == true;
+    final configured = (settings['admob_app_open_id'] ?? '').toString().trim();
+    final nextUnitId = configured.isNotEmpty ? configured : kDefaultLiveAppOpenAdUnitId;
+    final hours = ((settings['app_open_cooldown_hours'] ?? 4) as num).toInt();
+
+    final unitChanged = nextUnitId != _adUnitId;
+    _adsEnabled = enabled;
+    _adUnitId = nextUnitId;
+    _cooldownHours = hours > 0 ? hours : 4;
+
+    if (!_adsEnabled) {
+      _appOpenAd?.dispose();
+      _appOpenAd = null;
+      _loadedAt = null;
+      return;
+    }
+
+    if (unitChanged) {
+      _appOpenAd?.dispose();
+      _appOpenAd = null;
+      _loadedAt = null;
+    }
+
+    if (_appOpenAd == null && !_isLoading) {
+      _loadAd();
+    }
+  }
+
+  Future<void> preload() async {
+    try {
+      http.Response res = await liveApiGet('/api/settings', timeout: const Duration(seconds: 6));
+      if (res.statusCode != 200) {
+        res = await liveApiGet('/api/ads/config', timeout: const Duration(seconds: 6));
+      }
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        updateSettings(decoded);
+        return;
+      }
+    } catch (_) {}
+    if (_adsEnabled && _appOpenAd == null && !_isLoading) {
+      _loadAd();
+    }
+  }
+
+  void _loadAd() {
+    if (!_adsEnabled || _isLoading) return;
+    _isLoading = true;
+    try {
+      AppOpenAd.load(
+        adUnitId: _adUnitId,
+        request: const AdRequest(),
+        adLoadCallback: AppOpenAdLoadCallback(
+          onAdLoaded: (AppOpenAd ad) {
+            _isLoading = false;
+            _appOpenAd?.dispose();
+            _appOpenAd = ad;
+            _loadedAt = DateTime.now();
+          },
+          onAdFailedToLoad: (LoadAdError _) {
+            _isLoading = false;
+            _appOpenAd = null;
+            _loadedAt = null;
+          },
+        ),
+      );
+    } catch (_) {
+      _isLoading = false;
+      _appOpenAd = null;
+      _loadedAt = null;
+    }
+  }
+
+  bool get _hasFreshAd {
+    if (_appOpenAd == null || _loadedAt == null) return false;
+    return DateTime.now().difference(_loadedAt!) < _kMaxAdAge;
+  }
+
+  Future<void> showAfterSplashIfReady() async {
+    if (!_adsEnabled || _isShowing) return;
+    if (!_hasFreshAd) {
+      _appOpenAd?.dispose();
+      _appOpenAd = null;
+      _loadAd();
+      return;
+    }
+    await _presentAd();
+  }
+
+  Future<void> showOnResumeIfEligible() async {
+    if (!_adsEnabled || _isShowing) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final lastMs = prefs.getInt(_kLastShownPrefKey) ?? 0;
+      final cooldownMs = _cooldownHours * 60 * 60 * 1000;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (lastMs > 0 && (nowMs - lastMs) < cooldownMs) {
+        return;
+      }
+    } catch (_) {}
+
+    if (!_hasFreshAd) {
+      _appOpenAd?.dispose();
+      _appOpenAd = null;
+      _loadAd();
+      return;
+    }
+    await _presentAd();
+  }
+
+  Future<void> _presentAd() async {
+    final ad = _appOpenAd;
+    if (ad == null || _isShowing) return;
+    _isShowing = true;
+    _appOpenAd = null;
+    _loadedAt = null;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_kLastShownPrefKey, DateTime.now().millisecondsSinceEpoch);
+    } catch (_) {}
+
+    ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdDismissedFullScreenContent: (AppOpenAd dismissed) {
+        _isShowing = false;
+        dismissed.dispose();
+        _loadAd();
+      },
+      onAdFailedToShowFullScreenContent: (AppOpenAd failed, AdError _) {
+        _isShowing = false;
+        failed.dispose();
+        _loadAd();
+      },
+    );
+
+    try {
+      ad.show();
+    } catch (_) {
+      _isShowing = false;
+      ad.dispose();
+      _loadAd();
+    }
+  }
+}
+
 class JhatpatCompareApp extends StatelessWidget {
   const JhatpatCompareApp({super.key});
 
@@ -60,9 +285,265 @@ class JhatpatCompareApp extends StatelessWidget {
         scaffoldBackgroundColor: const Color(0xFFFAFAFB),
         useMaterial3: true,
       ),
-      home: const MainHomeScreen(),
+      home: const JhatpatSplashScreen(),
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// PREMIUM 2.5-SECOND ANIMATED LAUNCH SPLASH SCREEN
+// ---------------------------------------------------------------------------
+class JhatpatSplashScreen extends StatefulWidget {
+  const JhatpatSplashScreen({super.key});
+
+  @override
+  State<JhatpatSplashScreen> createState() => _JhatpatSplashScreenState();
+}
+
+class _JhatpatSplashScreenState extends State<JhatpatSplashScreen>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _scaleAnim;
+  late final Animation<double> _fadeAnim;
+  late final Animation<Offset> _slideAnim;
+  Timer? _navTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setSystemUIOverlayStyle(
+      const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+      ),
+    );
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 950),
+    );
+    _scaleAnim = Tween<double>(begin: 0.72, end: 1.0).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutBack),
+    );
+    _fadeAnim = CurvedAnimation(
+      parent: _controller,
+      curve: const Interval(0.0, 0.8, curve: Curves.easeOut),
+    );
+    _slideAnim = Tween<Offset>(
+      begin: const Offset(0, 0.18),
+      end: Offset.zero,
+    ).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+    );
+
+    _controller.forward();
+    JhatpatAppOpenAdManager.instance.preload();
+    _navTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted) return;
+      SystemChrome.setSystemUIOverlayStyle(
+        const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.dark,
+        ),
+      );
+      Navigator.of(context).pushReplacement(
+        PageRouteBuilder(
+          transitionDuration: const Duration(milliseconds: 420),
+          pageBuilder: (_, __, ___) => const MainHomeScreen(),
+          transitionsBuilder: (_, animation, __, child) =>
+              FadeTransition(opacity: animation, child: child),
+        ),
+      );
+      Future.delayed(const Duration(milliseconds: 220), () {
+        JhatpatAppOpenAdManager.instance.showAfterSplashIfReady();
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _navTimer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFF024126),
+              Color(0xFF05633B),
+              Color(0xFF0B7C4B),
+            ],
+          ),
+        ),
+        child: Stack(
+          children: [
+            // Subtle glowing lightning background accent patterns
+            Positioned.fill(
+              child: CustomPaint(painter: _SplashLightningPainter()),
+            ),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+                child: Column(
+                  children: [
+                    const Spacer(flex: 3),
+                    FadeTransition(
+                      opacity: _fadeAnim,
+                      child: ScaleTransition(
+                        scale: _scaleAnim,
+                        child: Container(
+                          width: 146,
+                          height: 146,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(32),
+                            boxShadow: [
+                              BoxShadow(
+                                color: const Color(0xFF84FF2E).withOpacity(0.28),
+                                blurRadius: 38,
+                                spreadRadius: 4,
+                              ),
+                              BoxShadow(
+                                color: Colors.black.withOpacity(0.35),
+                                blurRadius: 24,
+                                offset: const Offset(0, 12),
+                              ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(32),
+                            child: Image.asset(
+                              'assets/logo.png',
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 28),
+                    FadeTransition(
+                      opacity: _fadeAnim,
+                      child: SlideTransition(
+                        position: _slideAnim,
+                        child: Column(
+                          children: [
+                            ShaderMask(
+                              shaderCallback: (bounds) => const LinearGradient(
+                                colors: [
+                                  Color(0xFFFFFFFF),
+                                  Color(0xFFFFF3B0),
+                                  Color(0xFFFACC15),
+                                ],
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                              ).createShader(bounds),
+                              child: const Text(
+                                'JHATPAT COMPARE',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 27,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 1.8,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              "India's Fastest Smart Compare App ⚡",
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFFD1FAE5),
+                                letterSpacing: 0.3,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const Spacer(flex: 3),
+                    FadeTransition(
+                      opacity: _fadeAnim,
+                      child: const Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.6,
+                              valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFFDE047)),
+                              backgroundColor: Color(0x33FFFFFF),
+                            ),
+                          ),
+                          SizedBox(height: 14),
+                          Text(
+                            'Designed with Speed 🚀',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFFA7F3D0),
+                              letterSpacing: 0.4,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SplashLightningPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final glowPaint = Paint()
+      ..color = const Color(0xFFBEF264).withOpacity(0.07)
+      ..style = PaintingStyle.fill;
+
+    canvas.drawCircle(Offset(size.width * 0.5, size.height * 0.42), size.width * 0.42, glowPaint);
+
+    final boltPaint = Paint()
+      ..color = const Color(0xFFD9F99D).withOpacity(0.09)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.2
+      ..strokeJoin = StrokeJoin.round;
+
+    Path makeBolt(double cx, double cy, double s) {
+      return Path()
+        ..moveTo(cx + 0.12 * s, cy - 0.5 * s)
+        ..lineTo(cx - 0.32 * s, cy + 0.05 * s)
+        ..lineTo(cx + 0.02 * s, cy + 0.05 * s)
+        ..lineTo(cx - 0.14 * s, cy + 0.52 * s)
+        ..lineTo(cx + 0.34 * s, cy - 0.06 * s)
+        ..lineTo(cx + 0.0 * s, cy - 0.06 * s)
+        ..close();
+    }
+
+    canvas.drawPath(makeBolt(size.width * 0.16, size.height * 0.22, 68), boltPaint);
+    canvas.drawPath(makeBolt(size.width * 0.85, size.height * 0.26, 84), boltPaint);
+    canvas.drawPath(makeBolt(size.width * 0.82, size.height * 0.76, 62), boltPaint);
+    canvas.drawPath(makeBolt(size.width * 0.18, size.height * 0.72, 54), boltPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class MainHomeScreen extends StatefulWidget {
@@ -72,33 +553,76 @@ class MainHomeScreen extends StatefulWidget {
   State<MainHomeScreen> createState() => _MainHomeScreenState();
 }
 
-class _MainHomeScreenState extends State<MainHomeScreen> {
+class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   String _deviceId = '';
+  bool _isHindi = false;
+  String? _authToken;
+  Map<String, dynamic>? _authUser;
+  String _preferredStore = 'Auto';
+  String _pincode = '482001';
+  List<Map<String, dynamic>> _basketItems = [];
+  List<Map<String, dynamic>> _wishlist = [];
+  int _unreadDealsCount = 0;
   Map<String, dynamic> _appConfig = {};
   Map<String, dynamic> _adsConfig = {
+    'enable_ads': true,
     'ads_enabled': true,
-    'admob_banner_id': kDefaultTestBannerAdUnitId,
-    'admob_interstitial_id': kDefaultTestInterstitialAdUnitId,
+    'admob_app_id': kDefaultLiveAdmobAppId,
+    'admob_banner_id': kDefaultLiveBannerAdUnitId,
+    'admob_interstitial_id': kDefaultLiveInterstitialAdUnitId,
+    'admob_app_open_id': kDefaultLiveAppOpenAdUnitId,
     'interstitial_search_interval': 3,
     'show_ad_before_voucher': true,
     'show_ad_before_share': true,
+    'app_open_cooldown_hours': 4,
   };
   Map<String, dynamic> _walletData = {};
+  BannerAd? _bannerAd;
+  bool _bannerLoaded = false;
+  String _loadedBannerUnitId = '';
   InterstitialAd? _interstitialAd;
   bool _isLoadingAd = false;
   int _searchCount = 0;
+  int _liveSyncTick = 0;
+  bool _checkingUpdate = false;
+  bool _updateDialogOpen = false;
+  bool _dismissedOptionalUpdate = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initZeroLoginSession();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _bannerAd?.dispose();
     _interstitialAd?.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncLiveBackendState();
+      JhatpatAppOpenAdManager.instance.showOnResumeIfEligible();
+    }
+  }
+
+  Future<void> _syncLiveBackendState() async {
+    await Future.wait([
+      _refreshAppConfig(),
+      _refreshAdsConfig(),
+      _refreshWallet(),
+      _fetchUnreadDealsCount(),
+    ]);
+    if (mounted) {
+      setState(() => _liveSyncTick += 1);
+    }
+    await _checkForAppUpdates();
   }
 
   Future<void> _initZeroLoginSession() async {
@@ -108,22 +632,237 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       savedId = 'JHP${100000 + Random().nextInt(900000)}';
       await prefs.setString('jhatpat_device_id', savedId);
     }
+    final savedPin = prefs.getString('jhatpat_pincode');
+    final savedLang = prefs.getBool('jhatpat_is_hindi') ?? false;
+    final savedPrefStore = prefs.getString('jhatpat_preferred_store') ?? 'Auto';
+    final savedToken = prefs.getString('jhatpat_auth_token');
+    final savedWishlistRaw = prefs.getString('jhatpat_wishlist');
+    List<Map<String, dynamic>> parsedWishlist = [];
+    if (savedWishlistRaw != null && savedWishlistRaw.isNotEmpty) {
+      try {
+        parsedWishlist = (jsonDecode(savedWishlistRaw) as List<dynamic>)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+      } catch (_) {}
+    }
+
     if (!mounted) return;
-    setState(() => _deviceId = savedId!);
+    setState(() {
+      _deviceId = savedId!;
+      _isHindi = savedLang;
+      _preferredStore = savedPrefStore.isNotEmpty ? savedPrefStore : 'Auto';
+      if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
+        _pincode = savedPin;
+      }
+      _authToken = (savedToken != null && savedToken.isNotEmpty) ? savedToken : null;
+      _wishlist = parsedWishlist;
+    });
+
+    JhatpatNotificationService.instance.init(
+      baseUrl: kBaseUrl,
+      deviceId: savedId,
+      pincode: _pincode,
+    );
+
+    if (_authToken != null) {
+      await _restoreAuthSession(_authToken!);
+    }
 
     await Future.wait([
       _refreshAppConfig(),
       _refreshAdsConfig(),
+      _fetchUnreadDealsCount(),
     ]);
+    _syncBannerAd();
     _loadInterstitialAd();
     await _refreshWallet();
+    await _checkForAppUpdates();
+  }
+
+  Future<void> _restoreAuthSession(String token) async {
+    try {
+      final res = await http.get(
+        Uri.parse('$kBaseUrl/api/auth/me'),
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final user = data['user'] != null ? Map<String, dynamic>.from(data['user'] as Map) : null;
+        if (user != null) {
+          final serverPref = (user['preferred_store'] ?? '').toString().trim();
+          setState(() {
+            _authUser = user;
+            if (serverPref.isNotEmpty) _preferredStore = serverPref;
+          });
+        }
+      } else if (res.statusCode == 401) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('jhatpat_auth_token');
+        if (mounted) {
+          setState(() {
+            _authToken = null;
+            _authUser = null;
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fetchUnreadDealsCount() async {
+    try {
+      final res = await liveApiGet('/api/notifications', timeout: const Duration(seconds: 8));
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final list = (data['notifications'] as List<dynamic>? ?? []);
+        setState(() => _unreadDealsCount = list.length);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _toggleLanguage() async {
+    final next = !_isHindi;
+    setState(() => _isHindi = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('jhatpat_is_hindi', next);
+  }
+
+  Future<void> _setPreferredStore(String store, {bool syncServer = true}) async {
+    final normalized = store.trim().isEmpty ? 'Auto' : store.trim();
+    setState(() => _preferredStore = normalized);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('jhatpat_preferred_store', normalized);
+    if (syncServer) {
+      try {
+        await http.post(
+          Uri.parse('$kBaseUrl/api/auth/preferred-store'),
+          headers: {
+            'Content-Type': 'application/json',
+            if (_authToken != null) 'Authorization': 'Bearer $_authToken',
+          },
+          body: jsonEncode({
+            'device_id': _deviceId,
+            'preferred_store': normalized == 'Auto' ? '' : normalized,
+          }),
+        ).timeout(const Duration(seconds: 8));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _trackSavingAndLearnStore(num saveAmount, String storeName) async {
+    if (storeName.trim().isNotEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final countsRaw = prefs.getString('jhatpat_store_clicks');
+        final counts = countsRaw != null
+            ? Map<String, dynamic>.from(jsonDecode(countsRaw) as Map)
+            : <String, dynamic>{};
+        counts[storeName] = ((counts[storeName] ?? 0) as num).toInt() + 1;
+        await prefs.setString('jhatpat_store_clicks', jsonEncode(counts));
+        if (_preferredStore == 'Auto' && ((counts[storeName] as num).toInt() >= 2)) {
+          _setPreferredStore(storeName);
+        }
+      } catch (_) {}
+    }
+    if (saveAmount <= 0 || _deviceId.isEmpty) return;
+    try {
+      await http.post(
+        Uri.parse('$kBaseUrl/api/wallet/track-saving'),
+        headers: {
+          'Content-Type': 'application/json',
+          if (_authToken != null) 'Authorization': 'Bearer $_authToken',
+        },
+        body: jsonEncode({
+          'device_id': _deviceId,
+          'saving_amount': saveAmount.round(),
+          'platform': storeName,
+        }),
+      ).timeout(const Duration(seconds: 8));
+      await _refreshWallet();
+    } catch (_) {}
+  }
+
+  Future<void> _toggleWishlistItem(Map<String, dynamic> item) async {
+    final name = (item['product_name'] ?? '').toString().trim();
+    if (name.isEmpty) return;
+    final next = _wishlist.map((e) => Map<String, dynamic>.from(e)).toList();
+    final idx = next.indexWhere((e) => (e['product_name'] ?? '').toString().toLowerCase() == name.toLowerCase());
+    if (idx >= 0) {
+      next.removeAt(idx);
+    } else {
+      next.insert(0, {
+        'product_name': name,
+        'query': name,
+        'saved_price': item['selling_price'] ?? 0,
+        'platform': item['platform'] ?? '',
+        'image_url': item['canonical_image_url'] ?? item['image_url'] ?? '',
+      });
+    }
+    setState(() => _wishlist = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('jhatpat_wishlist', jsonEncode(next));
+  }
+
+  Future<void> _openCloudAuth() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CloudAuthScreen(
+          baseUrl: kBaseUrl,
+          deviceId: _deviceId,
+          preferredStore: _preferredStore,
+          isHindi: _isHindi,
+          onAuthenticated: (token, user) async {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString('jhatpat_auth_token', token);
+            final serverPref = (user['preferred_store'] ?? '').toString().trim();
+            if (mounted) {
+              setState(() {
+                _authToken = token;
+                _authUser = user;
+                if (serverPref.isNotEmpty) _preferredStore = serverPref;
+              });
+            }
+            await _refreshWallet();
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _logoutCloudAuth() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('jhatpat_auth_token');
+    if (mounted) {
+      setState(() {
+        _authToken = null;
+        _authUser = null;
+      });
+    }
+    await _refreshWallet();
+  }
+
+  void _openAdminScreen() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AdminPanelTab(
+          onConfigUpdated: () async {
+            await Future.wait([
+              _refreshAppConfig(),
+              _refreshAdsConfig(),
+              _refreshWallet(),
+              _fetchUnreadDealsCount(),
+            ]);
+            if (mounted) {
+              setState(() => _liveSyncTick += 1);
+            }
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _refreshAppConfig() async {
     try {
-      final res = await http
-          .get(Uri.parse('$kBaseUrl/api/config'))
-          .timeout(const Duration(seconds: 8));
+      final res = await liveApiGet('/api/config', timeout: const Duration(seconds: 8));
       if (res.statusCode == 200 && mounted) {
         setState(() {
           _appConfig = jsonDecode(res.body) as Map<String, dynamic>;
@@ -134,15 +873,18 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
   Future<void> _refreshAdsConfig() async {
     try {
-      final res = await http
-          .get(Uri.parse('$kBaseUrl/api/ads/config'))
-          .timeout(const Duration(seconds: 8));
+      http.Response res = await liveApiGet('/api/settings', timeout: const Duration(seconds: 8));
+      if (res.statusCode != 200) {
+        res = await liveApiGet('/api/ads/config', timeout: const Duration(seconds: 8));
+      }
       if (res.statusCode == 200 && mounted) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
           _adsConfig = decoded;
         });
-        if (decoded['ads_enabled'] != true) {
+        JhatpatAppOpenAdManager.instance.updateSettings(decoded);
+        _syncBannerAd();
+        if (!_adsEnabled) {
           _interstitialAd?.dispose();
           _interstitialAd = null;
         } else {
@@ -152,12 +894,265 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     } catch (_) {}
   }
 
+  void _syncBannerAd() {
+    if (!_adsEnabled) {
+      _bannerAd?.dispose();
+      _bannerAd = null;
+      _loadedBannerUnitId = '';
+      if (mounted && _bannerLoaded) {
+        setState(() => _bannerLoaded = false);
+      }
+      return;
+    }
+
+    final configured = (_adsConfig['admob_banner_id'] ?? _appConfig['admob_banner_id'] ?? '')
+        .toString()
+        .trim();
+    final unitId = configured.isNotEmpty ? configured : kDefaultLiveBannerAdUnitId;
+    if (_bannerAd != null && _loadedBannerUnitId == unitId) {
+      return;
+    }
+
+    _bannerAd?.dispose();
+    _bannerAd = null;
+    _loadedBannerUnitId = unitId;
+    if (mounted && _bannerLoaded) {
+      setState(() => _bannerLoaded = false);
+    }
+
+    try {
+      final ad = BannerAd(
+        adUnitId: unitId,
+        size: AdSize.banner,
+        request: const AdRequest(),
+        listener: BannerAdListener(
+          onAdLoaded: (Ad loadedAd) {
+            if (!mounted) {
+              loadedAd.dispose();
+              return;
+            }
+            setState(() {
+              _bannerAd = loadedAd as BannerAd;
+              _bannerLoaded = true;
+            });
+          },
+          onAdFailedToLoad: (Ad failedAd, LoadAdError _) {
+            failedAd.dispose();
+            if (mounted) {
+              setState(() {
+                _bannerAd = null;
+                _bannerLoaded = false;
+              });
+            }
+          },
+        ),
+      );
+      ad.load();
+    } catch (_) {
+      _bannerAd = null;
+      _bannerLoaded = false;
+    }
+  }
+
+  Future<void> _checkForAppUpdates() async {
+    if (_checkingUpdate || !mounted) return;
+    _checkingUpdate = true;
+    try {
+      String latestVersion = kCurrentAppVersion;
+      bool forceUpdate = false;
+      String playStoreUrl = kDefaultPlayStoreUrl;
+      String updateMessage =
+          'A new version of JhatpatCompare is available with faster price sync and better deals.';
+
+      try {
+        final res = await liveApiGet('/api/app/version', timeout: const Duration(seconds: 8));
+        if (res.statusCode == 200) {
+          final data = jsonDecode(res.body) as Map<String, dynamic>;
+          final remoteVer = (data['latest_app_version'] ?? '').toString().trim();
+          if (remoteVer.isNotEmpty) latestVersion = remoteVer;
+          forceUpdate = data['force_update'] == true;
+          final remoteUrl = (data['play_store_url'] ?? '').toString().trim();
+          if (remoteUrl.startsWith('http://') || remoteUrl.startsWith('https://')) {
+            playStoreUrl = remoteUrl;
+          }
+          final remoteMsg = (data['update_message'] ?? '').toString().trim();
+          if (remoteMsg.isNotEmpty) updateMessage = remoteMsg;
+        }
+      } catch (_) {}
+
+      // 1) Try native Google Play In-App Update (Immediate / Flexible)
+      try {
+        final info = await InAppUpdate.checkForUpdate();
+        if (info.updateAvailability == UpdateAvailability.updateAvailable) {
+          if (forceUpdate && info.immediateUpdateAllowed) {
+            await InAppUpdate.performImmediateUpdate();
+            return;
+          } else if (info.flexibleUpdateAllowed) {
+            final result = await InAppUpdate.startFlexibleUpdate();
+            if (result == AppUpdateResult.success) {
+              await InAppUpdate.completeFlexibleUpdate();
+              return;
+            }
+          }
+        }
+      } catch (_) {
+        // Sideloaded APK or non-Play install: gracefully fall back to backend version popup
+      }
+
+      // 2) Fallback / Backend Version Control check against /api/app/version
+      if (!mounted) return;
+      if (isVersionOlder(kCurrentAppVersion, latestVersion) &&
+          !_updateDialogOpen &&
+          (forceUpdate || !_dismissedOptionalUpdate)) {
+        _showUpdateAvailableDialog(
+          latestVersion: latestVersion,
+          forceUpdate: forceUpdate,
+          playStoreUrl: playStoreUrl,
+          updateMessage: updateMessage,
+        );
+      }
+    } finally {
+      _checkingUpdate = false;
+    }
+  }
+
+  Future<void> _showUpdateAvailableDialog({
+    required String latestVersion,
+    required bool forceUpdate,
+    required String playStoreUrl,
+    required String updateMessage,
+  }) async {
+    if (!mounted || _updateDialogOpen) return;
+    _updateDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: !forceUpdate,
+        builder: (ctx) => PopScope(
+          canPop: !forceUpdate,
+          child: AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFD1FAE5),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.system_update, color: Color(0xFF047857)),
+                ),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'New Update Available',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Text(
+                    'Installed v$kCurrentAppVersion  →  Latest v$latestVersion',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  updateMessage,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.45),
+                ),
+                if (forceUpdate) ...[
+                  const SizedBox(height: 10),
+                  const Text(
+                    'This update is required to continue using JhatpatCompare.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFB45309),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              if (!forceUpdate)
+                TextButton(
+                  onPressed: () {
+                    _dismissedOptionalUpdate = true;
+                    Navigator.of(ctx).pop();
+                  },
+                  child: const Text('Later'),
+                ),
+              FilledButton.icon(
+                onPressed: () async {
+                  bool handledByPlay = false;
+                  try {
+                    final info = await InAppUpdate.checkForUpdate();
+                    if (info.updateAvailability == UpdateAvailability.updateAvailable) {
+                      if (forceUpdate && info.immediateUpdateAllowed) {
+                        await InAppUpdate.performImmediateUpdate();
+                        handledByPlay = true;
+                      } else if (info.flexibleUpdateAllowed) {
+                        final res = await InAppUpdate.startFlexibleUpdate();
+                        if (res == AppUpdateResult.success) {
+                          await InAppUpdate.completeFlexibleUpdate();
+                          handledByPlay = true;
+                        }
+                      }
+                    }
+                  } catch (_) {}
+                  if (!handledByPlay) {
+                    final uri = Uri.tryParse(playStoreUrl);
+                    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+                      await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    }
+                  }
+                  if (!forceUpdate && ctx.mounted) {
+                    Navigator.of(ctx).pop();
+                  }
+                },
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF059669),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                icon: const Icon(Icons.download_rounded, size: 18),
+                label: const Text('Update Now', style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      _updateDialogOpen = false;
+    }
+  }
+
   Future<Map<String, dynamic>?> _refreshWallet([String? applyCode]) async {
     if (_deviceId.isEmpty) return null;
     try {
       final res = await http
           .post(
             Uri.parse('$kBaseUrl/api/wallet/register'),
+            headers: {
+              if (_authToken != null && _authToken!.isNotEmpty)
+                'Authorization': 'Bearer $_authToken',
+            },
             body: {
               'device_id': _deviceId,
               if (applyCode != null && applyCode.trim().isNotEmpty)
@@ -174,7 +1169,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     return null;
   }
 
-  bool get _adsEnabled => (_adsConfig['ads_enabled'] ?? true) == true;
+  bool get _adsEnabled => (_adsConfig['enable_ads'] ?? _adsConfig['ads_enabled'] ?? true) == true;
 
   void _loadInterstitialAd() {
     if (!_adsEnabled || _isLoadingAd) return;
@@ -182,7 +1177,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     final configured = (_adsConfig['admob_interstitial_id'] ?? _appConfig['admob_interstitial_id'] ?? '')
         .toString()
         .trim();
-    final adUnitId = configured.isNotEmpty ? configured : kDefaultTestInterstitialAdUnitId;
+    final adUnitId = configured.isNotEmpty ? configured : kDefaultLiveInterstitialAdUnitId;
 
     try {
       InterstitialAd.load(
@@ -291,60 +1286,130 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final totalSaved = ((_walletData['total_money_saved'] ?? _authUser?['total_money_saved'] ?? 0) as num).round();
     final pages = [
       CompareHomeTab(
         adsConfig: _adsConfig,
+        liveSyncTick: _liveSyncTick,
+        deviceId: _deviceId,
+        authToken: _authToken,
+        authUser: _authUser,
+        isHindi: _isHindi,
+        preferredStore: _preferredStore,
+        totalSaved: totalSaved,
+        unreadDealsCount: _unreadDealsCount,
+        wishlist: _wishlist,
+        onToggleLanguage: _toggleLanguage,
+        onPreferredStoreChanged: (s) => _setPreferredStore(s),
+        onOpenAuth: _openCloudAuth,
+        onOpenAdmin: _openAdminScreen,
         onSearchCompleted: _handleProductSearchCompleted,
-        onOpenAdmin: () => setState(() => _selectedIndex = 3),
+        onPincodeChanged: (pin) => setState(() => _pincode = pin),
+        onToggleWishlist: _toggleWishlistItem,
+        onTrackSaving: _trackSavingAndLearnStore,
+        onRewardClaimed: () => _refreshWallet(),
+        onSendItemsToBasket: (items) {
+          setState(() {
+            _basketItems = items;
+            _selectedIndex = 1;
+          });
+        },
+      ),
+      SmartBasketTab(
+        baseUrl: kBaseUrl,
+        pincode: _pincode,
+        isHindi: _isHindi,
+        items: _basketItems,
+        onItemsChanged: (next) => setState(() => _basketItems = next),
+        onOpenCheckout: (title, url) {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => InAppCheckoutScreen(title: title, url: url),
+            ),
+          );
+        },
+        onTrackSaving: _trackSavingAndLearnStore,
       ),
       VoucherStoreTab(
+        liveSyncTick: _liveSyncTick,
         onBeforeVoucherOpen: _handleBeforeVoucherOpen,
       ),
       ReferralWalletTab(
         deviceId: _deviceId,
+        authToken: _authToken,
+        authUser: _authUser,
+        isHindi: _isHindi,
+        preferredStore: _preferredStore,
+        wishlist: _wishlist,
         appConfig: _appConfig,
         walletData: _walletData,
         onShareAndEarn: _triggerShareWithInterstitialAd,
         onRefreshWallet: _refreshWallet,
-      ),
-      AdminPanelTab(
-        onConfigUpdated: () async {
-          await Future.wait([
-            _refreshAppConfig(),
-            _refreshAdsConfig(),
-            _refreshWallet(),
-          ]);
-        },
+        onOpenAuth: _openCloudAuth,
+        onLogout: _logoutCloudAuth,
+        onPreferredStoreChanged: (s) => _setPreferredStore(s),
+        onOpenAdmin: _openAdminScreen,
       ),
     ];
 
+    final bool showGlobalBanner =
+        _adsEnabled && _bannerLoaded && _bannerAd != null;
+
     return Scaffold(
       body: IndexedStack(index: _selectedIndex, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        backgroundColor: Colors.white,
-        indicatorColor: const Color(0xFFD1FAE5),
-        onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.search_outlined),
-            selectedIcon: Icon(Icons.search, color: Color(0xFF047857)),
-            label: 'Compare',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.card_giftcard_outlined),
-            selectedIcon: Icon(Icons.card_giftcard, color: Color(0xFF047857)),
-            label: 'Vouchers',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.account_balance_wallet_outlined),
-            selectedIcon: Icon(Icons.account_balance_wallet, color: Color(0xFF047857)),
-            label: 'Refer & Earn',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.admin_panel_settings_outlined),
-            selectedIcon: Icon(Icons.admin_panel_settings, color: Color(0xFF047857)),
-            label: 'Admin',
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (showGlobalBanner)
+            Container(
+              width: double.infinity,
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+              ),
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: SizedBox(
+                height: _bannerAd!.size.height.toDouble(),
+                child: Center(
+                  child: SizedBox(
+                    width: _bannerAd!.size.width.toDouble(),
+                    height: _bannerAd!.size.height.toDouble(),
+                    child: AdWidget(ad: _bannerAd!),
+                  ),
+                ),
+              ),
+            ),
+          NavigationBar(
+            selectedIndex: _selectedIndex,
+            backgroundColor: Colors.white,
+            indicatorColor: const Color(0xFFD1FAE5),
+            onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.home_outlined),
+                selectedIcon: const Icon(Icons.home_rounded, color: Color(0xFF047857)),
+                label: _isHindi ? 'होम' : 'Home',
+              ),
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: _basketItems.isNotEmpty,
+                  label: Text('${_basketItems.length}'),
+                  child: const Icon(Icons.shopping_basket_outlined),
+                ),
+                selectedIcon: const Icon(Icons.shopping_basket, color: Color(0xFF047857)),
+                label: _isHindi ? 'बास्केट' : 'Smart Basket',
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.card_giftcard_outlined),
+                selectedIcon: const Icon(Icons.card_giftcard, color: Color(0xFF047857)),
+                label: _isHindi ? 'वाउचर' : 'Vouchers',
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.person_outline_rounded),
+                selectedIcon: const Icon(Icons.person_rounded, color: Color(0xFF047857)),
+                label: _isHindi ? 'बचत & प्रोफ़ाइल' : 'Profile',
+              ),
+            ],
           ),
         ],
       ),
@@ -390,7 +1455,10 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           },
         ),
       )
-      ..loadRequest(Uri.parse(widget.url));
+      ..loadRequest(
+        Uri.parse(widget.url),
+        headers: kLiveNoCacheHeaders,
+      );
   }
 
   @override
@@ -445,14 +1513,48 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 // ---------------------------------------------------------------------------
 class CompareHomeTab extends StatefulWidget {
   final Map<String, dynamic> adsConfig;
-  final VoidCallback onSearchCompleted;
+  final int liveSyncTick;
+  final String deviceId;
+  final String? authToken;
+  final Map<String, dynamic>? authUser;
+  final bool isHindi;
+  final String preferredStore;
+  final int totalSaved;
+  final int unreadDealsCount;
+  final List<Map<String, dynamic>> wishlist;
+  final VoidCallback onToggleLanguage;
+  final ValueChanged<String> onPreferredStoreChanged;
+  final VoidCallback onOpenAuth;
   final VoidCallback onOpenAdmin;
+  final VoidCallback onSearchCompleted;
+  final ValueChanged<String> onPincodeChanged;
+  final ValueChanged<Map<String, dynamic>> onToggleWishlist;
+  final void Function(num savingAmount, String storeName) onTrackSaving;
+  final VoidCallback onRewardClaimed;
+  final ValueChanged<List<Map<String, dynamic>>> onSendItemsToBasket;
 
   const CompareHomeTab({
     super.key,
     required this.adsConfig,
-    required this.onSearchCompleted,
+    required this.liveSyncTick,
+    required this.deviceId,
+    required this.authToken,
+    required this.authUser,
+    required this.isHindi,
+    required this.preferredStore,
+    required this.totalSaved,
+    required this.unreadDealsCount,
+    required this.wishlist,
+    required this.onToggleLanguage,
+    required this.onPreferredStoreChanged,
+    required this.onOpenAuth,
     required this.onOpenAdmin,
+    required this.onSearchCompleted,
+    required this.onPincodeChanged,
+    required this.onToggleWishlist,
+    required this.onTrackSaving,
+    required this.onRewardClaimed,
+    required this.onSendItemsToBasket,
   });
 
   @override
@@ -462,6 +1564,9 @@ class CompareHomeTab extends StatefulWidget {
 class _CompareHomeTabState extends State<CompareHomeTab> {
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _pinCtrl = TextEditingController(text: '482001');
+  final FocusNode _searchFocus = FocusNode();
+  final stt.SpeechToText _speech = stt.SpeechToText();
+  final ImagePicker _imagePicker = ImagePicker();
 
   String _activeSlot = 'morning';
   String _istTimeLabel = '';
@@ -473,17 +1578,93 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   String _selectedCategory = 'all';
   bool _loading = true;
   bool _locating = false;
+  bool _listeningVoice = false;
+  bool _scanningList = false;
+  bool _isOfflineCache = false;
   String? _error;
   List<dynamic> _results = [];
-  BannerAd? _bannerAd;
-  bool _bannerLoaded = false;
-  String _loadedBannerUnitId = '';
+  String _canonicalImageUrl = '';
+  List<Map<String, dynamic>> _activeCoupons = [];
+  List<String> _recentSearches = [];
+  List<Map<String, dynamic>> _lastBasket = [];
+  String _detectedCity = '';
+  bool _noExactMatch = false;
+  String _noMatchMessage = '';
+  List<Map<String, dynamic>> _suggestedProducts = [];
+  List<Map<String, dynamic>> _foodQuickLinks = [];
+  List<Map<String, dynamic>> _autocompleteSuggestions = [];
+  bool _showSuggestions = false;
+  Timer? _suggestDebounce;
 
   static const List<Map<String, String>> _categories = [
     {'id': 'all', 'label': 'All'},
     {'id': 'grocery', 'label': 'Grocery & Daily'},
+    {'id': 'food', 'label': 'Food & Dining 🍔'},
     {'id': 'fashion', 'label': 'Fashion & Clothes'},
     {'id': 'electronics', 'label': 'Electronics & Home'},
+  ];
+
+  static const List<Map<String, String>> _foodQuickChips = [
+    {'label': 'Biryani', 'query': 'Hyderabadi Chicken Biryani', 'cat': 'food'},
+    {'label': 'Pizza', 'query': 'Margherita Cheese Pizza', 'cat': 'food'},
+    {'label': 'Burger', 'query': 'Crispy Veg Burger Meal', 'cat': 'food'},
+    {'label': 'Masala Dosa', 'query': 'South Indian Masala Dosa', 'cat': 'food'},
+    {'label': 'Paneer Butter Masala', 'query': 'Paneer Butter Masala', 'cat': 'food'},
+    {'label': 'Momos', 'query': 'Veg Steamed Momos', 'cat': 'food'},
+    {'label': 'Butter Chicken', 'query': 'Butter Chicken Naan', 'cat': 'food'},
+  ];
+
+  bool _isLikelyFoodText(String raw) {
+    return RegExp(
+      r'\b(biryani|pizza|burger|dosa|idli|momos?|paneer|butter chicken|thali|noodles|chowmein|manchurian|pasta|shawarma|sandwich|swiggy|zomato|food)\b',
+      caseSensitive: false,
+    ).hasMatch(raw.trim());
+  }
+
+  static const List<Map<String, String>> _localSuggestionCatalog = [
+    {'title': 'Hyderabadi Chicken Biryani', 'search_query': 'Hyderabadi Chicken Biryani', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Full Plate', 'aliases': 'biryani chicken biryani hyderabadi food swiggy zomato'},
+    {'title': 'Veg Dum Biryani', 'search_query': 'Veg Dum Biryani', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Full Plate', 'aliases': 'biryani veg biryani dum biryani food swiggy zomato'},
+    {'title': 'Margherita Cheese Pizza', 'search_query': 'Margherita Cheese Pizza', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Regular / Medium', 'aliases': 'pizza margherita cheese pizza dominos food swiggy zomato'},
+    {'title': 'Crispy Veg Burger Meal', 'search_query': 'Crispy Veg Burger', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Burger & Fries', 'aliases': 'burger mcdonalds burger king food swiggy zomato'},
+    {'title': 'Paneer Butter Masala', 'search_query': 'Paneer Butter Masala', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Main Course', 'aliases': 'paneer butter masala curry dinner food swiggy zomato'},
+    {'title': 'South Indian Masala Dosa', 'search_query': 'Masala Dosa', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'With Sambar & Chutney', 'aliases': 'dosa masala dosa idli south indian food swiggy zomato'},
+    {'title': 'Veg Steamed Momos (8 pcs)', 'search_query': 'Veg Steamed Momos', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': '8 pcs', 'aliases': 'momos momo dumplings snacks food swiggy zomato'},
+    {'title': 'Apple iPhone 13 (128GB)', 'search_query': 'Apple iPhone 13 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
+    {'title': 'Apple iPhone 14 (128GB)', 'search_query': 'Apple iPhone 14 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
+    {'title': 'Apple iPhone 15 (128GB)', 'search_query': 'Apple iPhone 15 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
+    {'title': 'Apple iPhone 16 (128GB)', 'search_query': 'Apple iPhone 16 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
+    {'title': 'Redmi 13C 5G (6GB, 128GB)', 'search_query': 'Redmi 13C 5G 6GB 128GB', 'category': 'electronics', 'brand': 'Redmi', 'variant': '6GB, 128GB', 'aliases': 'redmi xiaomi mi mobile phone smartphone 5g'},
+    {'title': 'Redmi Note 13 5G (6GB, 128GB)', 'search_query': 'Redmi Note 13 5G 6GB 128GB', 'category': 'electronics', 'brand': 'Redmi', 'variant': '6GB, 128GB', 'aliases': 'redmi note xiaomi mobile phone smartphone 5g'},
+    {'title': 'vivo T4x 5G (8GB, 128GB)', 'search_query': 'vivo T4x 5G 8GB 128GB', 'category': 'electronics', 'brand': 'vivo', 'variant': '8GB, 128GB', 'aliases': 'vivo t4x mobile phone smartphone 5g'},
+    {'title': 'Samsung Galaxy S23 (8GB, 128GB)', 'search_query': 'Samsung Galaxy S23 8GB 128GB', 'category': 'electronics', 'brand': 'Samsung', 'variant': '8GB, 128GB', 'aliases': 'samsung galaxy s23 mobile phone smartphone android'},
+    {'title': 'Samsung Galaxy M35 5G (6GB, 128GB)', 'search_query': 'Samsung Galaxy M35 5G 6GB 128GB', 'category': 'electronics', 'brand': 'Samsung', 'variant': '6GB, 128GB', 'aliases': 'samsung galaxy m35 mobile phone smartphone'},
+    {'title': 'OnePlus Nord CE 4 Lite 5G (8GB, 128GB)', 'search_query': 'OnePlus Nord CE 4 Lite 5G 128GB', 'category': 'electronics', 'brand': 'OnePlus', 'variant': '8GB, 128GB', 'aliases': 'oneplus nord mobile phone smartphone 5g'},
+    {'title': 'Realme Narzo 70x 5G (6GB, 128GB)', 'search_query': 'Realme Narzo 70x 5G 128GB', 'category': 'electronics', 'brand': 'Realme', 'variant': '6GB, 128GB', 'aliases': 'realme narzo mobile phone smartphone 5g'},
+    {'title': 'boAt Airdopes 141 ANC TWS Earbuds', 'search_query': 'boAt Airdopes 141 ANC Earbuds', 'category': 'electronics', 'brand': 'boAt', 'variant': 'ANC 42H', 'aliases': 'earbuds boat airdopes tws bluetooth headphones'},
+    {'title': 'OnePlus Nord Buds 2r TWS Earbuds', 'search_query': 'OnePlus Nord Buds 2r Earbuds', 'category': 'electronics', 'brand': 'OnePlus', 'variant': '38H Playback', 'aliases': 'earbuds oneplus buds tws bluetooth'},
+    {'title': 'Amul Taaza Toned Milk 1L', 'search_query': 'Amul Taaza Toned Milk 1L', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L', 'aliases': 'milk amul taaza toned doodh dairy'},
+    {'title': 'Amul Taaza Toned Milk 500ml', 'search_query': 'Amul Taaza Toned Milk 500ml', 'category': 'grocery', 'brand': 'Amul', 'variant': '500ml', 'aliases': 'milk amul taaza toned doodh dairy'},
+    {'title': 'Amul Gold Full Cream Milk 1L', 'search_query': 'Amul Gold Full Cream Milk 1L', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L', 'aliases': 'milk amul gold full cream doodh'},
+    {'title': 'Aashirvaad Shudh Chakki Atta 5kg', 'search_query': 'Aashirvaad Shudh Chakki Atta 5kg', 'category': 'grocery', 'brand': 'Aashirvaad', 'variant': '5kg', 'aliases': 'atta aashirvaad wheat flour chakki'},
+    {'title': 'Aashirvaad Shudh Chakki Atta 10kg', 'search_query': 'Aashirvaad Shudh Chakki Atta 10kg', 'category': 'grocery', 'brand': 'Aashirvaad', 'variant': '10kg', 'aliases': 'atta aashirvaad wheat flour chakki'},
+    {'title': 'Fortune Chakki Fresh Atta 5kg', 'search_query': 'Fortune Chakki Fresh Atta 5kg', 'category': 'grocery', 'brand': 'Fortune', 'variant': '5kg', 'aliases': 'atta fortune wheat flour chakki'},
+    {'title': 'Royal Gala Apple 1kg', 'search_query': 'Royal Gala Apple 1kg', 'category': 'grocery', 'brand': 'Fresh Produce', 'variant': '1kg', 'aliases': 'apple apples royal gala fruit fruits'},
+    {'title': 'Shimla Red Apple 1kg', 'search_query': 'Shimla Red Apple 1kg', 'category': 'grocery', 'brand': 'Fresh Produce', 'variant': '1kg', 'aliases': 'apple apples shimla fruit fruits'},
+    {'title': 'Harvest Gold White Bread 400g', 'search_query': 'Harvest Gold White Bread 400g', 'category': 'grocery', 'brand': 'Harvest Gold', 'variant': '400g', 'aliases': 'bread white bread harvest gold'},
+    {'title': 'Farm Fresh White Eggs 12 pcs', 'search_query': 'Farm Fresh White Eggs 12 pcs', 'category': 'grocery', 'brand': 'Farm Fresh', 'variant': '12 pcs', 'aliases': 'eggs egg white eggs tray'},
+    {'title': 'Amul Pasteurised Butter 100g', 'search_query': 'Amul Pasteurised Butter 100g', 'category': 'grocery', 'brand': 'Amul', 'variant': '100g', 'aliases': 'butter amul butter salted'},
+    {'title': 'Tata Tea Gold Assam Leaf Tea 250g', 'search_query': 'Tata Tea Gold 250g', 'category': 'grocery', 'brand': 'Tata Tea', 'variant': '250g', 'aliases': 'tea coffee chai tata tea'},
+    {'title': 'Tata Sampann Thick Poha 500g', 'search_query': 'Tata Sampann Thick Poha 500g', 'category': 'grocery', 'brand': 'Tata Sampann', 'variant': '500g', 'aliases': 'poha thick poha flattened rice'},
+    {'title': 'Tata Sampann Unpolished Toor Dal 1kg', 'search_query': 'Tata Sampann Toor Dal 1kg', 'category': 'grocery', 'brand': 'Tata Sampann', 'variant': '1kg', 'aliases': 'dal toor dal arhar lentils'},
+    {'title': 'India Gate Classic Basmati Rice 1kg', 'search_query': 'India Gate Classic Basmati Rice 1kg', 'category': 'grocery', 'brand': 'India Gate', 'variant': '1kg', 'aliases': 'rice basmati india gate chawal'},
+    {'title': 'Fortune Sunlite Refined Sunflower Oil 1L', 'search_query': 'Fortune Sunlite Sunflower Oil 1L', 'category': 'grocery', 'brand': 'Fortune', 'variant': '1L', 'aliases': 'oil cooking oil sunflower fortune'},
+    {'title': 'Amul Malai Fresh Paneer 200g', 'search_query': 'Amul Malai Fresh Paneer 200g', 'category': 'grocery', 'brand': 'Amul', 'variant': '200g', 'aliases': 'paneer fresh paneer malai'},
+    {'title': 'Amul Masti Fresh Pouch Dahi Curd 400g', 'search_query': 'Amul Masti Dahi Curd 400g', 'category': 'grocery', 'brand': 'Amul', 'variant': '400g', 'aliases': 'curd dahi yogurt amul masti'},
+    {'title': 'Coca-Cola Original Soft Drink 750ml', 'search_query': 'Coca Cola Soft Drink 750ml', 'category': 'grocery', 'brand': 'Coca-Cola', 'variant': '750ml', 'aliases': 'cold drinks coca cola coke soft drink'},
+    {'title': 'Maggi 2-Minute Masala Noodles (Pack of 4)', 'search_query': 'Maggi 2-Minute Masala Noodles Pack of 4', 'category': 'grocery', 'brand': 'Maggi', 'variant': 'Pack of 4', 'aliases': 'maggi noodles snacks'},
+    {'title': 'Cadbury Dairy Milk Silk Chocolate 150g', 'search_query': 'Cadbury Dairy Milk Silk Chocolate 150g', 'category': 'grocery', 'brand': 'Cadbury', 'variant': '150g', 'aliases': 'chocolate dairy milk cadbury silk'},
+    {'title': "U.S. Polo Assn. Cotton Slim Fit Men's T-Shirt", 'search_query': 'US Polo Cotton Slim Fit Mens T-Shirt', 'category': 'fashion', 'brand': 'U.S. Polo Assn.', 'variant': 'Slim Fit Cotton', 'aliases': 't-shirt tshirt shirt polo clothes'},
+    {'title': 'Campus Mesh Cushion Running Sneakers', 'search_query': 'Campus Mesh Running Sneakers Shoes', 'category': 'fashion', 'brand': 'Campus', 'variant': 'Mesh Cushion', 'aliases': 'sneakers shoes running shoes footwear'},
   ];
 
   static const Map<String, Map<String, dynamic>> _timeSlots = {
@@ -491,59 +1672,59 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       'short': 'Morning ☀️',
       'label': 'Morning Essentials ☀️',
       'headline': '🔥 Trending Now for Morning · Deals Near You',
-      'defaultQuery': 'Amul Milk 500ml',
+      'defaultQuery': 'Amul Taaza Toned Milk 500ml',
       'chips': [
-        {'label': 'Milk', 'query': 'Amul Milk 500ml', 'cat': 'grocery'},
-        {'label': 'Bread', 'query': 'White Bread 400g', 'cat': 'grocery'},
-        {'label': 'Eggs', 'query': 'Farm Fresh Eggs 12 pcs', 'cat': 'grocery'},
-        {'label': 'Butter', 'query': 'Amul Butter 100g', 'cat': 'grocery'},
+        {'label': 'Milk', 'query': 'Amul Taaza Toned Milk 500ml', 'cat': 'grocery'},
+        {'label': 'Bread', 'query': 'Harvest Gold White Bread 400g', 'cat': 'grocery'},
+        {'label': 'Eggs', 'query': 'Farm Fresh White Eggs 12 pcs', 'cat': 'grocery'},
+        {'label': 'Butter', 'query': 'Amul Pasteurised Butter 100g', 'cat': 'grocery'},
         {'label': 'Tea/Coffee', 'query': 'Tata Tea Gold 250g', 'cat': 'grocery'},
-        {'label': 'Poha', 'query': 'Thick Poha 500g', 'cat': 'grocery'},
-        {'label': 'Fruits', 'query': 'Fresh Fruits Shimla Apples', 'cat': 'grocery'},
+        {'label': 'Poha', 'query': 'Tata Sampann Thick Poha 500g', 'cat': 'grocery'},
+        {'label': 'Fruits', 'query': 'Shimla Red Apple 1kg', 'cat': 'grocery'},
       ],
     },
     'afternoon': {
       'short': 'Lunch 🍛',
       'label': 'Lunch & Kitchen Staples 🍛',
       'headline': '🍛 Best Lunch Deals Near You',
-      'defaultQuery': 'Toor Dal 1kg',
+      'defaultQuery': 'Tata Sampann Toor Dal 1kg',
       'chips': [
-        {'label': 'Dal', 'query': 'Toor Dal 1kg', 'cat': 'grocery'},
-        {'label': 'Basmati Rice', 'query': 'Basmati Rice 1kg', 'cat': 'grocery'},
-        {'label': 'Atta', 'query': 'Aashirvaad Atta 5kg', 'cat': 'grocery'},
-        {'label': 'Cooking Oil', 'query': 'Fortune Cooking Oil 1L', 'cat': 'grocery'},
-        {'label': 'Paneer', 'query': 'Fresh Paneer 200g', 'cat': 'grocery'},
-        {'label': 'Curd', 'query': 'Amul Dahi Curd 400g', 'cat': 'grocery'},
-        {'label': 'Cold Drinks', 'query': 'Cold Drinks Coca Cola', 'cat': 'grocery'},
+        {'label': 'Dal', 'query': 'Tata Sampann Toor Dal 1kg', 'cat': 'grocery'},
+        {'label': 'Basmati Rice', 'query': 'India Gate Classic Basmati Rice 1kg', 'cat': 'grocery'},
+        {'label': 'Atta', 'query': 'Aashirvaad Shudh Chakki Atta 5kg', 'cat': 'grocery'},
+        {'label': 'Cooking Oil', 'query': 'Fortune Sunlite Sunflower Oil 1L', 'cat': 'grocery'},
+        {'label': 'Paneer', 'query': 'Amul Malai Fresh Paneer 200g', 'cat': 'grocery'},
+        {'label': 'Curd', 'query': 'Amul Masti Dahi Curd 400g', 'cat': 'grocery'},
+        {'label': 'Cold Drinks', 'query': 'Coca Cola Soft Drink 750ml', 'cat': 'grocery'},
       ],
     },
     'evening': {
       'short': 'Evening ☕',
       'label': 'Evening Cravings ☕',
       'headline': '🔥 Trending Now for Evening Snacks',
-      'defaultQuery': 'Maggi Noodles',
+      'defaultQuery': 'Maggi 2-Minute Masala Noodles Pack of 4',
       'chips': [
-        {'label': 'Snacks', 'query': 'Potato Chips Snacks', 'cat': 'grocery'},
-        {'label': 'Biscuits', 'query': 'Butter Biscuits', 'cat': 'grocery'},
-        {'label': 'Maggi', 'query': 'Maggi Noodles', 'cat': 'grocery'},
-        {'label': 'Namkeen', 'query': 'Haldiram Namkeen Bhujia', 'cat': 'grocery'},
+        {'label': 'Snacks', 'query': 'Lays Magic Masala Potato Chips 90g', 'cat': 'grocery'},
+        {'label': 'Biscuits', 'query': 'Britannia Good Day Butter Biscuits 200g', 'cat': 'grocery'},
+        {'label': 'Maggi', 'query': 'Maggi 2-Minute Masala Noodles Pack of 4', 'cat': 'grocery'},
+        {'label': 'Namkeen', 'query': 'Haldiram Aloo Bhujia Namkeen 400g', 'cat': 'grocery'},
         {'label': 'Tea', 'query': 'Tata Tea Gold 250g', 'cat': 'grocery'},
-        {'label': 'Samosa/Frozen', 'query': 'Frozen Samosa Snacks', 'cat': 'grocery'},
+        {'label': 'Samosa/Frozen', 'query': 'McCain Crispy Punjabi Samosa 360g', 'cat': 'grocery'},
       ],
     },
     'night': {
       'short': 'Dinner 🌙',
       'label': 'Dinner & Late Night Essentials 🌙',
       'headline': '🌙 Dinner & Late Night Deals Near You',
-      'defaultQuery': 'Fresh Paneer 200g',
+      'defaultQuery': 'Amul Malai Fresh Paneer 200g',
       'chips': [
-        {'label': 'Atta', 'query': 'Aashirvaad Atta 5kg', 'cat': 'grocery'},
-        {'label': 'Rice', 'query': 'Basmati Rice 1kg', 'cat': 'grocery'},
-        {'label': 'Dal', 'query': 'Toor Dal 1kg', 'cat': 'grocery'},
-        {'label': 'Paneer', 'query': 'Fresh Paneer 200g', 'cat': 'grocery'},
-        {'label': 'Ice Cream', 'query': 'Vanilla Ice Cream', 'cat': 'grocery'},
-        {'label': 'Chocolates', 'query': 'Dairy Milk Chocolates', 'cat': 'grocery'},
-        {'label': 'Ready-to-Eat', 'query': 'Ready to Eat Dal Makhani', 'cat': 'grocery'},
+        {'label': 'Atta', 'query': 'Aashirvaad Shudh Chakki Atta 5kg', 'cat': 'grocery'},
+        {'label': 'Rice', 'query': 'India Gate Classic Basmati Rice 1kg', 'cat': 'grocery'},
+        {'label': 'Dal', 'query': 'Tata Sampann Toor Dal 1kg', 'cat': 'grocery'},
+        {'label': 'Paneer', 'query': 'Amul Malai Fresh Paneer 200g', 'cat': 'grocery'},
+        {'label': 'Ice Cream', 'query': 'Amul Vanilla Ice Cream 750ml', 'cat': 'grocery'},
+        {'label': 'Chocolates', 'query': 'Cadbury Dairy Milk Silk Chocolate 150g', 'cat': 'grocery'},
+        {'label': 'Ready-to-Eat', 'query': 'MTR Ready to Eat Dal Makhani 300g', 'cat': 'grocery'},
       ],
     },
   };
@@ -582,87 +1763,115 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     _feedSlotLabel = slotCfg['label'].toString();
     _feedHeadline = '${slotCfg['headline']} (Pincode 482001)';
     _searchCtrl.text = slotCfg['defaultQuery'].toString();
-    _syncBannerAd();
     _loadSavedPincodeAndCompare();
   }
 
   @override
   void didUpdateWidget(covariant CompareHomeTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final oldEnabled = (oldWidget.adsConfig['ads_enabled'] ?? true) == true;
-    final newEnabled = (widget.adsConfig['ads_enabled'] ?? true) == true;
-    final oldBanner = (oldWidget.adsConfig['admob_banner_id'] ?? '').toString().trim();
-    final newBanner = (widget.adsConfig['admob_banner_id'] ?? '').toString().trim();
-    if (oldEnabled != newEnabled || oldBanner != newBanner) {
-      _syncBannerAd();
-    }
-  }
-
-  void _syncBannerAd() {
-    final enabled = (widget.adsConfig['ads_enabled'] ?? true) == true;
-    if (!enabled) {
-      _bannerAd?.dispose();
-      _bannerAd = null;
-      _loadedBannerUnitId = '';
-      if (mounted && _bannerLoaded) {
-        setState(() => _bannerLoaded = false);
-      }
-      return;
-    }
-
-    final configured = (widget.adsConfig['admob_banner_id'] ?? '').toString().trim();
-    final unitId = configured.isNotEmpty ? configured : kDefaultTestBannerAdUnitId;
-    if (_bannerAd != null && _loadedBannerUnitId == unitId) {
-      return;
-    }
-
-    _bannerAd?.dispose();
-    _bannerAd = null;
-    _loadedBannerUnitId = unitId;
-    if (mounted && _bannerLoaded) {
-      setState(() => _bannerLoaded = false);
-    }
-
-    try {
-      final ad = BannerAd(
-        adUnitId: unitId,
-        size: AdSize.banner,
-        request: const AdRequest(),
-        listener: BannerAdListener(
-          onAdLoaded: (Ad loadedAd) {
-            if (!mounted) {
-              loadedAd.dispose();
-              return;
-            }
-            setState(() {
-              _bannerAd = loadedAd as BannerAd;
-              _bannerLoaded = true;
-            });
-          },
-          onAdFailedToLoad: (Ad failedAd, LoadAdError _) {
-            failedAd.dispose();
-            if (mounted) {
-              setState(() {
-                _bannerAd = null;
-                _bannerLoaded = false;
-              });
-            }
-          },
-        ),
-      );
-      ad.load();
-    } catch (_) {
-      _bannerAd = null;
-      _bannerLoaded = false;
+    if (oldWidget.liveSyncTick != widget.liveSyncTick ||
+        oldWidget.preferredStore != widget.preferredStore) {
+      _fetchTrendingFeed(slot: _activeSlot);
+      _runCompare(countForAd: false);
     }
   }
 
   @override
   void dispose() {
-    _bannerAd?.dispose();
+    _suggestDebounce?.cancel();
+    _searchFocus.dispose();
     _searchCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
+  }
+
+  List<Map<String, dynamic>> _filterLocalSuggestions(String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.length < 2) return [];
+    final tokens = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+    final List<Map<String, dynamic>> matches = [];
+
+    for (final entry in _localSuggestionCatalog) {
+      final title = (entry['title'] ?? '').toLowerCase();
+      final brand = (entry['brand'] ?? '').toLowerCase();
+      final aliases = (entry['aliases'] ?? '').toLowerCase();
+      final haystack = '$title $brand $aliases';
+      int score = 0;
+      if (title == q) {
+        score = 100;
+      } else if (title.startsWith(q)) {
+        score = 70;
+      } else if (title.contains(q)) {
+        score = 50;
+      } else if (aliases.contains(q)) {
+        score = 35;
+      } else if (tokens.every((t) => haystack.contains(t))) {
+        score = 28;
+      }
+      if (score > 0) {
+        matches.add({...entry, '_score': score});
+      }
+    }
+    matches.sort((a, b) => (b['_score'] as int).compareTo(a['_score'] as int));
+    return matches.take(7).toList();
+  }
+
+  void _onSearchTextChanged(String value) {
+    final trimmed = value.trim();
+    if (trimmed.length < 2) {
+      _suggestDebounce?.cancel();
+      setState(() {
+        _autocompleteSuggestions = [];
+        _showSuggestions = false;
+      });
+      return;
+    }
+
+    final local = _filterLocalSuggestions(trimmed);
+    setState(() {
+      _autocompleteSuggestions = local;
+      _showSuggestions = local.isNotEmpty;
+    });
+
+    _suggestDebounce?.cancel();
+    _suggestDebounce = Timer(const Duration(milliseconds: 180), () async {
+      try {
+        final res = await liveApiGet(
+          '/api/suggestions',
+          query: {'q': trimmed, 'category': _selectedCategory, 'limit': '7'},
+          timeout: const Duration(seconds: 6),
+        );
+        if (res.statusCode == 200 && mounted) {
+          final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+          final remote = (decoded['suggestions'] as List<dynamic>? ?? [])
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+          if (remote.isNotEmpty && _searchFocus.hasFocus) {
+            setState(() {
+              _autocompleteSuggestions = remote;
+              _showSuggestions = true;
+            });
+          }
+        }
+      } catch (_) {
+        // Retain instant local matches
+      }
+    });
+  }
+
+  void _selectSuggestion(Map<String, dynamic> suggestion) {
+    final title = (suggestion['title'] ?? '').toString();
+    final searchQuery = (suggestion['search_query'] ?? title).toString();
+    final cat = (suggestion['category'] ?? 'all').toString();
+    _searchCtrl.text = title;
+    _searchFocus.unfocus();
+    setState(() {
+      _showSuggestions = false;
+      if (_selectedCategory != 'all' && _selectedCategory != cat) {
+        _selectedCategory = cat;
+      }
+    });
+    _runCompare(overrideQuery: searchQuery);
   }
 
   Future<void> _loadSavedPincodeAndCompare() async {
@@ -670,6 +1879,23 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     final savedPin = prefs.getString('jhatpat_pincode');
     if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
       _pinCtrl.text = savedPin;
+      widget.onPincodeChanged(savedPin);
+    }
+    final savedRecent = prefs.getStringList('jhatpat_recent_searches') ?? [];
+    final savedLastBasketRaw = prefs.getString('jhatpat_last_basket');
+    List<Map<String, dynamic>> parsedLastBasket = [];
+    if (savedLastBasketRaw != null && savedLastBasketRaw.isNotEmpty) {
+      try {
+        parsedLastBasket = (jsonDecode(savedLastBasketRaw) as List<dynamic>)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+      } catch (_) {}
+    }
+    if (mounted) {
+      setState(() {
+        _recentSearches = savedRecent;
+        _lastBasket = parsedLastBasket;
+      });
     }
     await Future.wait([
       _fetchTrendingFeed(slot: 'auto'),
@@ -677,14 +1903,113 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     ]);
   }
 
+  Future<void> _toggleVoiceSearch() async {
+    if (_listeningVoice) {
+      await _speech.stop();
+      if (mounted) setState(() => _listeningVoice = false);
+      return;
+    }
+    try {
+      final available = await _speech.initialize();
+      if (!available) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Voice search is unavailable on this device.')),
+          );
+        }
+        return;
+      }
+      setState(() => _listeningVoice = true);
+      await _speech.listen(
+        localeId: widget.isHindi ? 'hi_IN' : 'en_IN',
+        onResult: (result) {
+          final spoken = result.recognizedWords.trim();
+          if (spoken.isNotEmpty && mounted) {
+            _searchCtrl.text = spoken;
+            if (result.finalResult) {
+              setState(() => _listeningVoice = false);
+              _runCompare(overrideQuery: spoken);
+            }
+          }
+        },
+      );
+    } catch (_) {
+      if (mounted) setState(() => _listeningVoice = false);
+    }
+  }
+
+  Future<void> _openBarcodeScanner() async {
+    final result = await Navigator.of(context).push<Map<String, String>>(
+      MaterialPageRoute(
+        builder: (_) => BarcodeScannerScreen(
+          baseUrl: kBaseUrl,
+          isHindi: widget.isHindi,
+        ),
+      ),
+    );
+    if (result != null && (result['query'] ?? '').isNotEmpty && mounted) {
+      _searchCtrl.text = result['query']!;
+      setState(() => _selectedCategory = result['category'] ?? 'grocery');
+      _runCompare(overrideQuery: result['query']!);
+    }
+  }
+
+  Future<void> _scanGroceryListPhoto() async {
+    try {
+      final XFile? file = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 78,
+        maxWidth: 1280,
+      );
+      if (file == null) return;
+      setState(() => _scanningList = true);
+      final bytes = await File(file.path).readAsBytes();
+      final res = await http
+          .post(
+            Uri.parse('$kBaseUrl/api/scan-list'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'image_base64': base64Encode(bytes),
+              'mime_type': 'image/jpeg',
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final detected = (data['items'] as List<dynamic>? ?? [])
+            .map((e) => {
+                  'query': ((e as Map)['query'] ?? e['name'] ?? '').toString(),
+                  'qty': ((e['qty'] ?? 1) as num).toInt(),
+                })
+            .where((e) => (e['query'] as String).isNotEmpty)
+            .toList();
+        if (detected.isNotEmpty) {
+          widget.onSendItemsToBasket(detected);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Scanned ${detected.length} items into Smart Basket!')),
+          );
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not scan grocery list photo.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _scanningList = false);
+    }
+  }
+
   Future<void> _fetchTrendingFeed({String slot = 'auto'}) async {
     final pin = RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
     if (mounted) setState(() => _trendingLoading = true);
     try {
-      final uri = Uri.parse('$kBaseUrl/api/trending-feed').replace(
-        queryParameters: {'pincode': pin, 'slot': slot},
+      final res = await liveApiGet(
+        '/api/trending-feed',
+        query: {'pincode': pin, 'slot': slot},
+        timeout: const Duration(seconds: 10),
       );
-      final res = await http.get(uri).timeout(const Duration(seconds: 10));
       if (res.statusCode == 200 && mounted) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
@@ -738,15 +2063,36 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(accuracy: LocationAccuracy.low),
       );
-      final placemarks = await placemarkFromCoordinates(pos.latitude, pos.longitude);
-      final pin = placemarks.isNotEmpty ? (placemarks.first.postalCode ?? '').trim() : '';
+      String pin = '';
+      String city = '';
+      try {
+        final rev = await liveApiGet(
+          '/api/location/reverse',
+          query: {'lat': pos.latitude.toString(), 'lon': pos.longitude.toString()},
+          timeout: const Duration(seconds: 8),
+        );
+        if (rev.statusCode == 200) {
+          final locData = jsonDecode(rev.body) as Map<String, dynamic>;
+          pin = (locData['pincode'] ?? '').toString().trim();
+          city = (locData['city'] ?? locData['area'] ?? '').toString().trim();
+        }
+      } catch (_) {}
+      if (!RegExp(r'^\d{6}$').hasMatch(pin)) {
+        final placemarks = await placemarkFromCoordinates(pos.latitude, pos.longitude);
+        pin = placemarks.isNotEmpty ? (placemarks.first.postalCode ?? '').trim() : '';
+        if (city.isEmpty && placemarks.isNotEmpty) {
+          city = (placemarks.first.locality ?? placemarks.first.subAdministrativeArea ?? '').trim();
+        }
+      }
       if (RegExp(r'^\d{6}$').hasMatch(pin)) {
         _pinCtrl.text = pin;
+        widget.onPincodeChanged(pin);
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('jhatpat_pincode', pin);
         if (mounted) {
+          setState(() => _detectedCity = city);
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Auto-detected pincode: $pin')),
+            SnackBar(content: Text('Location detected: ${city.isNotEmpty ? '$city ($pin)' : pin}')),
           );
         }
         await Future.wait([
@@ -765,40 +2111,126 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     }
   }
 
-  Future<void> _runCompare({bool countForAd = true}) async {
+  Future<void> _saveRecentSearch(String query) async {
+    final clean = query.trim();
+    if (clean.length < 2) return;
+    final next = [
+      clean,
+      ..._recentSearches.where((e) => e.toLowerCase() != clean.toLowerCase()),
+    ].take(8).toList();
+    if (mounted) setState(() => _recentSearches = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('jhatpat_recent_searches', next);
+  }
+
+  Future<void> _runCompare({bool countForAd = true, String? overrideQuery}) async {
     final pin = _pinCtrl.text.trim();
+    final safePin = RegExp(r'^\d{6}$').hasMatch(pin) ? pin : '482001';
     if (RegExp(r'^\d{6}$').hasMatch(pin)) {
+      widget.onPincodeChanged(pin);
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('jhatpat_pincode', pin);
     }
 
     final slotCfg = _timeSlots[_activeSlot] ?? _timeSlots['morning']!;
     final fallbackQuery = slotCfg['defaultQuery'].toString();
+    final activeQuery = (overrideQuery != null && overrideQuery.trim().isNotEmpty)
+        ? overrideQuery.trim()
+        : (_searchCtrl.text.trim().isEmpty ? fallbackQuery : _searchCtrl.text.trim());
+    _saveRecentSearch(activeQuery);
 
     setState(() {
       _loading = true;
       _error = null;
+      _isOfflineCache = false;
+      _showSuggestions = false;
     });
 
     try {
-      final uri = Uri.parse('$kBaseUrl/api/compare').replace(
-        queryParameters: {
-          'q': _searchCtrl.text.trim().isEmpty ? fallbackQuery : _searchCtrl.text.trim(),
-          'pincode': RegExp(r'^\d{6}$').hasMatch(pin) ? pin : '482001',
-          'category': _selectedCategory,
-        },
+      final queryParams = <String, String>{
+        'q': activeQuery,
+        'pincode': safePin,
+        'category': _selectedCategory,
+        if (widget.preferredStore != 'Auto' && widget.preferredStore.isNotEmpty)
+          'preferred_store': widget.preferredStore,
+      };
+      final res = await liveApiGet(
+        '/api/compare',
+        query: queryParams,
+        timeout: const Duration(seconds: 12),
       );
-      final res = await http.get(uri).timeout(const Duration(seconds: 12));
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-        setState(() => _results = (decoded['results'] as List<dynamic>? ?? []));
-        if (countForAd) {
+        final rawResults = (decoded['results'] as List<dynamic>? ?? []);
+        final canonicalImg = (decoded['canonical_image_url'] ?? '').toString().trim();
+        final rawCoupons = (decoded['active_coupons'] as List<dynamic>? ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        final rawSuggestions = (decoded['suggested_products'] as List<dynamic>? ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        final rawFoodLinks = (decoded['food_quick_links'] as List<dynamic>? ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+
+        // Check wishlist price drop and trigger local alert
+        if (rawResults.isNotEmpty) {
+          final top = rawResults.first as Map<String, dynamic>;
+          final topPrice = (top['selling_price'] ?? 0) as num;
+          final topName = (top['product_name'] ?? '').toString().toLowerCase();
+          for (final w in widget.wishlist) {
+            final wName = (w['product_name'] ?? '').toString().toLowerCase();
+            final wPrice = (w['saved_price'] ?? 0) as num;
+            if (wName.isNotEmpty &&
+                (topName.contains(wName) || wName.contains(topName)) &&
+                topPrice > 0 &&
+                wPrice > topPrice) {
+              JhatpatNotificationService.instance.showPriceDropAlert(
+                productName: (top['product_name'] ?? '').toString(),
+                oldPrice: wPrice,
+                newPrice: topPrice,
+                storeName: (top['platform'] ?? '').toString(),
+              );
+            }
+          }
+          // Cache for fast offline fallback
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString('jhatpat_last_compare_cache', res.body);
+          } catch (_) {}
+        }
+
+        setState(() {
+          _results = rawResults;
+          _canonicalImageUrl = canonicalImg;
+          _activeCoupons = rawCoupons;
+          _noExactMatch = decoded['no_exact_match'] == true;
+          _noMatchMessage = (decoded['message'] ?? '').toString();
+          _suggestedProducts = rawSuggestions;
+          _foodQuickLinks = rawFoodLinks;
+        });
+        if (countForAd && _results.isNotEmpty) {
           widget.onSearchCompleted();
         }
       } else {
         setState(() => _error = 'Server returned ${res.statusCode}. Check Railway URL.');
       }
     } catch (_) {
+      // Offline cache fallback
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final cached = prefs.getString('jhatpat_last_compare_cache');
+        if (cached != null && cached.isNotEmpty) {
+          final decoded = jsonDecode(cached) as Map<String, dynamic>;
+          setState(() {
+            _results = (decoded['results'] as List<dynamic>? ?? []);
+            _canonicalImageUrl = (decoded['canonical_image_url'] ?? '').toString();
+            _isOfflineCache = true;
+            _error = null;
+          });
+          return;
+        }
+      } catch (_) {}
       setState(() => _error = 'Unable to connect to JhatpatCompare backend.');
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -809,10 +2241,13 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     final url = (item['affiliate_url'] ?? '').toString();
     final uri = Uri.tryParse(url);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
+    final platform = (item['platform'] ?? '').toString();
+    final saveAmt = (item['cheapest_save_amount'] ?? item['savings'] ?? 0) as num;
+    widget.onTrackSaving(saveAmt, platform);
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => InAppCheckoutScreen(
-          title: '${item['platform']} · Secure Checkout',
+          title: '$platform · Secure Checkout',
           url: url,
         ),
       ),
@@ -821,6 +2256,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
 
   IconData _categoryIcon(String category) {
     switch (category.toLowerCase()) {
+      case 'food':
+        return Icons.restaurant_outlined;
       case 'fashion':
         return Icons.checkroom_outlined;
       case 'electronics':
@@ -869,6 +2306,91 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     );
   }
 
+  Widget _buildStoreBadge(String platform, Color fallbackColor, {double size = 22}) {
+    final lower = platform.trim().toLowerCase();
+    if (lower == 'flipkart minutes') {
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xFF2874F0), Color(0xFF1D4ED8)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: const Color(0xFFFFE500), width: 1.5),
+        ),
+        child: Icon(Icons.bolt_rounded, color: const Color(0xFFFFE500), size: size * 0.72),
+      );
+    }
+
+    Color bg = fallbackColor;
+    Color fg = Colors.white;
+    String glyph = platform.length >= 2 ? platform.substring(0, 2).toUpperCase() : platform.toUpperCase();
+
+    if (lower == 'blinkit') {
+      bg = const Color(0xFFF8CB46);
+      fg = const Color(0xFF0F172A);
+      glyph = 'BL';
+    } else if (lower == 'zepto') {
+      bg = const Color(0xFF5B21B6);
+      fg = Colors.white;
+      glyph = 'Z';
+    } else if (lower == 'bigbasket') {
+      bg = const Color(0xFF65A30D);
+      fg = Colors.white;
+      glyph = 'bb';
+    } else if (lower == 'instamart') {
+      bg = const Color(0xFFFC8019);
+      fg = Colors.white;
+      glyph = 'IM';
+    } else if (lower == 'amazon') {
+      bg = const Color(0xFF111827);
+      fg = const Color(0xFFFF9900);
+      glyph = 'a';
+    } else if (lower == 'flipkart') {
+      bg = const Color(0xFF2874F0);
+      fg = const Color(0xFFFFE500);
+      glyph = 'f';
+    } else if (lower == 'myntra') {
+      bg = const Color(0xFFE11D48);
+      fg = Colors.white;
+      glyph = 'M';
+    } else if (lower == 'meesho') {
+      bg = const Color(0xFF9333EA);
+      fg = Colors.white;
+      glyph = 'm';
+    } else if (lower == 'swiggy') {
+      bg = const Color(0xFFFC8019);
+      fg = Colors.white;
+      glyph = 'SW';
+    } else if (lower == 'zomato') {
+      bg = const Color(0xFFE23744);
+      fg = Colors.white;
+      glyph = 'Z';
+    }
+
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        glyph,
+        style: TextStyle(
+          color: fg,
+          fontSize: size * 0.44,
+          fontWeight: FontWeight.w900,
+          height: 1,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final Map<String, dynamic>? cheapest =
@@ -885,53 +2407,84 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         titleSpacing: 12,
         title: Row(
           children: [
-            Container(
-              width: 36,
-              height: 36,
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.asset(
+                'assets/logo.png',
+                width: 38,
+                height: 38,
+                fit: BoxFit.cover,
               ),
-              child: Image.asset('assets/logo.png', fit: BoxFit.contain),
             ),
             const SizedBox(width: 10),
             const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'JhatpatCompare',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
-                  ),
-                  Text(
-                    'Grocery · Fashion · Electronics',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-                  ),
-                ],
+              child: Text(
+                'JhatpatCompare ⚡',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.2,
+                  color: Color(0xFF0F172A),
+                ),
               ),
             ),
           ],
         ),
         actions: [
-          TextButton.icon(
-            onPressed: _locating ? null : _detectGpsPincode,
-            icon: _locating
-                ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.my_location, size: 16, color: Color(0xFF059669)),
-            label: Text(
-              _pinCtrl.text.isEmpty ? 'Locate' : _pinCtrl.text,
-              style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
+          InkWell(
+            onTap: widget.onToggleLanguage,
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: const Color(0xFFECFDF5),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFA7F3D0)),
+              ),
+              child: Text(
+                widget.isHindi ? 'EN' : 'हिं',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF047857),
+                ),
+              ),
             ),
           ),
           IconButton(
-            tooltip: 'Admin Login',
+            tooltip: 'Deal Alerts',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => DealsNotificationsScreen(
+                    baseUrl: kBaseUrl,
+                    isHindi: widget.isHindi,
+                    onSearchDeal: (q) {
+                      _searchCtrl.text = q;
+                      _runCompare(overrideQuery: q);
+                    },
+                  ),
+                ),
+              );
+            },
+            icon: Badge(
+              isLabelVisible: widget.unreadDealsCount > 0,
+              label: Text('${widget.unreadDealsCount}'),
+              child: const Icon(Icons.notifications_none_rounded, color: Color(0xFF0F172A)),
+            ),
+          ),
+          IconButton(
+            tooltip: widget.authUser != null ? 'Cloud Account Synced' : 'Sign In (Zero-OTP)',
+            onPressed: widget.onOpenAuth,
+            icon: Icon(
+              widget.authUser != null ? Icons.verified_user_rounded : Icons.account_circle_outlined,
+              color: widget.authUser != null ? const Color(0xFF059669) : const Color(0xFF0F172A),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Admin Panel',
             onPressed: widget.onOpenAdmin,
             icon: const Icon(Icons.admin_panel_settings_outlined, color: Color(0xFF0F172A)),
           ),
@@ -947,18 +2500,125 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         child: ListView(
           padding: const EdgeInsets.all(14),
           children: [
-            // Search + Pincode Row
+            // Compact Location + Preferred Store Personalization Strip
+            Row(
+              children: [
+                InkWell(
+                  onTap: _locating ? null : _detectGpsPincode,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _locating
+                            ? const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.my_location, size: 14, color: Color(0xFF059669)),
+                        const SizedBox(width: 5),
+                        Text(
+                          _detectedCity.isNotEmpty ? '$_detectedCity • $activePin' : 'Pin: $activePin',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        isExpanded: true,
+                        isDense: true,
+                        value: kPreferredStoreOptions.contains(widget.preferredStore)
+                            ? widget.preferredStore
+                            : 'Auto',
+                        items: kPreferredStoreOptions.map((st) {
+                          return DropdownMenuItem<String>(
+                            value: st,
+                            child: Text(
+                              st == 'Auto'
+                                  ? (widget.isHindi ? 'पसंदीदा स्टोर: ऑटो' : 'Usual Store: Auto')
+                                  : '★ $st',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                            ),
+                          );
+                        }).toList(),
+                        onChanged: (v) {
+                          if (v != null) widget.onPreferredStoreChanged(v);
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+
+            // Single Unified Smart Search Bar (Voice + Barcode + Scan List Photo)
             Row(
               children: [
                 Expanded(
-                  flex: 3,
                   child: TextField(
                     controller: _searchCtrl,
+                    focusNode: _searchFocus,
                     textInputAction: TextInputAction.search,
-                    onSubmitted: (_) => _runCompare(),
+                    onChanged: _onSearchTextChanged,
+                    onTap: () {
+                      if (_searchCtrl.text.trim().length >= 2) {
+                        _onSearchTextChanged(_searchCtrl.text);
+                      }
+                    },
+                    onSubmitted: (_) {
+                      _searchFocus.unfocus();
+                      _runCompare();
+                    },
                     decoration: InputDecoration(
-                      hintText: 'Search milk, dal, maggi, paneer, ice cream...',
+                      hintText: widget.isHindi
+                          ? 'अमूल पनीर, आटा, iPhone 15 या बिरयानी खोजें...'
+                          : 'Search Amul Paneer 200g, iPhone 15, Biryani...',
                       prefixIcon: const Icon(Icons.search, size: 20),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: widget.isHindi ? 'बोलकर खोजें' : 'Voice Search',
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(
+                              _listeningVoice ? Icons.mic : Icons.mic_none_rounded,
+                              size: 20,
+                              color: _listeningVoice ? const Color(0xFFDC2626) : const Color(0xFF059669),
+                            ),
+                            onPressed: _toggleVoiceSearch,
+                          ),
+                          IconButton(
+                            tooltip: widget.isHindi ? 'बारकोड स्कैन करें' : 'Scan Barcode',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.qr_code_scanner_rounded, size: 19, color: Color(0xFF334155)),
+                            onPressed: _openBarcodeScanner,
+                          ),
+                          IconButton(
+                            tooltip: widget.isHindi ? 'लिस्ट फोटो स्कैन करें' : 'Scan Grocery List',
+                            visualDensity: VisualDensity.compact,
+                            icon: _scanningList
+                                ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                                : const Icon(Icons.document_scanner_outlined, size: 19, color: Color(0xFF334155)),
+                            onPressed: _scanningList ? null : _scanGroceryListPhoto,
+                          ),
+                        ],
+                      ),
                       filled: true,
                       fillColor: Colors.white,
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
@@ -968,30 +2628,12 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                 ),
                 const SizedBox(width: 8),
                 SizedBox(
-                  width: 90,
-                  child: TextField(
-                    controller: _pinCtrl,
-                    keyboardType: TextInputType.number,
-                    maxLength: 6,
-                    onSubmitted: (_) {
-                      _fetchTrendingFeed(slot: _activeSlot);
-                      _runCompare();
-                    },
-                    decoration: InputDecoration(
-                      hintText: 'Pin',
-                      counterText: '',
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SizedBox(
                   height: 48,
                   child: FilledButton(
-                    onPressed: _runCompare,
+                    onPressed: () {
+                      _searchFocus.unfocus();
+                      _runCompare();
+                    },
                     style: FilledButton.styleFrom(
                       backgroundColor: const Color(0xFF059669),
                       padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -1002,6 +2644,217 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                 ),
               ],
             ),
+
+            if (_isOfflineCache) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF3C7),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text(
+                  'Showing fast offline cached prices. Pull down to refresh live deals.',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF92400E)),
+                ),
+              ),
+            ],
+
+            if (_recentSearches.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 30,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _recentSearches.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 6),
+                  itemBuilder: (_, idx) {
+                    final q = _recentSearches[idx];
+                    return ActionChip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(q, style: const TextStyle(fontSize: 11)),
+                      onPressed: () {
+                        _searchCtrl.text = q;
+                        _runCompare(overrideQuery: q);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+
+            // 1-Tap Repeat Last Basket + Total Savings Meter + Daily Scratch Card
+            if (_lastBasket.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              InkWell(
+                onTap: () => widget.onSendItemsToBasket(_lastBasket),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFECFDF5),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFA7F3D0)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.replay_rounded, color: Color(0xFF047857), size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          widget.isHindi
+                              ? 'पिछली बास्केट (${_lastBasket.length} आइटम) की आज की कीमत देखें'
+                              : "Check Today's Price on Last Basket (${_lastBasket.length} items)",
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF065F46),
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right, color: Color(0xFF047857)),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.savings_rounded, color: Color(0xFF059669), size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.isHindi
+                                ? 'कुल बचत: ₹${widget.totalSaved}'
+                                : 'Your Total Savings: ₹${widget.totalSaved}',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'Share Savings',
+                          onPressed: () {
+                            Share.share(
+                              'I have saved ₹${widget.totalSaved} on groceries & food using JhatpatCompare! Try it now: $kBaseUrl',
+                            );
+                          },
+                          icon: const Icon(Icons.share, size: 17, color: Color(0xFF059669)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            DailyScratchCardWidget(
+              baseUrl: kBaseUrl,
+              deviceId: widget.deviceId,
+              authToken: widget.authToken,
+              isHindi: widget.isHindi,
+              onRewardClaimed: widget.onRewardClaimed,
+            ),
+
+            // Live Exact-Model Autocomplete Dropdown
+            if (_showSuggestions && _autocompleteSuggestions.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Container(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFCBD5E1)),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x1A0F172A),
+                      blurRadius: 12,
+                      offset: Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.vertical(top: Radius.circular(13)),
+                        border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
+                      ),
+                      child: const Text(
+                        'Select exact product / variant',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF64748B),
+                        ),
+                      ),
+                    ),
+                    ..._autocompleteSuggestions.map((s) {
+                      final cat = (s['category'] ?? 'grocery').toString();
+                      return InkWell(
+                        onTap: () => _selectSuggestion(s),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          decoration: const BoxDecoration(
+                            border: Border(bottom: BorderSide(color: Color(0xFFF1F5F9))),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(_categoryIcon(cat), size: 18, color: const Color(0xFF475569)),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      (s['title'] ?? '').toString(),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                    Text(
+                                      '${s['brand'] ?? ''} · ${s['variant'] ?? ''}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: Color(0xFF64748B),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Icon(Icons.north_west, size: 15, color: Color(0xFF059669)),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
 
             // Time-of-Day Smart Feed Banner Card
@@ -1167,11 +3020,23 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                     ),
                                   ),
                                   const SizedBox(height: 2),
-                                  Text(
-                                    '${item['cheapest_platform']} · ${item['delivery_time']}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                                  Row(
+                                    children: [
+                                      _buildStoreBadge(
+                                        (item['cheapest_platform'] ?? '').toString(),
+                                        brandColor,
+                                        size: 16,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Expanded(
+                                        child: Text(
+                                          '${item['cheapest_platform']} • ${item['delivery_time']}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                   const Spacer(),
                                   Row(
@@ -1231,13 +3096,53 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       color: selected ? Colors.white : const Color(0xFF334155),
                     ),
                     onSelected: (_) {
-                      setState(() => _selectedCategory = cat['id']!);
-                      _runCompare();
+                      final nextId = cat['id']!;
+                      setState(() => _selectedCategory = nextId);
+                      if (nextId == 'food' && !_isLikelyFoodText(_searchCtrl.text)) {
+                        _searchCtrl.text = 'Biryani';
+                        _runCompare(overrideQuery: 'Biryani');
+                      } else {
+                        _runCompare();
+                      }
                     },
                   );
                 },
               ),
             ),
+            if (_selectedCategory == 'food') ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 36,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _foodQuickChips.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (ctx, i) {
+                    final chip = _foodQuickChips[i];
+                    final active = _searchCtrl.text.trim().toLowerCase() == chip['query']!.toLowerCase();
+                    return ActionChip(
+                      label: Text(
+                        chip['label']!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: active ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                      ),
+                      backgroundColor: active ? const Color(0xFFFC8019) : const Color(0xFFFFF7ED),
+                      side: BorderSide(
+                        color: active ? const Color(0xFFFC8019) : const Color(0xFFFED7AA),
+                      ),
+                      onPressed: () {
+                        _searchCtrl.text = chip['query']!;
+                        setState(() => _selectedCategory = 'food');
+                        _runCompare(overrideQuery: chip['query']!);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
             const SizedBox(height: 14),
 
             if (_loading) const LinearProgressIndicator(color: Color(0xFF059669)),
@@ -1247,110 +3152,428 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                 child: Text(_error!, style: const TextStyle(color: Color(0xFFDC2626))),
               ),
 
-            // Big Green "Cheapest Deal — Save ₹X" Hero Card
-            if (!_loading && cheapest != null) ...[
+            // No Exact Product Match / Food Direct Links Card (Never show fake prices)
+            if (!_loading && _error == null && _results.isEmpty) ...[
               Container(
+                padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF065F46),
-                  borderRadius: BorderRadius.circular(18),
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
                 ),
-                padding: const EdgeInsets.all(16),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF10B981),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            'Cheapest Deal — Save ₹${cheapest['cheapest_save_amount'] ?? cheapest['savings']}',
+                    Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: _foodQuickLinks.isNotEmpty
+                            ? const Color(0xFFFFF7ED)
+                            : const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Icon(
+                        _foodQuickLinks.isNotEmpty
+                            ? Icons.restaurant_rounded
+                            : Icons.search_off_rounded,
+                        color: _foodQuickLinks.isNotEmpty
+                            ? const Color(0xFFEA580C)
+                            : const Color(0xFF475569),
+                        size: 26,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      _foodQuickLinks.isNotEmpty
+                          ? 'Compare on Swiggy & Zomato'
+                          : 'No exact product match found',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _noMatchMessage.isNotEmpty
+                          ? _noMatchMessage
+                          : (_noExactMatch
+                              ? 'No exact product match found. Please select a valid product from suggestions.'
+                              : 'No exact product match found. Please select a valid product from suggestions.'),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+                    ),
+                    if (_foodQuickLinks.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.center,
+                        children: _foodQuickLinks.map((link) {
+                          final platform = (link['platform'] ?? 'Order').toString();
+                          final cta = (link['cta_label'] ?? 'Order on $platform').toString();
+                          final color = parseHexColor(link['brand_color']?.toString());
+                          return FilledButton.icon(
+                            onPressed: () => _openInAppCheckout({
+                              'platform': platform,
+                              'affiliate_url': link['affiliate_url'],
+                            }),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: color,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                            icon: _buildStoreBadge(platform, color, size: 18),
+                            label: Text(cta, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: (_suggestedProducts.isNotEmpty
+                              ? _suggestedProducts
+                              : _localSuggestionCatalog
+                                  .where((e) =>
+                                      e['title'] == 'Apple iPhone 15 (128GB)' ||
+                                      e['title'] == 'Redmi 13C 5G (6GB, 128GB)' ||
+                                      e['title'] == 'Amul Taaza Toned Milk 1L' ||
+                                      e['title'] == 'Aashirvaad Shudh Chakki Atta 5kg')
+                                  .map((e) => Map<String, dynamic>.from(e))
+                                  .toList())
+                          .map((s) {
+                        return ActionChip(
+                          label: Text(
+                            (s['title'] ?? '').toString(),
                             style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w800,
                               fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF065F46),
                             ),
                           ),
-                        ),
-                        Text(
-                          '${cheapest['platform']} · ${cheapest['delivery_time']}',
-                          style: const TextStyle(color: Color(0xFFD1FAE5), fontSize: 12, fontWeight: FontWeight.w600),
-                        ),
-                      ],
+                          backgroundColor: const Color(0xFFECFDF5),
+                          side: const BorderSide(color: Color(0xFFA7F3D0)),
+                          onPressed: () => _selectSuggestion(s),
+                        );
+                      }).toList(),
                     ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        _buildProductThumb(
-                          (cheapest['image_url'] ?? '').toString(),
-                          parseHexColor(cheapest['brand_color']?.toString()),
-                          78,
-                          category: (cheapest['category'] ?? '').toString(),
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
+
+            // Big Green "BEST DEAL • Save ₹X" Hero Card (Unified Canonical Product Image)
+            if (!_loading && cheapest != null) ...[
+              Builder(builder: (context) {
+                final heroImg = _canonicalImageUrl.isNotEmpty
+                    ? _canonicalImageUrl
+                    : (cheapest['canonical_image_url'] ?? cheapest['image_url'] ?? '').toString();
+                final isWishlisted = widget.wishlist.any(
+                  (w) =>
+                      (w['product_name'] ?? '').toString().toLowerCase() ==
+                      (cheapest['product_name'] ?? '').toString().toLowerCase(),
+                );
+                final isPreferredWinner = cheapest['is_preferred_store'] == true ||
+                    (widget.preferredStore != 'Auto' &&
+                        (cheapest['platform'] ?? '').toString().toLowerCase() ==
+                            widget.preferredStore.toLowerCase());
+                return Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF065F46),
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
                             children: [
-                              Text(
-                                (cheapest['product_name'] ?? '').toString(),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF10B981),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  'BEST DEAL • Save ₹${cheapest['cheapest_save_amount'] ?? cheapest['savings']}',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 12,
+                                  ),
                                 ),
                               ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Text(
-                                    '₹${cheapest['mrp']}',
-                                    style: const TextStyle(
-                                      color: Color(0xFFA7F3D0),
-                                      decoration: TextDecoration.lineThrough,
-                                      fontSize: 13,
-                                    ),
+                              if (isPreferredWinner)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF59E0B),
+                                    borderRadius: BorderRadius.circular(8),
                                   ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '₹${cheapest['selling_price']}',
-                                    style: const TextStyle(
+                                  child: const Text(
+                                    '★ Your Usual Store',
+                                    style: TextStyle(
                                       color: Colors.white,
-                                      fontSize: 24,
-                                      fontWeight: FontWeight.w900,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 11,
                                     ),
                                   ),
-                                ],
+                                ),
+                            ],
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: 'Track Price Drop',
+                                onPressed: () => widget.onToggleWishlist(cheapest),
+                                icon: Icon(
+                                  isWishlisted ? Icons.favorite : Icons.favorite_border,
+                                  color: isWishlisted ? const Color(0xFFFCA5A5) : Colors.white,
+                                  size: 20,
+                                ),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: 'Share on WhatsApp',
+                                onPressed: () {
+                                  Share.share(
+                                    '${cheapest['product_name']} is cheapest on ${cheapest['platform']} at ₹${cheapest['selling_price']} (Save ₹${cheapest['cheapest_save_amount'] ?? cheapest['savings']})! Compare on JhatpatCompare: $kBaseUrl',
+                                  );
+                                },
+                                icon: const Icon(Icons.share, color: Colors.white, size: 19),
                               ),
                             ],
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 46,
-                      child: FilledButton(
-                        onPressed: () => _openInAppCheckout(cheapest),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: Colors.white,
-                          foregroundColor: const Color(0xFF065F46),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                        child: Text(
-                          'Buy Now on ${cheapest['platform']}',
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          _buildProductThumb(
+                            heroImg,
+                            parseHexColor(cheapest['brand_color']?.toString()),
+                            82,
+                            category: (cheapest['category'] ?? '').toString(),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    _buildStoreBadge(
+                                      (cheapest['platform'] ?? '').toString(),
+                                      parseHexColor(cheapest['brand_color']?.toString()),
+                                      size: 18,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        '${cheapest['platform']} • ${cheapest['delivery_time']}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Color(0xFFD1FAE5),
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  (cheapest['product_name'] ?? '').toString(),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                if ((cheapest['restaurant_name'] ?? '').toString().isNotEmpty) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '${cheapest['restaurant_name']}${cheapest['rating'] != null ? '  ★ ${cheapest['rating']}' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Color(0xFFFDE68A),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    Text(
+                                      '₹${cheapest['mrp']}',
+                                      style: const TextStyle(
+                                        color: Color(0xFFA7F3D0),
+                                        decoration: TextDecoration.lineThrough,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '₹${cheapest['selling_price']}',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 24,
+                                        fontWeight: FontWeight.w900,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 46,
+                        child: FilledButton(
+                          onPressed: () => _openInAppCheckout(cheapest),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            foregroundColor: const Color(0xFF065F46),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          child: Text(
+                            (cheapest['category'] == 'food')
+                                ? 'Order Cheapest on ${cheapest['platform']}'
+                                : 'Buy Cheapest on ${cheapest['platform']}',
+                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
+                );
+              }),
+              if (_activeCoupons.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 36,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _activeCoupons.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (_, i) {
+                      final c = _activeCoupons[i];
+                      final code = (c['code'] ?? '').toString();
+                      return ActionChip(
+                        avatar: const Icon(Icons.local_offer_outlined, size: 15, color: Color(0xFF047857)),
+                        label: Text(
+                          '${c['platform']}: $code (${c['discount_label'] ?? ''})',
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                        ),
+                        backgroundColor: const Color(0xFFECFDF5),
+                        side: const BorderSide(color: Color(0xFFA7F3D0)),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: code));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Copied coupon code: $code')),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+            ],
+
+            // Server-Driven Sponsor Banner (Controlled Live from Admin Panel)
+            if (!_loading &&
+                (widget.adsConfig['ads_enabled'] ?? true) == true &&
+                widget.adsConfig['custom_sponsor_enabled'] == true &&
+                (widget.adsConfig['custom_sponsor_image_url'] ?? '')
+                    .toString()
+                    .trim()
+                    .startsWith('http')) ...[
+              InkWell(
+                onTap: () {
+                  final click =
+                      (widget.adsConfig['custom_sponsor_click_url'] ?? '').toString().trim();
+                  final uri = Uri.tryParse(click);
+                  if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+                    launchUrl(uri, mode: LaunchMode.externalApplication);
+                  }
+                },
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            ((widget.adsConfig['custom_sponsor_title'] ?? '').toString().trim().isNotEmpty)
+                                ? widget.adsConfig['custom_sponsor_title'].toString().trim()
+                                : 'Sponsored Offer',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                          const Text(
+                            'SPONSORED',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF64748B),
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          width: double.infinity,
+                          height: 120,
+                          color: const Color(0xFFF8FAFC),
+                          padding: const EdgeInsets.all(4),
+                          child: CachedNetworkImage(
+                            imageUrl:
+                                widget.adsConfig['custom_sponsor_image_url'].toString().trim(),
+                            fit: BoxFit.contain,
+                            errorWidget: (_, __, ___) => const Center(
+                              child: Icon(Icons.campaign_outlined, color: Color(0xFF64748B)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 16),
@@ -1366,18 +3589,28 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               ...otherDeals.map((raw) {
                 final item = raw as Map<String, dynamic>;
                 final color = parseHexColor(item['brand_color']?.toString());
+                final unifiedImg = _canonicalImageUrl.isNotEmpty
+                    ? _canonicalImageUrl
+                    : (item['canonical_image_url'] ?? item['image_url'] ?? '').toString();
+                final isPreferredRow = item['is_preferred_store'] == true ||
+                    (widget.preferredStore != 'Auto' &&
+                        (item['platform'] ?? '').toString().toLowerCase() ==
+                            widget.preferredStore.toLowerCase());
                 return Container(
                   margin: const EdgeInsets.only(bottom: 10),
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: isPreferredRow ? const Color(0xFFFFFBEB) : Colors.white,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                    border: Border.all(
+                      color: isPreferredRow ? const Color(0xFFF59E0B) : const Color(0xFFE2E8F0),
+                      width: isPreferredRow ? 1.5 : 1,
+                    ),
                   ),
                   padding: const EdgeInsets.all(12),
                   child: Row(
                     children: [
                       _buildProductThumb(
-                        (item['image_url'] ?? '').toString(),
+                        unifiedImg,
                         color,
                         62,
                         category: (item['category'] ?? '').toString(),
@@ -1387,9 +3620,43 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              '${item['platform']} · ${item['delivery_time']}',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF475569)),
+                            Row(
+                              children: [
+                                _buildStoreBadge(
+                                  (item['platform'] ?? '').toString(),
+                                  color,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '${item['platform']} • ${item['delivery_time']}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF334155),
+                                    ),
+                                  ),
+                                ),
+                                if (isPreferredRow)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFFEF3C7),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      '★ Usual Store',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xFFB45309),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                             const SizedBox(height: 2),
                             Text(
@@ -1398,6 +3665,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                             ),
+                            if ((item['restaurant_name'] ?? '').toString().isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                '${item['restaurant_name']}${item['rating'] != null ? ' · ★ ${item['rating']}' : ''}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w600),
+                              ),
+                            ],
                             const SizedBox(height: 4),
                             Row(
                               children: [
@@ -1427,11 +3703,14 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       FilledButton(
                         onPressed: () => _openInAppCheckout(item),
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF0F172A),
+                          backgroundColor: (item['category'] == 'food') ? color : const Color(0xFF0F172A),
                           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
-                        child: const Text('Buy Now', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                        child: Text(
+                          (item['category'] == 'food') ? 'Order on ${item['platform']}' : 'Buy Now',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ],
                   ),
@@ -1441,30 +3720,6 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           ],
         ),
       ),
-      bottomNavigationBar: ((widget.adsConfig['ads_enabled'] ?? true) == true &&
-              _bannerLoaded &&
-              _bannerAd != null)
-          ? Container(
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: SafeArea(
-                top: false,
-                child: SizedBox(
-                  height: _bannerAd!.size.height.toDouble(),
-                  child: Center(
-                    child: SizedBox(
-                      width: _bannerAd!.size.width.toDouble(),
-                      height: _bannerAd!.size.height.toDouble(),
-                      child: AdWidget(ad: _bannerAd!),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : null,
     );
   }
 }
@@ -1473,9 +3728,14 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
 // TAB 2: CHEAPEST-FIRST RAZORPAY VOUCHER STORE
 // ---------------------------------------------------------------------------
 class VoucherStoreTab extends StatefulWidget {
+  final int liveSyncTick;
   final void Function(VoidCallback proceed) onBeforeVoucherOpen;
 
-  const VoucherStoreTab({super.key, required this.onBeforeVoucherOpen});
+  const VoucherStoreTab({
+    super.key,
+    required this.liveSyncTick,
+    required this.onBeforeVoucherOpen,
+  });
 
   @override
   State<VoucherStoreTab> createState() => _VoucherStoreTabState();
@@ -1497,6 +3757,14 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
   }
 
   @override
+  void didUpdateWidget(covariant VoucherStoreTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.liveSyncTick != widget.liveSyncTick) {
+      _loadVouchers();
+    }
+  }
+
+  @override
   void dispose() {
     _razorpay.clear();
     super.dispose();
@@ -1505,7 +3773,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
   Future<void> _loadVouchers() async {
     setState(() => _loading = true);
     try {
-      final res = await http.get(Uri.parse('$kBaseUrl/api/vouchers')).timeout(const Duration(seconds: 10));
+      final res = await liveApiGet('/api/vouchers', timeout: const Duration(seconds: 10));
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body);
         if (decoded is Map<String, dynamic>) {
@@ -1733,18 +4001,36 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
 // ---------------------------------------------------------------------------
 class ReferralWalletTab extends StatefulWidget {
   final String deviceId;
+  final String? authToken;
+  final Map<String, dynamic>? authUser;
+  final bool isHindi;
+  final String preferredStore;
+  final List<Map<String, dynamic>> wishlist;
   final Map<String, dynamic> appConfig;
   final Map<String, dynamic> walletData;
   final VoidCallback onShareAndEarn;
   final Future<Map<String, dynamic>?> Function([String?]) onRefreshWallet;
+  final VoidCallback onOpenAuth;
+  final VoidCallback onLogout;
+  final ValueChanged<String> onPreferredStoreChanged;
+  final VoidCallback onOpenAdmin;
 
   const ReferralWalletTab({
     super.key,
     required this.deviceId,
+    required this.authToken,
+    required this.authUser,
+    required this.isHindi,
+    required this.preferredStore,
+    required this.wishlist,
     required this.appConfig,
     required this.walletData,
     required this.onShareAndEarn,
     required this.onRefreshWallet,
+    required this.onOpenAuth,
+    required this.onLogout,
+    required this.onPreferredStoreChanged,
+    required this.onOpenAdmin,
   });
 
   @override
@@ -1777,6 +4063,10 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
     try {
       final res = await http.post(
         Uri.parse('$kBaseUrl/api/wallet/withdraw'),
+        headers: {
+          if (widget.authToken != null && widget.authToken!.isNotEmpty)
+            'Authorization': 'Bearer ${widget.authToken}',
+        },
         body: {'device_id': widget.deviceId, 'upi_id': upi},
       );
       final body = jsonDecode(res.body) as Map<String, dynamic>;
@@ -1817,6 +4107,7 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
   @override
   Widget build(BuildContext context) {
     final balance = ((widget.walletData['balance'] ?? 0) as num).toDouble();
+    final totalSaved = ((widget.walletData['total_money_saved'] ?? widget.authUser?['total_money_saved'] ?? 0) as num).round();
     final minLimit = ((widget.walletData['min_withdrawal_amount'] ??
             widget.appConfig['min_withdrawal_amount'] ??
             500) as num)
@@ -1842,13 +4133,186 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
       appBar: AppBar(
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
-        title: const Text('Refer & Earn Wallet', style: TextStyle(fontWeight: FontWeight.w700)),
+        title: Text(
+          widget.isHindi ? 'प्रोफ़ाइल, बचत और वॉलेट' : 'Profile & Savings',
+          style: const TextStyle(fontWeight: FontWeight.w800),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Master Admin Panel',
+            onPressed: widget.onOpenAdmin,
+            icon: const Icon(Icons.admin_panel_settings_outlined),
+          ),
+        ],
       ),
       body: RefreshIndicator(
         onRefresh: () => widget.onRefreshWallet(),
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            // Cloud Account Sync Card (Zero-OTP Mobile+Password / Google)
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: widget.authUser != null ? const Color(0xFFECFDF5) : Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: widget.authUser != null ? const Color(0xFF6EE7B7) : const Color(0xFFE2E8F0),
+                ),
+              ),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    backgroundColor: const Color(0xFF059669),
+                    foregroundColor: Colors.white,
+                    child: Icon(widget.authUser != null ? Icons.verified_user : Icons.person),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.authUser != null
+                              ? '${widget.authUser!['full_name'] ?? 'Member'} (${widget.authUser!['mobile_number'] ?? ''})'
+                              : (widget.isHindi ? 'क्लाउड वॉलेट सिंक करें' : 'Sync Your Wallet & Savings'),
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                        ),
+                        Text(
+                          widget.authUser != null
+                              ? (widget.isHindi ? 'वॉलेट और पसंदीदा स्टोर क्लाउड पर सेव हैं' : 'Cloud-synced across devices')
+                              : (widget.isHindi ? 'बिना OTP मोबाइल + पासवर्ड या Google से लॉगिन करें' : 'Zero-OTP Mobile + Password or Google Login'),
+                          style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (widget.authUser != null)
+                    TextButton(onPressed: widget.onLogout, child: const Text('Sign Out'))
+                  else
+                    FilledButton(
+                      onPressed: widget.onOpenAuth,
+                      style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                      child: Text(widget.isHindi ? 'लॉगिन' : 'Sign In'),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // Total Money Saved Meter + Preferred Store Selector
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFF065F46),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.isHindi ? 'आपकी कुल बचत' : 'Lifetime Money Saved',
+                          style: const TextStyle(color: Color(0xFFA7F3D0), fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '₹$totalSaved',
+                          style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.w900),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Share.share('I have saved ₹$totalSaved with JhatpatCompare! Compare Blinkit, Zepto, Swiggy & Zomato: $kBaseUrl');
+                    },
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: const Color(0xFF065F46),
+                    ),
+                    icon: const Icon(Icons.share, size: 16),
+                    label: Text(widget.isHindi ? 'शेयर' : 'Share'),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.isHindi ? 'मेरा पसंदीदा स्टोर (प्रोडक्ट फोटो व बैज)' : 'My Preferred Store',
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: kPreferredStoreOptions.map((st) {
+                      final active = widget.preferredStore == st;
+                      return ChoiceChip(
+                        label: Text(st, style: const TextStyle(fontSize: 11)),
+                        selected: active,
+                        selectedColor: const Color(0xFFD1FAE5),
+                        onSelected: (_) => widget.onPreferredStoreChanged(st),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+            if (widget.wishlist.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${widget.isHindi ? 'प्राइस ड्रॉप विशलिस्ट' : 'Tracked Wishlist'} (${widget.wishlist.length})',
+                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                    ),
+                    const SizedBox(height: 6),
+                    ...widget.wishlist.take(5).map((w) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  (w['product_name'] ?? '').toString(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              Text(
+                                '₹${w['saved_price'] ?? 0} · ${w['platform'] ?? ''}',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF059669)),
+                              ),
+                            ],
+                          ),
+                        )),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+
             // Balance Card
             Container(
               decoration: BoxDecoration(
@@ -1860,8 +4324,11 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('Auto-Wallet Balance (No Login Needed)',
-                      style: TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                  Text(
+                      widget.authUser != null
+                          ? 'Cloud-Synced Wallet Balance'
+                          : 'Auto-Wallet Balance (No Login Needed)',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
                   const SizedBox(height: 6),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -2088,6 +4555,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   final TextEditingController _admobAppIdCtrl = TextEditingController();
   final TextEditingController _admobBannerIdCtrl = TextEditingController();
   final TextEditingController _admobIdCtrl = TextEditingController();
+  final TextEditingController _admobAppOpenIdCtrl = TextEditingController();
   final TextEditingController _webAdsenseClientCtrl = TextEditingController();
   final TextEditingController _webAdsenseSlotCtrl = TextEditingController();
   final TextEditingController _sponsorTitleCtrl = TextEditingController();
@@ -2097,6 +4565,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   final TextEditingController _refBonusCtrl = TextEditingController(text: '10');
   final TextEditingController _minWithdrawCtrl = TextEditingController(text: '500');
   final TextEditingController _minRefOrdersCtrl = TextEditingController(text: '1');
+
+  // App Version Control controllers
+  final TextEditingController _latestVersionCtrl = TextEditingController(text: '2.0.0');
+  final TextEditingController _playStoreUrlCtrl = TextEditingController(text: kDefaultPlayStoreUrl);
+  final TextEditingController _updateMsgCtrl = TextEditingController();
 
   // Add Voucher controllers
   final TextEditingController _vBrandCtrl = TextEditingController();
@@ -2118,6 +4591,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   List<dynamic> _stores = [];
   List<dynamic> _vouchers = [];
   List<dynamic> _users = [];
+  List<dynamic> _leads = [];
   List<dynamic> _withdrawals = [];
 
   // Toggle states synced from _config
@@ -2134,6 +4608,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   bool _customSponsorEnabled = false;
   bool _showAdBeforeShare = true;
   bool _requireRefOrder = true;
+  bool _forceUpdate = false;
   String _newVoucherProvider = 'manual';
 
   @override
@@ -2161,6 +4636,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _admobAppIdCtrl.dispose();
     _admobBannerIdCtrl.dispose();
     _admobIdCtrl.dispose();
+    _admobAppOpenIdCtrl.dispose();
     _webAdsenseClientCtrl.dispose();
     _webAdsenseSlotCtrl.dispose();
     _sponsorTitleCtrl.dispose();
@@ -2170,6 +4646,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _refBonusCtrl.dispose();
     _minWithdrawCtrl.dispose();
     _minRefOrdersCtrl.dispose();
+    _latestVersionCtrl.dispose();
+    _playStoreUrlCtrl.dispose();
+    _updateMsgCtrl.dispose();
     _vBrandCtrl.dispose();
     _vTitleCtrl.dispose();
     _vActualCtrl.dispose();
@@ -2195,9 +4674,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
       _errorMsg = null;
     });
     try {
-      final res = await http
-          .get(Uri.parse('$kBaseUrl/api/admin/status'))
-          .timeout(const Duration(seconds: 10));
+      final res = await liveApiGet('/api/admin/status', timeout: const Duration(seconds: 10));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final expectedUser = (data['username'] ?? 'admin').toString();
@@ -2335,12 +4812,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
 
   Future<bool> _loadOverview(String authHeader) async {
     try {
-      final res = await http
-          .get(
-            Uri.parse('$kBaseUrl/api/admin/overview'),
-            headers: {'Authorization': authHeader},
-          )
-          .timeout(const Duration(seconds: 12));
+      final res = await liveApiGet(
+        '/api/admin/overview',
+        headers: {'Authorization': authHeader},
+        timeout: const Duration(seconds: 12),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final cfg = (data['config'] as Map<String, dynamic>?) ?? {};
@@ -2350,6 +4826,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _stores = (data['stores'] as List<dynamic>?) ?? [];
           _vouchers = (data['vouchers'] as List<dynamic>?) ?? [];
           _users = (data['users'] as List<dynamic>?) ?? [];
+          _leads = (data['leads'] as List<dynamic>?) ?? [];
           _withdrawals = (data['withdrawals'] as List<dynamic>?) ?? [];
 
           _markupType = (cfg['markup_type'] ?? 'flat').toString();
@@ -2368,10 +4845,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _voucherCommType = (cfg['voucher_commission_type'] ?? 'fixed_inr').toString();
           _voucherCommCtrl.text = (cfg['voucher_commission_value'] ?? 2).toString();
 
-          _adsEnabled = (cfg['ads_enabled'] ?? true) == true;
-          _admobAppIdCtrl.text = (cfg['admob_app_id'] ?? '').toString();
-          _admobBannerIdCtrl.text = (cfg['admob_banner_id'] ?? '').toString();
-          _admobIdCtrl.text = (cfg['admob_interstitial_id'] ?? '').toString();
+          _adsEnabled = (cfg['enable_ads'] ?? cfg['ads_enabled'] ?? true) == true;
+          _admobAppIdCtrl.text = (cfg['admob_app_id'] ?? kDefaultLiveAdmobAppId).toString();
+          _admobBannerIdCtrl.text = (cfg['admob_banner_id'] ?? kDefaultLiveBannerAdUnitId).toString();
+          _admobIdCtrl.text = (cfg['admob_interstitial_id'] ?? kDefaultLiveInterstitialAdUnitId).toString();
+          _admobAppOpenIdCtrl.text = (cfg['admob_app_open_id'] ?? kDefaultLiveAppOpenAdUnitId).toString();
           _webAdsenseClientCtrl.text = (cfg['web_adsense_client_id'] ?? '').toString();
           _webAdsenseSlotCtrl.text = (cfg['web_adsense_slot_id'] ?? '').toString();
           _customSponsorEnabled = cfg['custom_sponsor_enabled'] == true;
@@ -2384,6 +4862,10 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _minWithdrawCtrl.text = (cfg['min_withdrawal_amount'] ?? 500).toString();
           _requireRefOrder = cfg['require_referred_friend_order'] == true;
           _minRefOrdersCtrl.text = (cfg['min_referred_orders'] ?? 1).toString();
+          _latestVersionCtrl.text = (cfg['latest_app_version'] ?? kCurrentAppVersion).toString();
+          _forceUpdate = cfg['force_update'] == true;
+          _playStoreUrlCtrl.text = (cfg['play_store_url'] ?? kDefaultPlayStoreUrl).toString();
+          _updateMsgCtrl.text = (cfg['update_message'] ?? '').toString();
           _errorMsg = null;
         });
         return true;
@@ -2828,8 +5310,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           onChanged: (v) => setState(() => _adsEnabled = v),
         ),
         _buildField(_admobAppIdCtrl, 'AdMob App ID (ca-app-pub-...~...)'),
-        _buildField(_admobBannerIdCtrl, 'AdMob Banner Ad Unit ID (Home Bottom)'),
+        _buildField(_admobBannerIdCtrl, 'AdMob Banner Ad Unit ID (Bottom Bar)'),
         _buildField(_admobIdCtrl, 'AdMob Interstitial Ad Unit ID (Every 3rd Search / Voucher)'),
+        _buildField(_admobAppOpenIdCtrl, 'AdMob App Open Ad Unit ID (After Splash & 4h Resume)'),
         _buildField(_webAdsenseClientCtrl, 'Web AdSense Client ID (ca-pub-...)'),
         _buildField(_webAdsenseSlotCtrl, 'Web AdSense Slot ID'),
         SwitchListTile(
@@ -2853,10 +5336,12 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
               : () => _postAdminJson(
                     '/api/admin/settings/ads',
                     {
+                      'enable_ads': _adsEnabled,
                       'ads_enabled': _adsEnabled,
                       'admob_app_id': _admobAppIdCtrl.text.trim(),
                       'admob_banner_id': _admobBannerIdCtrl.text.trim(),
                       'admob_interstitial_id': _admobIdCtrl.text.trim(),
+                      'admob_app_open_id': _admobAppOpenIdCtrl.text.trim(),
                       'web_adsense_client_id': _webAdsenseClientCtrl.text.trim(),
                       'web_adsense_slot_id': _webAdsenseSlotCtrl.text.trim(),
                       'custom_sponsor_enabled': _customSponsorEnabled,
@@ -2909,6 +5394,47 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
           child: const Text('Save Referral Payout Rules', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        const Divider(height: 32),
+        const Text('App Version Control (Auto-Update)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 4),
+        const Text(
+          'Control Google Play In-App Update & Version Popup for older APKs.',
+          style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+        ),
+        const SizedBox(height: 10),
+        _buildField(_latestVersionCtrl, 'Latest App Version (e.g. 2.1.0)'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            'Force Update: ${_forceUpdate ? 'ON' : 'OFF'}',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: const Text('Block older APKs until updated', style: TextStyle(fontSize: 12)),
+          value: _forceUpdate,
+          onChanged: (v) => setState(() => _forceUpdate = v),
+        ),
+        _buildField(_playStoreUrlCtrl, 'Google Play Store / APK URL'),
+        _buildField(_updateMsgCtrl, 'Update Popup Message'),
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () => _postAdminJson(
+                    '/api/admin/settings/app-version',
+                    {
+                      'latest_app_version': _latestVersionCtrl.text.trim(),
+                      'force_update': _forceUpdate,
+                      'play_store_url': _playStoreUrlCtrl.text.trim(),
+                      'update_message': _updateMsgCtrl.text.trim(),
+                    },
+                    'App Version Control saved live!',
+                  ),
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          child: const Text('Save App Version Control', style: TextStyle(fontWeight: FontWeight.w700)),
         ),
       ],
     );
@@ -3157,7 +5683,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
       return _buildAuthView();
     }
 
-    const tabs = ['Scrapers', 'Stores', 'Payments & Ads', 'Vouchers', 'Payouts'];
+    const tabs = ['Scrapers', 'Stores', 'Payments & Ads', 'Vouchers', 'Payouts', 'Broadcasts', 'Users & Leads'];
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.white,
@@ -3224,6 +5750,20 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                   if (_sectionIndex == 2) _buildPaymentsAndAdsSection(),
                   if (_sectionIndex == 3) _buildVouchersSection(),
                   if (_sectionIndex == 4) _buildPayoutsSection(),
+                  if (_sectionIndex == 5)
+                    AdminBroadcastsSection(
+                      baseUrl: kBaseUrl,
+                      authHeader: _authHeader!,
+                      onMessage: _showSnack,
+                    ),
+                  if (_sectionIndex == 6)
+                    AdminLeadsSection(
+                      baseUrl: kBaseUrl,
+                      authHeader: _authHeader!,
+                      leads: _leads,
+                      onRefresh: () => _loadOverview(_authHeader!),
+                      onMessage: _showSnack,
+                    ),
                 ],
               ),
             ),
