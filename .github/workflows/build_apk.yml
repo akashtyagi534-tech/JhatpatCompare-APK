@@ -24,19 +24,32 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Flutter
+      - name: Setup Flutter (Latest Stable)
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
           channel: 'stable'
           cache: true
 
-      - name: Initialize Android Project & Preserve JhatpatCompare Manifest
+      - name: Initialize Android Project & Configure AGP/SDK
         working-directory: ./flutter_app
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+          # Ensure minSdk is at least 23 for AdMob, Geolocator, and Razorpay
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
+          fi
+
+          # Allow third-party Android SDK namespace compatibility on AGP 8+
+          if [ -f android/gradle.properties ]; then
+            grep -q "android.packageNamespacingViolationRestriction" android/gradle.properties || \
+              echo "android.packageNamespacingViolationRestriction=NON_FATAL" >> android/gradle.properties
+          fi
 
       - name: Install Dependencies & Generate 3D App Launcher Icons
         working-directory: ./flutter_app
@@ -51,7 +64,7 @@ jobs:
           VAR_URL: ${{ vars.RAILWAY_API_URL }}
           SECRET_URL: ${{ secrets.RAILWAY_API_URL }}
         run: |
-          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://your-app-name.up.railway.app}}}"
+          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
           echo "Building JhatpatCompare APK for API_BASE_URL=${TARGET_URL}"
           flutter build apk --release --dart-define=API_BASE_URL="${TARGET_URL}"

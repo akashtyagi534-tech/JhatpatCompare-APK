@@ -18,7 +18,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 // https://github.com/akashtyagi534-tech/JhatpatCompare-APK
 const String kBaseUrl = String.fromEnvironment(
   'API_BASE_URL',
-  defaultValue: 'https://your-app-name.up.railway.app',
+  defaultValue: 'https://jhatpatcompare-apk-production.up.railway.app',
 );
 
 const String kDefaultTestInterstitialAdUnitId =
