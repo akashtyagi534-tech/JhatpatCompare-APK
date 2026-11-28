@@ -1,4 +1,4 @@
-name: Build JhatpatCompare Release APK
+name: Build JhatpatCompare 64-bit Release APK
 
 # Target Repository: https://github.com/akashtyagi534-tech/JhatpatCompare-APK
 on:
@@ -34,14 +34,56 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Initialize Android Project & Configure AGP/SDK
+      - name: Initialize Android Project, Release Signing & 64-bit Config
         working-directory: ./flutter_app
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
-          # Ensure minSdk is at least 24 and disable crashing AGP lintVital tasks
+          # Prepare a proper RSA 2048-bit release signing keystore (never ship debug-signed APKs)
+          STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
+          ALIAS_NAME="${KEY_ALIAS:-jhatpat}"
+          ALIAS_PASS="${KEY_PASSWORD:-JhatpatRelease2026!}"
+          KEYSTORE_FILE="$(pwd)/android/app/jhatpat-release.jks"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          else
+            rm -f "$KEYSTORE_FILE"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias "$ALIAS_NAME" \
+              -storepass "$STORE_PASS" \
+              -keypass "$ALIAS_PASS" \
+              -dname "CN=JhatpatCompare, OU=Mobile, O=JhatpatCompare, L=Jabalpur, S=MP, C=IN"
+          fi
+
+          cat > android/key.properties <<EOF
+          storePassword=${STORE_PASS}
+          keyPassword=${ALIAS_PASS}
+          keyAlias=${ALIAS_NAME}
+          storeFile=${KEYSTORE_FILE}
+          EOF
+
+          # Keep Razorpay, AdMob, and WebView classes intact in release builds
+          cat > android/app/proguard-rules.pro <<'EOF'
+          -keep class com.razorpay.** { *; }
+          -dontwarn com.razorpay.**
+          -keep class com.google.android.gms.ads.** { *; }
+          -keep class io.flutter.plugins.** { *; }
+          EOF
+
+          # Configure 64-bit arm64-v8a only, minSdk 24, release signing, safe R8 settings, and disable crashing lintVital
           python3 - <<'PY'
           import os, re
 
@@ -50,29 +92,121 @@ jobs:
 
           if os.path.exists(kts_app):
               txt = open(kts_app, encoding="utf-8").read()
+              imports = "import java.util.Properties\nimport java.io.FileInputStream\n"
+              if "java.util.Properties" not in txt:
+                  txt = imports + txt
+
+              key_loader = """
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+          """
+              if "keystorePropertiesFile" not in txt:
+                  txt = re.sub(r'(android\s*\{)', key_loader + '\n\\1', txt, count=1)
+
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
-              if "checkReleaseBuilds" not in txt:
+
+              # Enforce 64-bit arm64-v8a only
+              if "abiFilters" not in txt:
                   txt = re.sub(
-                      r'(android\s*\{)',
-                      '\\1\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }',
+                      r'(defaultConfig\s*\{)',
+                      '\\1\n        ndk {\n            abiFilters += listOf("arm64-v8a")\n        }',
                       txt,
                       count=1,
                   )
+
+              # Add release signingConfig & lint block
+              signing_and_lint = """
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+              signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties.getProperty("keyAlias") ?: "jhatpat"
+                      keyPassword = keystoreProperties.getProperty("keyPassword") ?: ""
+                      storeFile = file(keystoreProperties.getProperty("storeFile") ?: "jhatpat-release.jks")
+                      storePassword = keystoreProperties.getProperty("storePassword") ?: ""
+                  }
+              }
+          """
+              if 'create("release")' not in txt:
+                  txt = re.sub(r'(android\s*\{)', '\\1\n' + signing_and_lint, txt, count=1)
+
+              # Wire release buildType to release signingConfig & disable destructive R8 shrinking
+              txt = re.sub(
+                  r'buildTypes\s*\{\s*release\s*\{[^}]*\}\s*\}',
+                  """buildTypes {
+                  release {
+                      signingConfig = signingConfigs.getByName("release")
+                      isMinifyEnabled = false
+                      isShrinkResources = false
+                  }
+              }""",
+                  txt,
+                  count=1,
+                  flags=re.S,
+              )
               open(kts_app, "w", encoding="utf-8").write(txt)
+
           elif os.path.exists(groovy_app):
               txt = open(groovy_app, encoding="utf-8").read()
+              key_loader = """
+          def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+          }
+          """
+              if "keystorePropertiesFile" not in txt:
+                  txt = re.sub(r'(android\s*\{)', key_loader + '\n\\1', txt, count=1)
+
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
-              if "checkReleaseBuilds" not in txt:
+
+              if "abiFilters" not in txt:
                   txt = re.sub(
-                      r'(android\s*\{)',
-                      '\\1\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }',
+                      r'(defaultConfig\s*\{)',
+                      '\\1\n        ndk {\n            abiFilters "arm64-v8a"\n        }',
                       txt,
                       count=1,
                   )
+
+              signing_and_lint = """
+              lint {
+                  checkReleaseBuilds false
+                  abortOnError false
+              }
+              signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile file(keystoreProperties['storeFile'])
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+          """
+              if "signingConfigs" not in txt:
+                  txt = re.sub(r'(android\s*\{)', '\\1\n' + signing_and_lint, txt, count=1)
+
+              txt = re.sub(
+                  r'buildTypes\s*\{\s*release\s*\{[^}]*\}\s*\}',
+                  """buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                      shrinkResources false
+                  }
+              }""",
+                  txt,
+                  count=1,
+                  flags=re.S,
+              )
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
-          # Disable lintVital tasks across all plugin subprojects (prevents AGP LintDriver Psi crash)
+          # Disable lintVital tasks across all plugin subprojects
           kts_root = "android/build.gradle.kts"
           groovy_root = "android/build.gradle"
           if os.path.exists(kts_root):
@@ -83,7 +217,6 @@ jobs:
                   f.write('\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n')
           PY
 
-          # Allow third-party Android SDK namespace compatibility on modern AGP
           if [ -f android/gradle.properties ]; then
             grep -q "android.packageNamespacingViolationRestriction" android/gradle.properties || \
               echo "android.packageNamespacingViolationRestriction=NON_FATAL" >> android/gradle.properties
@@ -95,7 +228,7 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
 
-      - name: Build Release APK with Dynamic Railway Backend Domain
+      - name: Build Pure 64-bit (arm64-v8a) Release APK
         working-directory: ./flutter_app
         env:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
@@ -104,12 +237,13 @@ jobs:
         run: |
           TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
-          echo "Building JhatpatCompare APK for API_BASE_URL=${TARGET_URL}"
-          flutter build apk --release --dart-define=API_BASE_URL="${TARGET_URL}"
+          echo "Building 64-bit arm64-v8a JhatpatCompare APK for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}"
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-      - name: Upload JhatpatCompare Release APK Artifact
+      - name: Upload JhatpatCompare 64-bit APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JhatpatCompare-Release-APK
-          path: flutter_app/build/app/outputs/flutter-apk/app-release.apk
+          name: JhatpatCompare-arm64-APK
+          path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
           retention-days: 30

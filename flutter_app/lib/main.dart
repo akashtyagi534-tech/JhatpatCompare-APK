@@ -24,10 +24,14 @@ const String kBaseUrl = String.fromEnvironment(
 const String kDefaultTestInterstitialAdUnitId =
     'ca-app-pub-3940256099942544/1033173712';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  await MobileAds.instance.initialize();
   runApp(const JhatpatCompareApp());
+  Future.microtask(() async {
+    try {
+      await MobileAds.instance.initialize();
+    } catch (_) {}
+  });
 }
 
 Color parseHexColor(String? hex, {Color fallback = const Color(0xFF059669)}) {
@@ -137,21 +141,26 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     final configured = (_appConfig['admob_interstitial_id'] ?? '').toString().trim();
     final adUnitId = configured.isNotEmpty ? configured : kDefaultTestInterstitialAdUnitId;
 
-    InterstitialAd.load(
-      adUnitId: adUnitId,
-      request: const AdRequest(),
-      adLoadCallback: InterstitialAdLoadCallback(
-        onAdLoaded: (InterstitialAd ad) {
-          _isLoadingAd = false;
-          _interstitialAd?.dispose();
-          _interstitialAd = ad;
-        },
-        onAdFailedToLoad: (_) {
-          _isLoadingAd = false;
-          _interstitialAd = null;
-        },
-      ),
-    );
+    try {
+      InterstitialAd.load(
+        adUnitId: adUnitId,
+        request: const AdRequest(),
+        adLoadCallback: InterstitialAdLoadCallback(
+          onAdLoaded: (InterstitialAd ad) {
+            _isLoadingAd = false;
+            _interstitialAd?.dispose();
+            _interstitialAd = ad;
+          },
+          onAdFailedToLoad: (_) {
+            _isLoadingAd = false;
+            _interstitialAd = null;
+          },
+        ),
+      );
+    } catch (_) {
+      _isLoadingAd = false;
+      _interstitialAd = null;
+    }
   }
 
   Future<void> _creditAdShareAndOpenSheet() async {
