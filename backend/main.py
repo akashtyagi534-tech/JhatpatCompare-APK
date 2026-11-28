@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -8,7 +9,7 @@ import re
 import secrets
 import socket
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote, quote_plus, urlparse
 
@@ -16,7 +17,7 @@ import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, create_engine, inspect, text
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -85,11 +86,26 @@ class AppConfig(Base):
     voucher_commission_value = Column(Float, default=2.0)
     cheapest_voucher_routing = Column(Boolean, default=True)
 
-    # AdMob & Referral Payout Rules
+    # AdMob, Web AdSense & Custom Sponsor Banner Controls
+    ads_enabled = Column(Boolean, default=True)
+    admob_app_id = Column(
+        String(120),
+        default="ca-app-pub-3940256099942544~3347511713",
+    )
+    admob_banner_id = Column(
+        String(120),
+        default="ca-app-pub-3940256099942544/6300978111",
+    )
     admob_interstitial_id = Column(
         String(120),
         default="ca-app-pub-3940256099942544/1033173712",
     )
+    web_adsense_client_id = Column(String(120), default="")
+    web_adsense_slot_id = Column(String(120), default="")
+    custom_sponsor_enabled = Column(Boolean, default=False)
+    custom_sponsor_title = Column(String(140), default="")
+    custom_sponsor_image_url = Column(Text, default="")
+    custom_sponsor_click_url = Column(String(500), default="")
     show_ad_before_share = Column(Boolean, default=True)
     reward_per_ad_share = Column(Float, default=2.0)
     referral_bonus = Column(Float, default=10.0)
@@ -178,9 +194,31 @@ async def scoped_public_cors(request: Request, call_next):
 def ensure_schema_migrations() -> None:
     try:
         cols = {c["name"] for c in inspect(engine).get_columns("app_config")}
-        if "admin_password_hash" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE app_config ADD COLUMN admin_password_hash VARCHAR(256) DEFAULT ''"))
+        migrations = [
+            ("admin_password_hash", "ALTER TABLE app_config ADD COLUMN admin_password_hash VARCHAR(256) DEFAULT ''"),
+            ("ads_enabled", "ALTER TABLE app_config ADD COLUMN ads_enabled BOOLEAN DEFAULT TRUE"),
+            (
+                "admob_app_id",
+                "ALTER TABLE app_config ADD COLUMN admob_app_id VARCHAR(120) DEFAULT 'ca-app-pub-3940256099942544~3347511713'",
+            ),
+            (
+                "admob_banner_id",
+                "ALTER TABLE app_config ADD COLUMN admob_banner_id VARCHAR(120) DEFAULT 'ca-app-pub-3940256099942544/6300978111'",
+            ),
+            ("web_adsense_client_id", "ALTER TABLE app_config ADD COLUMN web_adsense_client_id VARCHAR(120) DEFAULT ''"),
+            ("web_adsense_slot_id", "ALTER TABLE app_config ADD COLUMN web_adsense_slot_id VARCHAR(120) DEFAULT ''"),
+            ("custom_sponsor_enabled", "ALTER TABLE app_config ADD COLUMN custom_sponsor_enabled BOOLEAN DEFAULT FALSE"),
+            ("custom_sponsor_title", "ALTER TABLE app_config ADD COLUMN custom_sponsor_title VARCHAR(140) DEFAULT ''"),
+            ("custom_sponsor_image_url", "ALTER TABLE app_config ADD COLUMN custom_sponsor_image_url TEXT DEFAULT ''"),
+            ("custom_sponsor_click_url", "ALTER TABLE app_config ADD COLUMN custom_sponsor_click_url VARCHAR(500) DEFAULT ''"),
+        ]
+        for col_name, ddl in migrations:
+            if col_name not in cols:
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(ddl))
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -447,6 +485,18 @@ def is_safe_http_url(raw_url: str) -> bool:
         return False
 
 
+def is_safe_sponsor_image_src(raw: str) -> bool:
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return True
+    if trimmed.startswith("data:image/"):
+        return bool(
+            re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$", trimmed, flags=re.I)
+            and len(trimmed) <= 1_400_000
+        )
+    return is_safe_http_url(trimmed) and len(trimmed) <= 1000
+
+
 def is_safe_public_https_url(raw_url: str) -> bool:
     try:
         parsed = urlparse(raw_url)
@@ -504,66 +554,442 @@ def compute_voucher_selling_price(provider_cost: float, actual_value: float, cfg
 # All-in-One Product Catalog Fallback (Quick Commerce + Fashion + Electronics)
 # ---------------------------------------------------------------------------
 ALL_IN_ONE_CATALOG = [
+    # Morning Essentials
     {
-        "keywords": ("milk", "amul", "toned", "dairy"),
+        "keywords": ("milk", "amul milk", "toned milk", "taaza", "doodh"),
         "category": "grocery",
         "title": "Amul Taaza Toned Milk · 500 ml Pouch",
-        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/19512a.jpg",
+        "image_query": "milk glass bottle dairy",
         "rates": {"Blinkit": 27.0, "Zepto": 28.0, "BigBasket": 27.5, "Flipkart Minutes": 26.5},
     },
     {
-        "keywords": ("atta", "aashirvaad", "flour", "wheat"),
+        "keywords": ("bread", "white bread", "brown bread", "harvest gold", "britannia bread"),
+        "category": "grocery",
+        "title": "Harvest Gold Fresh White Bread · 400 g Pack",
+        "image_query": "sliced white bread loaf",
+        "rates": {"Blinkit": 45.0, "Zepto": 43.0, "BigBasket": 44.0, "Flipkart Minutes": 42.0},
+    },
+    {
+        "keywords": ("eggs", "egg", "white eggs", "farm fresh eggs"),
+        "category": "grocery",
+        "title": "Farm Fresh White Eggs · 12 Pieces Tray",
+        "image_query": "Eggs as food",
+        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 88.0, "Flipkart Minutes": 86.0},
+    },
+    {
+        "keywords": ("butter", "amul butter", "salted butter"),
+        "category": "grocery",
+        "title": "Amul Pasteurised Salted Butter · 100 g Pack",
+        "image_query": "Butter dish",
+        "rates": {"Blinkit": 58.0, "Zepto": 57.0, "BigBasket": 58.0, "Flipkart Minutes": 56.0},
+    },
+    {
+        "keywords": ("tea", "coffee", "tea/coffee", "chai", "tata tea", "red label", "nescafe"),
+        "category": "grocery",
+        "title": "Tata Tea Gold Assam Leaf Tea · 250 g",
+        "image_query": "Masala chai",
+        "rates": {"Blinkit": 158.0, "Zepto": 152.0, "BigBasket": 149.0, "Flipkart Minutes": 147.0, "Amazon": 155.0},
+    },
+    {
+        "keywords": ("poha", "flattened rice", "thick poha"),
+        "category": "grocery",
+        "title": "Tata Sampann High Fibre Thick Poha · 500 g",
+        "image_query": "Poha Indian breakfast dish",
+        "rates": {"Blinkit": 54.0, "Zepto": 51.0, "BigBasket": 49.0, "Flipkart Minutes": 48.0, "Amazon": 55.0},
+    },
+    {
+        "keywords": ("fruits", "fruit", "shimla apple", "apples", "fresh fruits"),
+        "category": "grocery",
+        "title": "Fresh Shimla Royal Gala Apples · 1 kg Pack",
+        "image_query": "fresh red apples fruit",
+        "rates": {"Blinkit": 179.0, "Zepto": 168.0, "BigBasket": 164.0, "Flipkart Minutes": 169.0},
+    },
+    # Afternoon / Lunch & Kitchen Staples
+    {
+        "keywords": ("dal", "toor dal", "moong dal", "arhar dal", "lentils"),
+        "category": "grocery",
+        "title": "Tata Sampann Unpolished Toor Dal · 1 kg",
+        "image_query": "toor dal yellow lentils",
+        "rates": {"Blinkit": 184.0, "Zepto": 178.0, "BigBasket": 174.0, "Flipkart Minutes": 172.0, "Amazon": 189.0},
+    },
+    {
+        "keywords": ("basmati rice", "rice", "india gate", "daawat"),
+        "category": "grocery",
+        "title": "India Gate Classic Basmati Rice · 1 kg",
+        "image_query": "Basmati",
+        "rates": {"Blinkit": 168.0, "Zepto": 162.0, "BigBasket": 159.0, "Flipkart Minutes": 157.0, "Amazon": 165.0},
+    },
+    {
+        "keywords": ("atta", "aashirvaad", "wheat flour", "chakki"),
         "category": "grocery",
         "title": "Aashirvaad Shudh Chakki Whole Wheat Atta · 5 kg",
-        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/10491a.jpg",
+        "image_query": "Atta flour",
         "rates": {"Blinkit": 238.0, "Zepto": 232.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Amazon": 244.0},
     },
     {
-        "keywords": ("oil", "fortune", "sunflower", "mustard"),
+        "keywords": ("mustard oil", "sunflower oil", "fortune oil", "cooking oil"),
         "category": "grocery",
         "title": "Fortune Sunlite Refined Sunflower Oil · 1 L Pouch",
-        "image_url": "https://cdn.grofers.com/cdn-cgi/image/f=auto,fit=scale-down,q=85,metadata=none,w=480/app/images/products/sliding_image/52a.jpg",
+        "image_query": "Cooking oil",
         "rates": {"Blinkit": 138.0, "Zepto": 134.0, "BigBasket": 131.0, "Flipkart Minutes": 133.0, "Amazon": 139.0},
     },
     {
-        "keywords": ("t-shirt", "tshirt", "shirt", "polo", "men's t-shirt"),
+        "keywords": ("paneer", "malai paneer", "fresh paneer", "cottage cheese"),
+        "category": "grocery",
+        "title": "Amul Malai Fresh Paneer · 200 g Pack",
+        "image_query": "Paneer",
+        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 90.0, "Flipkart Minutes": 87.0},
+    },
+    {
+        "keywords": ("curd", "dahi", "yogurt", "amul masti"),
+        "category": "grocery",
+        "title": "Amul Masti Fresh Pouch Dahi Curd · 400 g",
+        "image_query": "Dahi curd",
+        "rates": {"Blinkit": 36.0, "Zepto": 35.0, "BigBasket": 35.0, "Flipkart Minutes": 34.0},
+    },
+    {
+        "keywords": ("cold drinks", "cold drink", "coca cola", "coke", "pepsi", "soft drink"),
+        "category": "grocery",
+        "title": "Coca-Cola Original Taste Soft Drink · 750 ml",
+        "image_query": "Coca-Cola",
+        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 41.0, "Flipkart Minutes": 39.0},
+    },
+    # Evening Cravings & Snacks
+    {
+        "keywords": ("snacks", "chips", "lays", "lay's", "potato chips"),
+        "category": "grocery",
+        "title": "Lay's India's Magic Masala Potato Chips · 90 g",
+        "image_query": "Potato chip",
+        "rates": {"Blinkit": 48.0, "Zepto": 45.0, "BigBasket": 46.0, "Flipkart Minutes": 44.0},
+    },
+    {
+        "keywords": ("biscuits", "biscuit", "butter biscuits", "cookies", "good day", "parle"),
+        "category": "grocery",
+        "title": "Britannia Good Day Cashew Butter Biscuits · 200 g",
+        "image_query": "Digestive biscuit",
+        "rates": {"Blinkit": 42.0, "Zepto": 39.0, "BigBasket": 40.0, "Flipkart Minutes": 38.0, "Amazon": 41.0},
+    },
+    {
+        "keywords": ("maggi", "noodles", "instant noodles", "yippee"),
+        "category": "grocery",
+        "title": "Maggi 2-Minute Masala Instant Noodles · Pack of 4",
+        "image_query": "Instant noodles",
+        "rates": {"Blinkit": 56.0, "Zepto": 54.0, "BigBasket": 55.0, "Flipkart Minutes": 52.0, "Amazon": 58.0},
+    },
+    {
+        "keywords": ("namkeen", "bhujia", "haldiram", "sev"),
+        "category": "grocery",
+        "title": "Haldiram's Classic Aloo Bhujia Namkeen · 400 g",
+        "image_query": "Bikaneri bhujia",
+        "rates": {"Blinkit": 108.0, "Zepto": 102.0, "BigBasket": 104.0, "Flipkart Minutes": 99.0, "Amazon": 110.0},
+    },
+    {
+        "keywords": ("samosa", "frozen samosa", "frozen snacks", "samosa/frozen snacks", "mccain", "french fries"),
+        "category": "grocery",
+        "title": "McCain Crispy Punjabi Samosa & Frozen Snacks · 360 g",
+        "image_query": "Samosa",
+        "rates": {"Blinkit": 145.0, "Zepto": 138.0, "BigBasket": 139.0, "Flipkart Minutes": 134.0},
+    },
+    # Dinner & Late Night Essentials
+    {
+        "keywords": ("ice cream", "vanilla ice cream", "kwality", "amul ice cream"),
+        "category": "grocery",
+        "title": "Amul Real Milk Classic Vanilla Ice Cream · 750 ml Tub",
+        "image_query": "Ice cream",
+        "rates": {"Blinkit": 165.0, "Zepto": 158.0, "BigBasket": 160.0, "Flipkart Minutes": 154.0},
+    },
+    {
+        "keywords": ("chocolates", "chocolate", "dairy milk", "dairy milk chocolates", "cadbury", "silk"),
+        "category": "grocery",
+        "title": "Cadbury Dairy Milk Silk Chocolate Bar · 150 g",
+        "image_query": "Chocolate bar",
+        "rates": {"Blinkit": 185.0, "Zepto": 176.0, "BigBasket": 179.0, "Flipkart Minutes": 172.0, "Amazon": 182.0},
+    },
+    {
+        "keywords": ("ready-to-eat", "ready to eat", "ready-to-eat meals", "mtr", "dal makhani", "instant meal"),
+        "category": "grocery",
+        "title": "MTR Ready-to-Eat Dal Makhani Meal · 300 g Pouch",
+        "image_query": "Dal makhani",
+        "rates": {"Blinkit": 125.0, "Zepto": 118.0, "BigBasket": 119.0, "Flipkart Minutes": 115.0, "Amazon": 122.0},
+    },
+    # Fashion & Electronics Staples
+    {
+        "keywords": ("t-shirt", "tshirt", "polo tee", "men's t-shirt"),
         "category": "fashion",
         "title": "Solid Cotton Slim Fit Polo Men's T-Shirt",
-        "image_url": "https://m.media-amazon.com/images/I/71-3h7n6d8L._SY741_.jpg",
+        "image_query": "t-shirt apparel",
         "rates": {"Myntra": 449.0, "Meesho": 299.0, "Amazon": 399.0, "Flipkart": 379.0},
     },
     {
-        "keywords": ("kurta", "ethnic", "dress", "saree"),
+        "keywords": ("kurta", "kurti"),
         "category": "fashion",
         "title": "Pure Cotton Straight Casual Kurta",
-        "image_url": "https://m.media-amazon.com/images/I/61w5sY6i6gL._SY741_.jpg",
+        "image_query": "indian kurta clothing",
         "rates": {"Myntra": 699.0, "Meesho": 429.0, "Amazon": 589.0, "Flipkart": 549.0},
     },
     {
-        "keywords": ("sneakers", "shoes", "footwear", "running"),
+        "keywords": ("sneakers", "running shoes"),
         "category": "fashion",
         "title": "Lightweight Mesh Cushion Running Sneakers",
-        "image_url": "https://m.media-amazon.com/images/I/71D9ImsvEtL._SY695_.jpg",
+        "image_query": "running sneakers shoes",
         "rates": {"Myntra": 1299.0, "Meesho": 749.0, "Amazon": 1099.0, "Flipkart": 999.0},
     },
     {
-        "keywords": ("earbuds", "tws", "bluetooth", "headphones", "phone", "charger"),
+        "keywords": ("earbuds", "tws", "bluetooth earbuds", "airpods"),
         "category": "electronics",
         "title": "ANC True Wireless Bluetooth 5.3 Earbuds (40H Playback)",
-        "image_url": "https://m.media-amazon.com/images/I/61SUj2aKoEL._SX679_.jpg",
+        "image_query": "wireless earbuds headphones",
         "rates": {"Amazon": 1199.0, "Flipkart": 1149.0, "Blinkit": 1299.0, "Zepto": 1249.0, "Meesho": 899.0},
     },
 ]
+
+TIME_SLOTS_CONFIG: dict[str, dict[str, Any]] = {
+    "morning": {
+        "label": "Morning Essentials ☀️",
+        "headline": "🔥 Trending Now for Morning · Best Deals Near You (Pincode {pincode})",
+        "subheadline": "Fresh breakfast essentials compared live across Zepto, Blinkit, Flipkart Minutes & BigBasket",
+        "default_query": "Amul Milk 500ml",
+        "chips": [
+            {"label": "Milk", "query": "Amul Milk 500ml", "category": "grocery"},
+            {"label": "Bread", "query": "White Bread 400g", "category": "grocery"},
+            {"label": "Eggs", "query": "Farm Fresh Eggs 12 pcs", "category": "grocery"},
+            {"label": "Butter", "query": "Amul Butter 100g", "category": "grocery"},
+            {"label": "Tea/Coffee", "query": "Tata Tea Gold 250g", "category": "grocery"},
+            {"label": "Poha", "query": "Thick Poha 500g", "category": "grocery"},
+            {"label": "Fruits", "query": "Fresh Fruits Shimla Apples", "category": "grocery"},
+        ],
+    },
+    "afternoon": {
+        "label": "Lunch & Kitchen Staples 🍛",
+        "headline": "🍛 Best Lunch Deals Near You (Pincode {pincode})",
+        "subheadline": "Top kitchen staples & midday essentials ranked cheapest-first across quick-commerce stores",
+        "default_query": "Toor Dal 1kg",
+        "chips": [
+            {"label": "Dal", "query": "Toor Dal 1kg", "category": "grocery"},
+            {"label": "Basmati Rice", "query": "Basmati Rice 1kg", "category": "grocery"},
+            {"label": "Atta", "query": "Aashirvaad Atta 5kg", "category": "grocery"},
+            {"label": "Cooking Oil", "query": "Fortune Cooking Oil 1L", "category": "grocery"},
+            {"label": "Paneer", "query": "Fresh Paneer 200g", "category": "grocery"},
+            {"label": "Curd", "query": "Amul Dahi Curd 400g", "category": "grocery"},
+            {"label": "Cold Drinks", "query": "Cold Drinks Coca Cola", "category": "grocery"},
+        ],
+    },
+    "evening": {
+        "label": "Evening Cravings ☕",
+        "headline": "🔥 Trending Now for Evening Snacks · Deals Near You (Pincode {pincode})",
+        "subheadline": "Chai-time snacks, instant noodles & crispy bites delivered in 10 minutes at the lowest price",
+        "default_query": "Maggi Noodles",
+        "chips": [
+            {"label": "Snacks", "query": "Potato Chips Snacks", "category": "grocery"},
+            {"label": "Biscuits", "query": "Butter Biscuits", "category": "grocery"},
+            {"label": "Maggi", "query": "Maggi Noodles", "category": "grocery"},
+            {"label": "Namkeen", "query": "Haldiram Namkeen Bhujia", "category": "grocery"},
+            {"label": "Tea", "query": "Tata Tea Gold 250g", "category": "grocery"},
+            {"label": "Samosa/Frozen Snacks", "query": "Frozen Samosa Snacks", "category": "grocery"},
+        ],
+    },
+    "night": {
+        "label": "Dinner & Late Night Essentials 🌙",
+        "headline": "🌙 Dinner & Late Night Deals Near You (Pincode {pincode})",
+        "subheadline": "Dinner staples, desserts & late-night cravings compared across 10-minute delivery stores",
+        "default_query": "Fresh Paneer 200g",
+        "chips": [
+            {"label": "Atta", "query": "Aashirvaad Atta 5kg", "category": "grocery"},
+            {"label": "Rice", "query": "Basmati Rice 1kg", "category": "grocery"},
+            {"label": "Dal", "query": "Toor Dal 1kg", "category": "grocery"},
+            {"label": "Paneer", "query": "Fresh Paneer 200g", "category": "grocery"},
+            {"label": "Ice Cream", "query": "Vanilla Ice Cream", "category": "grocery"},
+            {"label": "Chocolates", "query": "Dairy Milk Chocolates", "category": "grocery"},
+            {"label": "Ready-to-Eat Meals", "query": "Ready to Eat Dal Makhani", "category": "grocery"},
+        ],
+    },
+}
+
+
+def get_ist_time_context() -> tuple[str, str]:
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(ist_tz)
+    total_mins = now_ist.hour * 60 + now_ist.minute
+    if 300 <= total_mins < 690:
+        slot = "morning"
+    elif 690 <= total_mins < 990:
+        slot = "afternoon"
+    elif 990 <= total_mins < 1170:
+        slot = "evening"
+    else:
+        slot = "night"
+    h12 = 12 if (now_ist.hour % 12 == 0) else (now_ist.hour % 12)
+    ampm = "PM" if now_ist.hour >= 12 else "AM"
+    return slot, f"{h12}:{now_ist.minute:02d} {ampm} IST"
+
+DYNAMIC_IMAGE_CACHE: dict[str, str] = {}
+MAX_IMAGE_CACHE = 400
+
+
+def matches_whole_keyword(query_lower: str, keyword: str) -> bool:
+    return bool(re.search(rf"(?:^|\b|\s){re.escape(keyword)}(?:$|\b|\s)", query_lower))
+
+
+def find_best_catalog_match(query_lower: str) -> Optional[dict[str, Any]]:
+    best = None
+    best_score = 0
+    for entry in ALL_IN_ONE_CATALOG:
+        entry_score = 0
+        for kw in entry["keywords"]:
+            if matches_whole_keyword(query_lower, kw) and len(kw) > entry_score:
+                entry_score = len(kw)
+        if entry_score > best_score:
+            best_score = entry_score
+            best = entry
+    return best
+
+
+def simplify_image_query(raw_query: str) -> str:
+    cleaned = re.sub(r"\b\d+\s*(ml|l|ltr|kg|g|gm|gms|pcs|pack|inch|gb|tb|w|mah)\b", " ", raw_query, flags=re.I)
+    cleaned = re.sub(r"[^\w\s-]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+async def fetch_wikipedia_thumbnail(client: httpx.AsyncClient, search_term: str) -> str:
+    if not search_term:
+        return ""
+    try:
+        resp = await client.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": search_term,
+                "gsrlimit": "4",
+                "prop": "pageimages",
+                "piprop": "thumbnail",
+                "pithumbsize": "400",
+                "format": "json",
+            },
+            headers={"User-Agent": "JhatpatCompare/2.0 (https://jhatpatcompare.app)"},
+        )
+        if resp.status_code != 200:
+            return ""
+        pages = resp.json().get("query", {}).get("pages", {})
+        sorted_pages = sorted(pages.values(), key=lambda p: p.get("index", 99))
+        svg_fallback = ""
+        for p in sorted_pages:
+            src = str(p.get("thumbnail", {}).get("source") or "")
+            if not src or not is_safe_http_url(src):
+                continue
+            if ".svg" not in src.lower():
+                return src
+            if not svg_fallback:
+                svg_fallback = src
+        return svg_fallback
+    except Exception:
+        return ""
+
+
+async def fetch_wikimedia_commons_image(client: httpx.AsyncClient, search_term: str) -> str:
+    if not search_term:
+        return ""
+    try:
+        resp = await client.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": search_term,
+                "gsrlimit": "4",
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": "400",
+                "format": "json",
+            },
+            headers={"User-Agent": "JhatpatCompare/2.0 (https://jhatpatcompare.app)"},
+        )
+        if resp.status_code != 200:
+            return ""
+        pages = resp.json().get("query", {}).get("pages", {})
+        sorted_pages = sorted(pages.values(), key=lambda p: p.get("index", 99))
+        for p in sorted_pages:
+            infos = p.get("imageinfo") or []
+            if infos and isinstance(infos[0], dict):
+                src = str(infos[0].get("thumburl") or infos[0].get("url") or "")
+                if src and is_safe_http_url(src) and re.search(r"\.(jpe?g|png|webp)(\?|$)", src, flags=re.I):
+                    return src
+        return ""
+    except Exception:
+        return ""
+
+
+async def resolve_dynamic_product_image(query: str, category: str = "all") -> str:
+    clean = query.strip()
+    if not clean:
+        return ""
+    cache_key = f"{clean.lower()}::{category}"
+    if cache_key in DYNAMIC_IMAGE_CACHE:
+        return DYNAMIC_IMAGE_CACHE[cache_key]
+
+    resolved = ""
+    try:
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+            # 1. Pexels API (if PEXELS_API_KEY configured)
+            pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
+            if not resolved and pexels_key:
+                try:
+                    p_resp = await client.get(
+                        "https://api.pexels.com/v1/search",
+                        params={"query": clean, "per_page": "1"},
+                        headers={"Authorization": pexels_key},
+                    )
+                    if p_resp.status_code == 200:
+                        photos = p_resp.json().get("photos") or []
+                        cand = str((photos[0].get("src") or {}).get("medium") or "") if photos else ""
+                        if cand and is_safe_http_url(cand):
+                            resolved = cand
+                except Exception:
+                    pass
+
+            # 2. Optional Unsplash API
+            unsplash_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
+            if not resolved and unsplash_key:
+                try:
+                    u_resp = await client.get(
+                        "https://api.unsplash.com/search/photos",
+                        params={"query": clean, "per_page": "1", "orientation": "squarish"},
+                        headers={"Authorization": f"Client-ID {unsplash_key}"},
+                    )
+                    if u_resp.status_code == 200:
+                        items = u_resp.json().get("results") or []
+                        cand = str((items[0].get("urls") or {}).get("small") or "") if items else ""
+                        if cand and is_safe_http_url(cand):
+                            resolved = cand
+                except Exception:
+                    pass
+
+            # 3. Zero-key real dynamic photo resolver via Wikipedia & Wikimedia Commons
+            simplified = simplify_image_query(clean)
+            if not resolved:
+                resolved = await fetch_wikipedia_thumbnail(client, simplified or clean)
+            if not resolved and simplified and " " in simplified:
+                words = [w for w in simplified.split(" ") if len(w) >= 3]
+                tail = " ".join(words[-2:])
+                if tail and tail != simplified:
+                    resolved = await fetch_wikipedia_thumbnail(client, tail)
+            if not resolved:
+                resolved = await fetch_wikimedia_commons_image(client, simplified or clean)
+    except Exception:
+        resolved = ""
+
+    if len(DYNAMIC_IMAGE_CACHE) >= MAX_IMAGE_CACHE:
+        DYNAMIC_IMAGE_CACHE.pop(next(iter(DYNAMIC_IMAGE_CACHE)))
+    DYNAMIC_IMAGE_CACHE[cache_key] = resolved
+    return resolved
 
 
 def detect_query_category(query: str, requested_category: str) -> str:
     if requested_category in ("grocery", "fashion", "electronics"):
         return requested_category
-    q_low = query.lower()
-    for item in ALL_IN_ONE_CATALOG:
-        if any(kw in q_low for kw in item["keywords"]):
-            return item["category"]
-    return "all"
+    matched = find_best_catalog_match(query.lower())
+    return matched["category"] if matched else "all"
 
 
 def build_store_search_url(store: MarketplaceStore, query: str, pincode: str) -> str:
@@ -644,12 +1070,14 @@ async def fetch_rapidapi_items(
                     or ""
                 )
                 store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or "Live Store")[:60]
+                prod_title = str(item.get("product_title") or item.get("name") or query)[:140]
+                resolved_img = raw_img if is_safe_http_url(raw_img) else await resolve_dynamic_product_image(prod_title, category)
                 extracted.append(
                     {
                         "platform": store_name,
                         "category": category,
-                        "product_name": str(item.get("product_title") or item.get("name") or query)[:140],
-                        "image_url": raw_img if is_safe_http_url(raw_img) else "",
+                        "product_name": prod_title,
+                        "image_url": resolved_img,
                         "mrp": mrp,
                         "selling_price": selling,
                         "savings": round(max(0.0, mrp - selling), 2),
@@ -672,6 +1100,39 @@ def health_check():
     return {"status": "ok", "app": "JhatpatCompare", "repo": "akashtyagi534-tech/JhatpatCompare-APK"}
 
 
+DEFAULT_TEST_ADMOB_APP_ID = "ca-app-pub-3940256099942544~3347511713"
+DEFAULT_TEST_ADMOB_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
+DEFAULT_TEST_ADMOB_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
+
+
+@app.get("/api/ads/config")
+def get_ads_config():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        ads_enabled = True if cfg.ads_enabled is None else bool(cfg.ads_enabled)
+        app_id = (cfg.admob_app_id or "").strip() or DEFAULT_TEST_ADMOB_APP_ID
+        banner_id = (cfg.admob_banner_id or "").strip() or DEFAULT_TEST_ADMOB_BANNER_ID
+        interstitial_id = (cfg.admob_interstitial_id or "").strip() or DEFAULT_TEST_ADMOB_INTERSTITIAL_ID
+        return {
+            "ads_enabled": ads_enabled,
+            "admob_app_id": app_id,
+            "admob_banner_id": banner_id,
+            "admob_interstitial_id": interstitial_id,
+            "web_adsense_client_id": (cfg.web_adsense_client_id or "").strip(),
+            "web_adsense_slot_id": (cfg.web_adsense_slot_id or "").strip(),
+            "custom_sponsor_enabled": bool(cfg.custom_sponsor_enabled),
+            "custom_sponsor_title": (cfg.custom_sponsor_title or "").strip(),
+            "custom_sponsor_image_url": (cfg.custom_sponsor_image_url or "").strip(),
+            "custom_sponsor_click_url": (cfg.custom_sponsor_click_url or "").strip(),
+            "interstitial_search_interval": 3,
+            "show_ad_before_voucher": True,
+            "show_ad_before_share": bool(cfg.show_ad_before_share),
+        }
+    finally:
+        db.close()
+
+
 @app.get("/api/config")
 def get_app_config():
     db = SessionLocal()
@@ -680,7 +1141,10 @@ def get_app_config():
         stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
         return {
             "app_name": "JhatpatCompare",
-            "admob_interstitial_id": cfg.admob_interstitial_id,
+            "ads_enabled": True if cfg.ads_enabled is None else bool(cfg.ads_enabled),
+            "admob_app_id": (cfg.admob_app_id or "").strip() or DEFAULT_TEST_ADMOB_APP_ID,
+            "admob_banner_id": (cfg.admob_banner_id or "").strip() or DEFAULT_TEST_ADMOB_BANNER_ID,
+            "admob_interstitial_id": (cfg.admob_interstitial_id or "").strip() or DEFAULT_TEST_ADMOB_INTERSTITIAL_ID,
             "show_ad_before_share": cfg.show_ad_before_share,
             "reward_per_ad_share": cfg.reward_per_ad_share,
             "referral_bonus": cfg.referral_bonus,
@@ -704,14 +1168,95 @@ def get_app_config():
         db.close()
 
 
+@app.get("/api/trending-feed")
+async def get_trending_feed(
+    pincode: str = "482001",
+    slot: str = "auto",
+):
+    clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
+    detected_slot, ist_time = get_ist_time_context()
+    clean_slot = slot.strip().lower()
+    active_slot = clean_slot if clean_slot in TIME_SLOTS_CONFIG else detected_slot
+    slot_cfg = TIME_SLOTS_CONFIG[active_slot]
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
+
+        async def build_item(chip: dict[str, str]) -> dict[str, Any]:
+            q_low = chip["query"].lower()
+            matched = find_best_catalog_match(q_low)
+            img_url = await resolve_dynamic_product_image(
+                matched["image_query"] if matched else chip["query"],
+                matched["category"] if matched else chip["category"],
+            )
+            cheapest_platform = "Blinkit"
+            cheapest_price = 0.0
+            cheapest_mrp = 0.0
+            cheapest_eta = "10 mins"
+            cheapest_color = "#059669"
+            stores_count = 0
+
+            for store in stores:
+                if matched and store.name not in matched["rates"]:
+                    continue
+                base_rate = matched["rates"][store.name] if matched else 59.0
+                mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
+                stores_count += 1
+                if cheapest_price == 0.0 or selling < cheapest_price:
+                    cheapest_price = selling
+                    cheapest_mrp = mrp
+                    cheapest_platform = store.name
+                    cheapest_eta = store.eta_label
+                    cheapest_color = store.brand_color
+
+            if stores_count == 0:
+                fallback_base = min(matched["rates"].values()) if matched else 59.0
+                cheapest_mrp, cheapest_price = apply_price_markup(fallback_base, cfg, 0.0)
+                stores_count = 1
+
+            return {
+                "label": chip["label"],
+                "query": chip["query"],
+                "product_name": matched["title"] if matched else chip["query"],
+                "category": matched["category"] if matched else chip["category"],
+                "image_url": img_url,
+                "cheapest_platform": cheapest_platform,
+                "cheapest_price": cheapest_price,
+                "mrp": cheapest_mrp,
+                "savings": round(max(0.0, cheapest_mrp - cheapest_price), 2),
+                "delivery_time": cheapest_eta,
+                "brand_color": cheapest_color,
+                "stores_count": stores_count,
+            }
+
+        items = await asyncio.gather(*(build_item(c) for c in slot_cfg["chips"]))
+        return {
+            "slot": active_slot,
+            "detected_slot": detected_slot,
+            "label": slot_cfg["label"],
+            "headline": slot_cfg["headline"].replace("{pincode}", clean_pin),
+            "subheadline": slot_cfg["subheadline"],
+            "ist_time": ist_time,
+            "pincode": clean_pin,
+            "default_query": slot_cfg["default_query"],
+            "chips": slot_cfg["chips"],
+            "items": list(items),
+        }
+    finally:
+        db.close()
+
+
 @app.get("/api/compare")
 @app.get("/api/search")
 async def compare_products(
-    q: str = "Amul Milk 500ml",
+    q: str = "",
     pincode: str = "482001",
     category: str = "all",
 ):
-    clean_q = q.strip()[:120] or "Amul Milk 500ml"
+    current_slot, _ = get_ist_time_context()
+    clean_q = q.strip()[:120] or TIME_SLOTS_CONFIG[current_slot]["default_query"]
     clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
     clean_cat = category.strip().lower() if category.strip().lower() in ("all", "grocery", "fashion", "electronics") else "all"
 
@@ -773,12 +1318,18 @@ async def compare_products(
                                     mrp, selling = apply_price_markup(price, cfg)
                                     raw_url = str(item.get("url", ""))
                                     raw_img = str(item.get("image_url", ""))
+                                    feed_cat = str(item.get("category", "grocery"))
+                                    resolved_feed_img = (
+                                        raw_img
+                                        if is_safe_http_url(raw_img)
+                                        else await resolve_dynamic_product_image(name or clean_q, feed_cat)
+                                    )
                                     results.append(
                                         {
                                             "platform": str(item.get("platform", "Partner Store"))[:60],
-                                            "category": str(item.get("category", "grocery")),
+                                            "category": feed_cat,
                                             "product_name": name[:140],
-                                            "image_url": raw_img if is_safe_http_url(raw_img) else "",
+                                            "image_url": resolved_feed_img,
                                             "mrp": mrp,
                                             "selling_price": selling,
                                             "savings": round(max(0.0, mrp - selling), 2),
@@ -792,11 +1343,12 @@ async def compare_products(
                 pass
 
         # 4. Active Marketplace Listings + Guaranteed Cuelinks Affiliate Wrapping
-        matched_seed = next(
-            (item for item in ALL_IN_ONE_CATALOG if any(kw in clean_q.lower() for kw in item["keywords"])),
-            None,
-        )
+        matched_seed = find_best_catalog_match(clean_q.lower())
         inferred_cat = detect_query_category(clean_q, clean_cat)
+        dynamic_img_for_query = await resolve_dynamic_product_image(
+            matched_seed["image_query"] if matched_seed else clean_q,
+            matched_seed["category"] if matched_seed else inferred_cat,
+        )
 
         for store in stores:
             # When category == "all", match stores relevant to inferred product type if matched_seed exists
@@ -806,7 +1358,7 @@ async def compare_products(
             if matched_seed and store.name in matched_seed["rates"]:
                 base_rate = matched_seed["rates"][store.name]
                 prod_title = matched_seed["title"]
-                prod_img = matched_seed["image_url"]
+                prod_img = dynamic_img_for_query
                 prod_cat = matched_seed["category"]
             else:
                 seed_hash = sum(ord(ch) for ch in f"{clean_q.lower()}:{store.name}:{clean_pin[:3]}")
@@ -822,13 +1374,7 @@ async def compare_products(
                 }
                 base_rate = max(10.0, anchor_map.get(store.name, 199.0) + ((seed_hash % 25) - 10))
                 prod_title = f"{clean_q.title()} — {store.name} Best Match"
-                prod_img = (
-                    ALL_IN_ONE_CATALOG[3]["image_url"]
-                    if store.category == "fashion"
-                    else ALL_IN_ONE_CATALOG[6]["image_url"]
-                    if store.category == "electronics"
-                    else ALL_IN_ONE_CATALOG[0]["image_url"]
-                )
+                prod_img = dynamic_img_for_query
                 prod_cat = store.category
 
             mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
@@ -1789,7 +2335,16 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "voucher_commission_type": cfg.voucher_commission_type,
                 "voucher_commission_value": cfg.voucher_commission_value,
                 "cheapest_voucher_routing": cfg.cheapest_voucher_routing,
+                "ads_enabled": True if cfg.ads_enabled is None else bool(cfg.ads_enabled),
+                "admob_app_id": cfg.admob_app_id or "",
+                "admob_banner_id": cfg.admob_banner_id or "",
                 "admob_interstitial_id": cfg.admob_interstitial_id or "",
+                "web_adsense_client_id": cfg.web_adsense_client_id or "",
+                "web_adsense_slot_id": cfg.web_adsense_slot_id or "",
+                "custom_sponsor_enabled": bool(cfg.custom_sponsor_enabled),
+                "custom_sponsor_title": cfg.custom_sponsor_title or "",
+                "custom_sponsor_image_url": cfg.custom_sponsor_image_url or "",
+                "custom_sponsor_click_url": cfg.custom_sponsor_click_url or "",
                 "show_ad_before_share": cfg.show_ad_before_share,
                 "reward_per_ad_share": cfg.reward_per_ad_share,
                 "referral_bonus": cfg.referral_bonus,
@@ -2002,6 +2557,37 @@ async def api_save_referrals(request: Request, _admin: str = Depends(verify_admi
         )
         db.commit()
         return {"status": "ok", "message": "AdMob & referral payout rules saved."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/settings/ads")
+async def api_save_ads_settings(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    sponsor_img = str(body.get("custom_sponsor_image_url") or "").strip()
+    sponsor_click = str(body.get("custom_sponsor_click_url") or "").strip()[:500]
+    if sponsor_img and not is_safe_sponsor_image_src(sponsor_img):
+        raise HTTPException(status_code=400, detail="Custom sponsor banner image must be a valid HTTPS URL or PNG/JPG/WebP upload under 1MB.")
+    if sponsor_click and not is_safe_http_url(sponsor_click):
+        raise HTTPException(status_code=400, detail="Custom sponsor click URL must start with http:// or https://.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.ads_enabled = bool(body.get("ads_enabled", True))
+        cfg.admob_app_id = str(body.get("admob_app_id") or "").strip()[:120]
+        cfg.admob_banner_id = str(body.get("admob_banner_id") or "").strip()[:120]
+        cfg.admob_interstitial_id = str(body.get("admob_interstitial_id") or "").strip()[:120]
+        cfg.web_adsense_client_id = str(body.get("web_adsense_client_id") or "").strip()[:120]
+        cfg.web_adsense_slot_id = str(body.get("web_adsense_slot_id") or "").strip()[:120]
+        cfg.custom_sponsor_enabled = bool(body.get("custom_sponsor_enabled", False))
+        cfg.custom_sponsor_title = str(body.get("custom_sponsor_title") or "").strip()[:140]
+        cfg.custom_sponsor_image_url = sponsor_img
+        cfg.custom_sponsor_click_url = sponsor_click
+        if "show_ad_before_share" in body:
+            cfg.show_ad_before_share = bool(body.get("show_ad_before_share"))
+        db.commit()
+        return {"status": "ok", "message": "AdMob & Web Ad settings saved live."}
     finally:
         db.close()
 

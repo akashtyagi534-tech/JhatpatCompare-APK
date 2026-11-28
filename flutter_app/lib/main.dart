@@ -21,6 +21,8 @@ const String kBaseUrl = String.fromEnvironment(
   defaultValue: 'https://jhatpatcompare-apk-production.up.railway.app',
 );
 
+const String kDefaultTestBannerAdUnitId =
+    'ca-app-pub-3940256099942544/6300978111';
 const String kDefaultTestInterstitialAdUnitId =
     'ca-app-pub-3940256099942544/1033173712';
 
@@ -74,9 +76,18 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   int _selectedIndex = 0;
   String _deviceId = '';
   Map<String, dynamic> _appConfig = {};
+  Map<String, dynamic> _adsConfig = {
+    'ads_enabled': true,
+    'admob_banner_id': kDefaultTestBannerAdUnitId,
+    'admob_interstitial_id': kDefaultTestInterstitialAdUnitId,
+    'interstitial_search_interval': 3,
+    'show_ad_before_voucher': true,
+    'show_ad_before_share': true,
+  };
   Map<String, dynamic> _walletData = {};
   InterstitialAd? _interstitialAd;
   bool _isLoadingAd = false;
+  int _searchCount = 0;
 
   @override
   void initState() {
@@ -100,7 +111,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (!mounted) return;
     setState(() => _deviceId = savedId!);
 
-    await _refreshAppConfig();
+    await Future.wait([
+      _refreshAppConfig(),
+      _refreshAdsConfig(),
+    ]);
     _loadInterstitialAd();
     await _refreshWallet();
   }
@@ -114,6 +128,26 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         setState(() {
           _appConfig = jsonDecode(res.body) as Map<String, dynamic>;
         });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _refreshAdsConfig() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$kBaseUrl/api/ads/config'))
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        setState(() {
+          _adsConfig = decoded;
+        });
+        if (decoded['ads_enabled'] != true) {
+          _interstitialAd?.dispose();
+          _interstitialAd = null;
+        } else {
+          _loadInterstitialAd();
+        }
       }
     } catch (_) {}
   }
@@ -140,10 +174,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     return null;
   }
 
+  bool get _adsEnabled => (_adsConfig['ads_enabled'] ?? true) == true;
+
   void _loadInterstitialAd() {
-    if (_isLoadingAd) return;
+    if (!_adsEnabled || _isLoadingAd) return;
     _isLoadingAd = true;
-    final configured = (_appConfig['admob_interstitial_id'] ?? '').toString().trim();
+    final configured = (_adsConfig['admob_interstitial_id'] ?? _appConfig['admob_interstitial_id'] ?? '')
+        .toString()
+        .trim();
     final adUnitId = configured.isNotEmpty ? configured : kDefaultTestInterstitialAdUnitId;
 
     try {
@@ -165,6 +203,54 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     } catch (_) {
       _isLoadingAd = false;
       _interstitialAd = null;
+    }
+  }
+
+  void _maybeShowInterstitial({VoidCallback? onComplete}) {
+    if (!_adsEnabled) {
+      onComplete?.call();
+      return;
+    }
+    if (_interstitialAd != null) {
+      final ad = _interstitialAd!;
+      _interstitialAd = null;
+      ad.fullScreenContentCallback = FullScreenContentCallback(
+        onAdDismissedFullScreenContent: (InterstitialAd dismissed) {
+          dismissed.dispose();
+          _loadInterstitialAd();
+          onComplete?.call();
+        },
+        onAdFailedToShowFullScreenContent: (InterstitialAd failed, AdError _) {
+          failed.dispose();
+          _loadInterstitialAd();
+          onComplete?.call();
+        },
+      );
+      ad.show();
+    } else {
+      _loadInterstitialAd();
+      onComplete?.call();
+    }
+  }
+
+  void _handleProductSearchCompleted() {
+    if (!_adsEnabled) return;
+    _searchCount += 1;
+    final interval = ((_adsConfig['interstitial_search_interval'] ?? 3) as num).toInt();
+    final safeInterval = interval > 0 ? interval : 3;
+    if (_searchCount % safeInterval == 0) {
+      _maybeShowInterstitial();
+    } else if (_interstitialAd == null) {
+      _loadInterstitialAd();
+    }
+  }
+
+  void _handleBeforeVoucherOpen(VoidCallback proceed) {
+    final showBeforeVoucher = (_adsConfig['show_ad_before_voucher'] ?? true) == true;
+    if (_adsEnabled && showBeforeVoucher) {
+      _maybeShowInterstitial(onComplete: proceed);
+    } else {
+      proceed();
     }
   }
 
@@ -194,25 +280,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   }
 
   void _triggerShareWithInterstitialAd() {
-    final showAd = (_appConfig['show_ad_before_share'] ?? true) == true;
-    if (showAd && _interstitialAd != null) {
-      final ad = _interstitialAd!;
-      _interstitialAd = null;
-      ad.fullScreenContentCallback = FullScreenContentCallback(
-        onAdDismissedFullScreenContent: (InterstitialAd dismissed) {
-          dismissed.dispose();
-          _loadInterstitialAd();
-          _creditAdShareAndOpenSheet();
-        },
-        onAdFailedToShowFullScreenContent: (InterstitialAd failed, AdError _) {
-          failed.dispose();
-          _loadInterstitialAd();
-          _creditAdShareAndOpenSheet();
-        },
-      );
-      ad.show();
+    final showAd = _adsEnabled &&
+        ((_adsConfig['show_ad_before_share'] ?? _appConfig['show_ad_before_share'] ?? true) == true);
+    if (showAd) {
+      _maybeShowInterstitial(onComplete: () => _creditAdShareAndOpenSheet());
     } else {
-      if (showAd) _loadInterstitialAd();
       _creditAdShareAndOpenSheet();
     }
   }
@@ -221,9 +293,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   Widget build(BuildContext context) {
     final pages = [
       CompareHomeTab(
+        adsConfig: _adsConfig,
+        onSearchCompleted: _handleProductSearchCompleted,
         onOpenAdmin: () => setState(() => _selectedIndex = 3),
       ),
-      const VoucherStoreTab(),
+      VoucherStoreTab(
+        onBeforeVoucherOpen: _handleBeforeVoucherOpen,
+      ),
       ReferralWalletTab(
         deviceId: _deviceId,
         appConfig: _appConfig,
@@ -233,8 +309,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       ),
       AdminPanelTab(
         onConfigUpdated: () async {
-          await _refreshAppConfig();
-          await _refreshWallet();
+          await Future.wait([
+            _refreshAppConfig(),
+            _refreshAdsConfig(),
+            _refreshWallet(),
+          ]);
         },
       ),
     ];
@@ -365,23 +444,40 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 // TAB 1: ALL-IN-ONE ZERO-LOGIN COMPARE HOME
 // ---------------------------------------------------------------------------
 class CompareHomeTab extends StatefulWidget {
+  final Map<String, dynamic> adsConfig;
+  final VoidCallback onSearchCompleted;
   final VoidCallback onOpenAdmin;
 
-  const CompareHomeTab({super.key, required this.onOpenAdmin});
+  const CompareHomeTab({
+    super.key,
+    required this.adsConfig,
+    required this.onSearchCompleted,
+    required this.onOpenAdmin,
+  });
 
   @override
   State<CompareHomeTab> createState() => _CompareHomeTabState();
 }
 
 class _CompareHomeTabState extends State<CompareHomeTab> {
-  final TextEditingController _searchCtrl = TextEditingController(text: 'Amul Milk 500ml');
+  final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _pinCtrl = TextEditingController(text: '482001');
+
+  String _activeSlot = 'morning';
+  String _istTimeLabel = '';
+  String _feedHeadline = '';
+  String _feedSlotLabel = '';
+  List<dynamic> _trendingItems = [];
+  bool _trendingLoading = true;
 
   String _selectedCategory = 'all';
   bool _loading = true;
   bool _locating = false;
   String? _error;
   List<dynamic> _results = [];
+  BannerAd? _bannerAd;
+  bool _bannerLoaded = false;
+  String _loadedBannerUnitId = '';
 
   static const List<Map<String, String>> _categories = [
     {'id': 'all', 'label': 'All'},
@@ -390,24 +486,180 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     {'id': 'electronics', 'label': 'Electronics & Home'},
   ];
 
-  static const List<Map<String, String>> _quickChips = [
-    {'label': 'Milk', 'query': 'Amul Milk 500ml', 'cat': 'grocery'},
-    {'label': 'Atta', 'query': 'Aashirvaad Atta 5kg', 'cat': 'grocery'},
-    {'label': 'Oil', 'query': 'Fortune Oil 1L', 'cat': 'grocery'},
-    {'label': "Men's T-Shirt", 'query': "Men's T-Shirt", 'cat': 'fashion'},
-    {'label': 'Kurta', 'query': 'Cotton Kurta', 'cat': 'fashion'},
-    {'label': 'Sneakers', 'query': 'Running Sneakers', 'cat': 'fashion'},
-    {'label': 'Earbuds', 'query': 'Wireless Earbuds', 'cat': 'electronics'},
-  ];
+  static const Map<String, Map<String, dynamic>> _timeSlots = {
+    'morning': {
+      'short': 'Morning ☀️',
+      'label': 'Morning Essentials ☀️',
+      'headline': '🔥 Trending Now for Morning · Deals Near You',
+      'defaultQuery': 'Amul Milk 500ml',
+      'chips': [
+        {'label': 'Milk', 'query': 'Amul Milk 500ml', 'cat': 'grocery'},
+        {'label': 'Bread', 'query': 'White Bread 400g', 'cat': 'grocery'},
+        {'label': 'Eggs', 'query': 'Farm Fresh Eggs 12 pcs', 'cat': 'grocery'},
+        {'label': 'Butter', 'query': 'Amul Butter 100g', 'cat': 'grocery'},
+        {'label': 'Tea/Coffee', 'query': 'Tata Tea Gold 250g', 'cat': 'grocery'},
+        {'label': 'Poha', 'query': 'Thick Poha 500g', 'cat': 'grocery'},
+        {'label': 'Fruits', 'query': 'Fresh Fruits Shimla Apples', 'cat': 'grocery'},
+      ],
+    },
+    'afternoon': {
+      'short': 'Lunch 🍛',
+      'label': 'Lunch & Kitchen Staples 🍛',
+      'headline': '🍛 Best Lunch Deals Near You',
+      'defaultQuery': 'Toor Dal 1kg',
+      'chips': [
+        {'label': 'Dal', 'query': 'Toor Dal 1kg', 'cat': 'grocery'},
+        {'label': 'Basmati Rice', 'query': 'Basmati Rice 1kg', 'cat': 'grocery'},
+        {'label': 'Atta', 'query': 'Aashirvaad Atta 5kg', 'cat': 'grocery'},
+        {'label': 'Cooking Oil', 'query': 'Fortune Cooking Oil 1L', 'cat': 'grocery'},
+        {'label': 'Paneer', 'query': 'Fresh Paneer 200g', 'cat': 'grocery'},
+        {'label': 'Curd', 'query': 'Amul Dahi Curd 400g', 'cat': 'grocery'},
+        {'label': 'Cold Drinks', 'query': 'Cold Drinks Coca Cola', 'cat': 'grocery'},
+      ],
+    },
+    'evening': {
+      'short': 'Evening ☕',
+      'label': 'Evening Cravings ☕',
+      'headline': '🔥 Trending Now for Evening Snacks',
+      'defaultQuery': 'Maggi Noodles',
+      'chips': [
+        {'label': 'Snacks', 'query': 'Potato Chips Snacks', 'cat': 'grocery'},
+        {'label': 'Biscuits', 'query': 'Butter Biscuits', 'cat': 'grocery'},
+        {'label': 'Maggi', 'query': 'Maggi Noodles', 'cat': 'grocery'},
+        {'label': 'Namkeen', 'query': 'Haldiram Namkeen Bhujia', 'cat': 'grocery'},
+        {'label': 'Tea', 'query': 'Tata Tea Gold 250g', 'cat': 'grocery'},
+        {'label': 'Samosa/Frozen', 'query': 'Frozen Samosa Snacks', 'cat': 'grocery'},
+      ],
+    },
+    'night': {
+      'short': 'Dinner 🌙',
+      'label': 'Dinner & Late Night Essentials 🌙',
+      'headline': '🌙 Dinner & Late Night Deals Near You',
+      'defaultQuery': 'Fresh Paneer 200g',
+      'chips': [
+        {'label': 'Atta', 'query': 'Aashirvaad Atta 5kg', 'cat': 'grocery'},
+        {'label': 'Rice', 'query': 'Basmati Rice 1kg', 'cat': 'grocery'},
+        {'label': 'Dal', 'query': 'Toor Dal 1kg', 'cat': 'grocery'},
+        {'label': 'Paneer', 'query': 'Fresh Paneer 200g', 'cat': 'grocery'},
+        {'label': 'Ice Cream', 'query': 'Vanilla Ice Cream', 'cat': 'grocery'},
+        {'label': 'Chocolates', 'query': 'Dairy Milk Chocolates', 'cat': 'grocery'},
+        {'label': 'Ready-to-Eat', 'query': 'Ready to Eat Dal Makhani', 'cat': 'grocery'},
+      ],
+    },
+  };
+
+  static const List<String> _slotOrder = ['morning', 'afternoon', 'evening', 'night'];
+
+  String _detectIstSlot() {
+    final ist = DateTime.now().toUtc().add(const Duration(hours: 5, minutes: 30));
+    final mins = ist.hour * 60 + ist.minute;
+    if (mins >= 300 && mins < 690) return 'morning';
+    if (mins >= 690 && mins < 990) return 'afternoon';
+    if (mins >= 990 && mins < 1170) return 'evening';
+    return 'night';
+  }
+
+  String _formatCurrentIst() {
+    final ist = DateTime.now().toUtc().add(const Duration(hours: 5, minutes: 30));
+    final h12 = ist.hour % 12 == 0 ? 12 : ist.hour % 12;
+    final ampm = ist.hour >= 12 ? 'PM' : 'AM';
+    final mm = ist.minute.toString().padLeft(2, '0');
+    return '$h12:$mm $ampm IST';
+  }
+
+  List<Map<String, String>> get _activeQuickChips {
+    final slotCfg = _timeSlots[_activeSlot] ?? _timeSlots['morning']!;
+    final raw = slotCfg['chips'] as List<dynamic>;
+    return raw.map((e) => Map<String, String>.from(e as Map)).toList();
+  }
 
   @override
   void initState() {
     super.initState();
+    _activeSlot = _detectIstSlot();
+    _istTimeLabel = _formatCurrentIst();
+    final slotCfg = _timeSlots[_activeSlot]!;
+    _feedSlotLabel = slotCfg['label'].toString();
+    _feedHeadline = '${slotCfg['headline']} (Pincode 482001)';
+    _searchCtrl.text = slotCfg['defaultQuery'].toString();
+    _syncBannerAd();
     _loadSavedPincodeAndCompare();
   }
 
   @override
+  void didUpdateWidget(covariant CompareHomeTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldEnabled = (oldWidget.adsConfig['ads_enabled'] ?? true) == true;
+    final newEnabled = (widget.adsConfig['ads_enabled'] ?? true) == true;
+    final oldBanner = (oldWidget.adsConfig['admob_banner_id'] ?? '').toString().trim();
+    final newBanner = (widget.adsConfig['admob_banner_id'] ?? '').toString().trim();
+    if (oldEnabled != newEnabled || oldBanner != newBanner) {
+      _syncBannerAd();
+    }
+  }
+
+  void _syncBannerAd() {
+    final enabled = (widget.adsConfig['ads_enabled'] ?? true) == true;
+    if (!enabled) {
+      _bannerAd?.dispose();
+      _bannerAd = null;
+      _loadedBannerUnitId = '';
+      if (mounted && _bannerLoaded) {
+        setState(() => _bannerLoaded = false);
+      }
+      return;
+    }
+
+    final configured = (widget.adsConfig['admob_banner_id'] ?? '').toString().trim();
+    final unitId = configured.isNotEmpty ? configured : kDefaultTestBannerAdUnitId;
+    if (_bannerAd != null && _loadedBannerUnitId == unitId) {
+      return;
+    }
+
+    _bannerAd?.dispose();
+    _bannerAd = null;
+    _loadedBannerUnitId = unitId;
+    if (mounted && _bannerLoaded) {
+      setState(() => _bannerLoaded = false);
+    }
+
+    try {
+      final ad = BannerAd(
+        adUnitId: unitId,
+        size: AdSize.banner,
+        request: const AdRequest(),
+        listener: BannerAdListener(
+          onAdLoaded: (Ad loadedAd) {
+            if (!mounted) {
+              loadedAd.dispose();
+              return;
+            }
+            setState(() {
+              _bannerAd = loadedAd as BannerAd;
+              _bannerLoaded = true;
+            });
+          },
+          onAdFailedToLoad: (Ad failedAd, LoadAdError _) {
+            failedAd.dispose();
+            if (mounted) {
+              setState(() {
+                _bannerAd = null;
+                _bannerLoaded = false;
+              });
+            }
+          },
+        ),
+      );
+      ad.load();
+    } catch (_) {
+      _bannerAd = null;
+      _bannerLoaded = false;
+    }
+  }
+
+  @override
   void dispose() {
+    _bannerAd?.dispose();
     _searchCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
@@ -419,7 +671,42 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
       _pinCtrl.text = savedPin;
     }
-    await _runCompare();
+    await Future.wait([
+      _fetchTrendingFeed(slot: 'auto'),
+      _runCompare(countForAd: false),
+    ]);
+  }
+
+  Future<void> _fetchTrendingFeed({String slot = 'auto'}) async {
+    final pin = RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
+    if (mounted) setState(() => _trendingLoading = true);
+    try {
+      final uri = Uri.parse('$kBaseUrl/api/trending-feed').replace(
+        queryParameters: {'pincode': pin, 'slot': slot},
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        setState(() {
+          _activeSlot = (decoded['slot'] ?? _activeSlot).toString();
+          _feedSlotLabel = (decoded['label'] ?? _feedSlotLabel).toString();
+          _feedHeadline = (decoded['headline'] ?? _feedHeadline).toString();
+          _istTimeLabel = (decoded['ist_time'] ?? _formatCurrentIst()).toString();
+          _trendingItems = (decoded['items'] as List<dynamic>? ?? []);
+        });
+      }
+    } catch (_) {
+      // Retain local IST slot fallback seamlessly
+      if (mounted) {
+        final slotCfg = _timeSlots[_activeSlot] ?? _timeSlots['morning']!;
+        setState(() {
+          _feedSlotLabel = slotCfg['label'].toString();
+          _feedHeadline = '${slotCfg['headline']} (Pincode $pin)';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _trendingLoading = false);
+    }
   }
 
   Future<void> _detectGpsPincode() async {
@@ -462,7 +749,10 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
             SnackBar(content: Text('Auto-detected pincode: $pin')),
           );
         }
-        await _runCompare();
+        await Future.wait([
+          _fetchTrendingFeed(slot: _activeSlot),
+          _runCompare(),
+        ]);
       }
     } catch (_) {
       if (mounted) {
@@ -475,12 +765,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     }
   }
 
-  Future<void> _runCompare() async {
+  Future<void> _runCompare({bool countForAd = true}) async {
     final pin = _pinCtrl.text.trim();
     if (RegExp(r'^\d{6}$').hasMatch(pin)) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('jhatpat_pincode', pin);
     }
+
+    final slotCfg = _timeSlots[_activeSlot] ?? _timeSlots['morning']!;
+    final fallbackQuery = slotCfg['defaultQuery'].toString();
 
     setState(() {
       _loading = true;
@@ -490,7 +783,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     try {
       final uri = Uri.parse('$kBaseUrl/api/compare').replace(
         queryParameters: {
-          'q': _searchCtrl.text.trim().isEmpty ? 'Amul Milk 500ml' : _searchCtrl.text.trim(),
+          'q': _searchCtrl.text.trim().isEmpty ? fallbackQuery : _searchCtrl.text.trim(),
           'pincode': RegExp(r'^\d{6}$').hasMatch(pin) ? pin : '482001',
           'category': _selectedCategory,
         },
@@ -499,6 +792,9 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() => _results = (decoded['results'] as List<dynamic>? ?? []));
+        if (countForAd) {
+          widget.onSearchCompleted();
+        }
       } else {
         setState(() => _error = 'Server returned ${res.statusCode}. Check Railway URL.');
       }
@@ -523,36 +819,51 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     );
   }
 
-  Widget _buildProductThumb(String imageUrl, Color brandColor, double size) {
+  IconData _categoryIcon(String category) {
+    switch (category.toLowerCase()) {
+      case 'fashion':
+        return Icons.checkroom_outlined;
+      case 'electronics':
+        return Icons.devices_outlined;
+      case 'grocery':
+        return Icons.local_grocery_store_outlined;
+      default:
+        return Icons.shopping_bag_outlined;
+    }
+  }
+
+  Widget _buildProductThumb(String imageUrl, Color brandColor, double size, {String category = ''}) {
+    final fallbackIcon = _categoryIcon(category);
     if (imageUrl.isEmpty) {
       return Container(
         width: size,
         height: size,
+        padding: const EdgeInsets.all(6),
         decoration: BoxDecoration(
-          color: brandColor.withValues(alpha: 0.14),
+          color: Colors.white,
           borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
         ),
-        child: Icon(Icons.shopping_bag_outlined, color: brandColor, size: size * 0.45),
+        child: Icon(fallbackIcon, color: brandColor, size: size * 0.45),
       );
     }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
+    return Container(
+      width: size,
+      height: size,
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
       child: CachedNetworkImage(
         imageUrl: imageUrl,
-        width: size,
-        height: size,
-        fit: BoxFit.cover,
-        placeholder: (_, __) => Container(
-          width: size,
-          height: size,
-          color: const Color(0xFFF1F5F9),
-          child: const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+        fit: BoxFit.contain,
+        placeholder: (_, __) => const Center(
+          child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
         ),
-        errorWidget: (_, __, ___) => Container(
-          width: size,
-          height: size,
-          color: brandColor.withValues(alpha: 0.14),
-          child: Icon(Icons.storefront_outlined, color: brandColor, size: size * 0.45),
+        errorWidget: (_, __, ___) => Center(
+          child: Icon(fallbackIcon, color: brandColor, size: size * 0.45),
         ),
       ),
     );
@@ -563,30 +874,48 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     final Map<String, dynamic>? cheapest =
         _results.isNotEmpty ? (_results.first as Map<String, dynamic>) : null;
     final List<dynamic> otherDeals = _results.length > 1 ? _results.sublist(1) : [];
+    final String activePin =
+        RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
+    final List<Map<String, String>> chips = _activeQuickChips;
 
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
+        titleSpacing: 12,
         title: Row(
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.asset('assets/logo.png', width: 32, height: 32, fit: BoxFit.cover),
+            Container(
+              width: 36,
+              height: 36,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Image.asset('assets/logo.png', fit: BoxFit.contain),
             ),
             const SizedBox(width: 10),
-            const Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'JhatpatCompare',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
-                ),
-                Text(
-                  'Grocery · Fashion · Electronics',
-                  style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-                ),
-              ],
+            const Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'JhatpatCompare',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                  ),
+                  Text(
+                    'Grocery · Fashion · Electronics',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -609,7 +938,12 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: _runCompare,
+        onRefresh: () async {
+          await Future.wait([
+            _fetchTrendingFeed(slot: _activeSlot),
+            _runCompare(),
+          ]);
+        },
         child: ListView(
           padding: const EdgeInsets.all(14),
           children: [
@@ -623,7 +957,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                     textInputAction: TextInputAction.search,
                     onSubmitted: (_) => _runCompare(),
                     decoration: InputDecoration(
-                      hintText: 'Search milk, kurta, shoes, earbuds...',
+                      hintText: 'Search milk, dal, maggi, paneer, ice cream...',
                       prefixIcon: const Icon(Icons.search, size: 20),
                       filled: true,
                       fillColor: Colors.white,
@@ -639,7 +973,10 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                     controller: _pinCtrl,
                     keyboardType: TextInputType.number,
                     maxLength: 6,
-                    onSubmitted: (_) => _runCompare(),
+                    onSubmitted: (_) {
+                      _fetchTrendingFeed(slot: _activeSlot);
+                      _runCompare();
+                    },
                     decoration: InputDecoration(
                       hintText: 'Pin',
                       counterText: '',
@@ -667,6 +1004,213 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
             ),
             const SizedBox(height: 12),
 
+            // Time-of-Day Smart Feed Banner Card
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.schedule, size: 15, color: Color(0xFF059669)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '$_feedSlotLabel · $_istTimeLabel',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF475569),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _feedHeadline.isNotEmpty
+                        ? _feedHeadline
+                        : '🔥 Trending Now · Best Deals Near You (Pincode $activePin)',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  // Time Slot Switcher
+                  SizedBox(
+                    height: 34,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _slotOrder.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (_, idx) {
+                        final slotId = _slotOrder[idx];
+                        final slotCfg = _timeSlots[slotId]!;
+                        final isSelected = _activeSlot == slotId;
+                        return ChoiceChip(
+                          label: Text(slotCfg['short'].toString()),
+                          selected: isSelected,
+                          selectedColor: const Color(0xFF0F172A),
+                          backgroundColor: const Color(0xFFF1F5F9),
+                          labelStyle: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: isSelected ? Colors.white : const Color(0xFF334155),
+                          ),
+                          onSelected: (_) {
+                            setState(() {
+                              _activeSlot = slotId;
+                              _selectedCategory = 'grocery';
+                              _searchCtrl.text = slotCfg['defaultQuery'].toString();
+                            });
+                            _fetchTrendingFeed(slot: slotId);
+                            _runCompare();
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  // Time-of-Day Quick Search Chips
+                  SizedBox(
+                    height: 36,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: chips.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 8),
+                      itemBuilder: (ctx, i) {
+                        final chip = chips[i];
+                        final active = _searchCtrl.text.trim().toLowerCase() == chip['query']!.toLowerCase();
+                        return ActionChip(
+                          label: Text(
+                            chip['label']!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: active ? Colors.white : const Color(0xFF0F172A),
+                            ),
+                          ),
+                          backgroundColor: active ? const Color(0xFF059669) : const Color(0xFFF8FAFC),
+                          side: BorderSide(
+                            color: active ? const Color(0xFF059669) : const Color(0xFFE2E8F0),
+                          ),
+                          onPressed: () {
+                            _searchCtrl.text = chip['query']!;
+                            setState(() => _selectedCategory = chip['cat']!);
+                            _runCompare();
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                  if (_trendingItems.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 162,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _trendingItems.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 10),
+                        itemBuilder: (_, idx) {
+                          final item = _trendingItems[idx] as Map<String, dynamic>;
+                          final imgUrl = (item['image_url'] ?? '').toString();
+                          final colorHex = (item['brand_color'] ?? '#059669').toString();
+                          final brandColor = parseHexColor(colorHex);
+                          final isSelected = _searchCtrl.text.trim().toLowerCase() ==
+                              (item['query'] ?? '').toString().toLowerCase();
+                          return InkWell(
+                            onTap: () {
+                              _searchCtrl.text = (item['query'] ?? '').toString();
+                              setState(() => _selectedCategory = (item['category'] ?? 'grocery').toString());
+                              _runCompare();
+                            },
+                            borderRadius: BorderRadius.circular(14),
+                            child: Container(
+                              width: 138,
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: isSelected ? const Color(0xFFECFDF5) : Colors.white,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isSelected ? const Color(0xFF059669) : const Color(0xFFE2E8F0),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Center(
+                                    child: _buildProductThumb(
+                                      imgUrl,
+                                      brandColor,
+                                      66,
+                                      category: (item['category'] ?? 'grocery').toString(),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    (item['label'] ?? item['product_name'] ?? '').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${item['cheapest_platform']} · ${item['delivery_time']}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                                  ),
+                                  const Spacer(),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '₹${item['cheapest_price']}',
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                          color: Color(0xFF059669),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '₹${item['mrp']}',
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          color: Color(0xFF94A3B8),
+                                          decoration: TextDecoration.lineThrough,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ] else if (_trendingLoading) ...[
+                    const SizedBox(height: 10),
+                    const LinearProgressIndicator(color: Color(0xFF059669)),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
             // Category Filter Pills
             SizedBox(
               height: 38,
@@ -688,29 +1232,6 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                     ),
                     onSelected: (_) {
                       setState(() => _selectedCategory = cat['id']!);
-                      _runCompare();
-                    },
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 10),
-
-            // Quick Search Chips
-            SizedBox(
-              height: 34,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: _quickChips.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 8),
-                itemBuilder: (ctx, i) {
-                  final chip = _quickChips[i];
-                  return ActionChip(
-                    label: Text(chip['label']!, style: const TextStyle(fontSize: 12)),
-                    backgroundColor: Colors.white,
-                    onPressed: () {
-                      _searchCtrl.text = chip['query']!;
-                      setState(() => _selectedCategory = chip['cat']!);
                       _runCompare();
                     },
                   );
@@ -768,6 +1289,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                           (cheapest['image_url'] ?? '').toString(),
                           parseHexColor(cheapest['brand_color']?.toString()),
                           78,
+                          category: (cheapest['category'] ?? '').toString(),
                         ),
                         const SizedBox(width: 14),
                         Expanded(
@@ -854,7 +1376,12 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                   padding: const EdgeInsets.all(12),
                   child: Row(
                     children: [
-                      _buildProductThumb((item['image_url'] ?? '').toString(), color, 62),
+                      _buildProductThumb(
+                        (item['image_url'] ?? '').toString(),
+                        color,
+                        62,
+                        category: (item['category'] ?? '').toString(),
+                      ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -914,6 +1441,30 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           ],
         ),
       ),
+      bottomNavigationBar: ((widget.adsConfig['ads_enabled'] ?? true) == true &&
+              _bannerLoaded &&
+              _bannerAd != null)
+          ? Container(
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+              ),
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: SafeArea(
+                top: false,
+                child: SizedBox(
+                  height: _bannerAd!.size.height.toDouble(),
+                  child: Center(
+                    child: SizedBox(
+                      width: _bannerAd!.size.width.toDouble(),
+                      height: _bannerAd!.size.height.toDouble(),
+                      child: AdWidget(ad: _bannerAd!),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
     );
   }
 }
@@ -922,7 +1473,9 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
 // TAB 2: CHEAPEST-FIRST RAZORPAY VOUCHER STORE
 // ---------------------------------------------------------------------------
 class VoucherStoreTab extends StatefulWidget {
-  const VoucherStoreTab({super.key});
+  final void Function(VoidCallback proceed) onBeforeVoucherOpen;
+
+  const VoucherStoreTab({super.key, required this.onBeforeVoucherOpen});
 
   @override
   State<VoucherStoreTab> createState() => _VoucherStoreTabState();
@@ -1156,7 +1709,9 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                           ),
                         ),
                         FilledButton(
-                          onPressed: _activeVoucherId == id ? null : () => _startVoucherPurchase(id),
+                          onPressed: _activeVoucherId == id
+                              ? null
+                              : () => widget.onBeforeVoucherOpen(() => _startVoucherPurchase(id)),
                           style: FilledButton.styleFrom(
                             backgroundColor: const Color(0xFF059669),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -1530,7 +2085,14 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   final TextEditingController _woohooKeyCtrl = TextEditingController();
   final TextEditingController _xoxodayKeyCtrl = TextEditingController();
   final TextEditingController _gyftrKeyCtrl = TextEditingController();
+  final TextEditingController _admobAppIdCtrl = TextEditingController();
+  final TextEditingController _admobBannerIdCtrl = TextEditingController();
   final TextEditingController _admobIdCtrl = TextEditingController();
+  final TextEditingController _webAdsenseClientCtrl = TextEditingController();
+  final TextEditingController _webAdsenseSlotCtrl = TextEditingController();
+  final TextEditingController _sponsorTitleCtrl = TextEditingController();
+  final TextEditingController _sponsorImgCtrl = TextEditingController();
+  final TextEditingController _sponsorClickCtrl = TextEditingController();
   final TextEditingController _adRewardCtrl = TextEditingController(text: '2');
   final TextEditingController _refBonusCtrl = TextEditingController(text: '10');
   final TextEditingController _minWithdrawCtrl = TextEditingController(text: '500');
@@ -1568,6 +2130,8 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   bool _gyftrEnabled = false;
   bool _cheapestRouting = true;
   String _voucherCommType = 'fixed_inr';
+  bool _adsEnabled = true;
+  bool _customSponsorEnabled = false;
   bool _showAdBeforeShare = true;
   bool _requireRefOrder = true;
   String _newVoucherProvider = 'manual';
@@ -1594,7 +2158,14 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _woohooKeyCtrl.dispose();
     _xoxodayKeyCtrl.dispose();
     _gyftrKeyCtrl.dispose();
+    _admobAppIdCtrl.dispose();
+    _admobBannerIdCtrl.dispose();
     _admobIdCtrl.dispose();
+    _webAdsenseClientCtrl.dispose();
+    _webAdsenseSlotCtrl.dispose();
+    _sponsorTitleCtrl.dispose();
+    _sponsorImgCtrl.dispose();
+    _sponsorClickCtrl.dispose();
     _adRewardCtrl.dispose();
     _refBonusCtrl.dispose();
     _minWithdrawCtrl.dispose();
@@ -1797,7 +2368,16 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _voucherCommType = (cfg['voucher_commission_type'] ?? 'fixed_inr').toString();
           _voucherCommCtrl.text = (cfg['voucher_commission_value'] ?? 2).toString();
 
+          _adsEnabled = (cfg['ads_enabled'] ?? true) == true;
+          _admobAppIdCtrl.text = (cfg['admob_app_id'] ?? '').toString();
+          _admobBannerIdCtrl.text = (cfg['admob_banner_id'] ?? '').toString();
           _admobIdCtrl.text = (cfg['admob_interstitial_id'] ?? '').toString();
+          _webAdsenseClientCtrl.text = (cfg['web_adsense_client_id'] ?? '').toString();
+          _webAdsenseSlotCtrl.text = (cfg['web_adsense_slot_id'] ?? '').toString();
+          _customSponsorEnabled = cfg['custom_sponsor_enabled'] == true;
+          _sponsorTitleCtrl.text = (cfg['custom_sponsor_title'] ?? '').toString();
+          _sponsorImgCtrl.text = (cfg['custom_sponsor_image_url'] ?? '').toString();
+          _sponsorClickCtrl.text = (cfg['custom_sponsor_click_url'] ?? '').toString();
           _showAdBeforeShare = cfg['show_ad_before_share'] == true;
           _adRewardCtrl.text = (cfg['reward_per_ad_share'] ?? 2).toString();
           _refBonusCtrl.text = (cfg['referral_bonus'] ?? 10).toString();
@@ -2231,15 +2811,72 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           child: const Text('Save Payment & Voucher APIs', style: TextStyle(fontWeight: FontWeight.w700)),
         ),
         const Divider(height: 32),
-        const Text('AdMob & Referral Payout Rules', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 8),
-        _buildField(_admobIdCtrl, 'AdMob Interstitial Ad Unit ID'),
+        const Text('Ad Management (AdMob & Web Ads)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 4),
+        const Text(
+          'Toggle ads ON/OFF and update Ad Unit IDs live without rebuilding the APK.',
+          style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            'Enable Ads: ${_adsEnabled ? 'ON' : 'OFF'}',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: const Text('Master switch for Android AdMob + Web Ads', style: TextStyle(fontSize: 12)),
+          value: _adsEnabled,
+          onChanged: (v) => setState(() => _adsEnabled = v),
+        ),
+        _buildField(_admobAppIdCtrl, 'AdMob App ID (ca-app-pub-...~...)'),
+        _buildField(_admobBannerIdCtrl, 'AdMob Banner Ad Unit ID (Home Bottom)'),
+        _buildField(_admobIdCtrl, 'AdMob Interstitial Ad Unit ID (Every 3rd Search / Voucher)'),
+        _buildField(_webAdsenseClientCtrl, 'Web AdSense Client ID (ca-pub-...)'),
+        _buildField(_webAdsenseSlotCtrl, 'Web AdSense Slot ID'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Custom Sponsor Banner (Web)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          value: _customSponsorEnabled,
+          onChanged: (v) => setState(() => _customSponsorEnabled = v),
+        ),
+        _buildField(_sponsorTitleCtrl, 'Custom Sponsor Title (Optional)'),
+        _buildField(_sponsorImgCtrl, 'Custom Sponsor Banner Image URL'),
+        _buildField(_sponsorClickCtrl, 'Custom Sponsor Click URL (https://...)'),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Show AdMob Ad Before Share', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
           value: _showAdBeforeShare,
           onChanged: (v) => setState(() => _showAdBeforeShare = v),
         ),
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () => _postAdminJson(
+                    '/api/admin/settings/ads',
+                    {
+                      'ads_enabled': _adsEnabled,
+                      'admob_app_id': _admobAppIdCtrl.text.trim(),
+                      'admob_banner_id': _admobBannerIdCtrl.text.trim(),
+                      'admob_interstitial_id': _admobIdCtrl.text.trim(),
+                      'web_adsense_client_id': _webAdsenseClientCtrl.text.trim(),
+                      'web_adsense_slot_id': _webAdsenseSlotCtrl.text.trim(),
+                      'custom_sponsor_enabled': _customSponsorEnabled,
+                      'custom_sponsor_title': _sponsorTitleCtrl.text.trim(),
+                      'custom_sponsor_image_url': _sponsorImgCtrl.text.trim(),
+                      'custom_sponsor_click_url': _sponsorClickCtrl.text.trim(),
+                      'show_ad_before_share': _showAdBeforeShare,
+                    },
+                    'Ad Management settings saved live!',
+                  ),
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          child: const Text('Save Ad Management Settings', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        const Divider(height: 32),
+        const Text('Referral Payout Rules', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
         _buildField(_adRewardCtrl, 'Reward Per Ad Share (₹)', type: TextInputType.number),
         _buildField(_refBonusCtrl, 'Friend Referral Bonus (₹)', type: TextInputType.number),
         _buildField(_minWithdrawCtrl, 'Min UPI Withdrawal Amount (₹)', type: TextInputType.number),
@@ -2264,14 +2901,14 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                       'require_referred_friend_order': _requireRefOrder,
                       'min_referred_orders': int.tryParse(_minRefOrdersCtrl.text.trim()) ?? 1,
                     },
-                    'AdMob & referral rules saved!',
+                    'Referral payout rules saved!',
                   ),
           style: FilledButton.styleFrom(
             backgroundColor: const Color(0xFF0F172A),
             padding: const EdgeInsets.symmetric(vertical: 13),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
-          child: const Text('Save AdMob & Referral Rules', style: TextStyle(fontWeight: FontWeight.w700)),
+          child: const Text('Save Referral Payout Rules', style: TextStyle(fontWeight: FontWeight.w700)),
         ),
       ],
     );
