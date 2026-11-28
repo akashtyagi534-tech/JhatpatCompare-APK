@@ -100,17 +100,22 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (!mounted) return;
     setState(() => _deviceId = savedId!);
 
+    await _refreshAppConfig();
+    _loadInterstitialAd();
+    await _refreshWallet();
+  }
+
+  Future<void> _refreshAppConfig() async {
     try {
       final res = await http
           .get(Uri.parse('$kBaseUrl/api/config'))
           .timeout(const Duration(seconds: 8));
-      if (res.statusCode == 200) {
-        _appConfig = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200 && mounted) {
+        setState(() {
+          _appConfig = jsonDecode(res.body) as Map<String, dynamic>;
+        });
       }
     } catch (_) {}
-
-    _loadInterstitialAd();
-    await _refreshWallet();
   }
 
   Future<Map<String, dynamic>?> _refreshWallet([String? applyCode]) async {
@@ -215,7 +220,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final pages = [
-      const CompareHomeTab(),
+      CompareHomeTab(
+        onOpenAdmin: () => setState(() => _selectedIndex = 3),
+      ),
       const VoucherStoreTab(),
       ReferralWalletTab(
         deviceId: _deviceId,
@@ -223,6 +230,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         walletData: _walletData,
         onShareAndEarn: _triggerShareWithInterstitialAd,
         onRefreshWallet: _refreshWallet,
+      ),
+      AdminPanelTab(
+        onConfigUpdated: () async {
+          await _refreshAppConfig();
+          await _refreshWallet();
+        },
       ),
     ];
 
@@ -248,6 +261,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             icon: Icon(Icons.account_balance_wallet_outlined),
             selectedIcon: Icon(Icons.account_balance_wallet, color: Color(0xFF047857)),
             label: 'Refer & Earn',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.admin_panel_settings_outlined),
+            selectedIcon: Icon(Icons.admin_panel_settings, color: Color(0xFF047857)),
+            label: 'Admin',
           ),
         ],
       ),
@@ -347,7 +365,9 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 // TAB 1: ALL-IN-ONE ZERO-LOGIN COMPARE HOME
 // ---------------------------------------------------------------------------
 class CompareHomeTab extends StatefulWidget {
-  const CompareHomeTab({super.key});
+  final VoidCallback onOpenAdmin;
+
+  const CompareHomeTab({super.key, required this.onOpenAdmin});
 
   @override
   State<CompareHomeTab> createState() => _CompareHomeTabState();
@@ -580,6 +600,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               _pinCtrl.text.isEmpty ? 'Locate' : _pinCtrl.text,
               style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
             ),
+          ),
+          IconButton(
+            tooltip: 'Admin Login',
+            onPressed: widget.onOpenAdmin,
+            icon: const Icon(Icons.admin_panel_settings_outlined, color: Color(0xFF0F172A)),
           ),
         ],
       ),
@@ -1469,6 +1494,1104 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TAB 4: IN-APP MASTER ADMIN PANEL (Password-Protected + First-Time Setup)
+// ---------------------------------------------------------------------------
+class AdminPanelTab extends StatefulWidget {
+  final Future<void> Function() onConfigUpdated;
+
+  const AdminPanelTab({super.key, required this.onConfigUpdated});
+
+  @override
+  State<AdminPanelTab> createState() => _AdminPanelTabState();
+}
+
+class _AdminPanelTabState extends State<AdminPanelTab> {
+  final TextEditingController _userCtrl = TextEditingController(text: 'admin');
+  final TextEditingController _passCtrl = TextEditingController();
+  final TextEditingController _confirmPassCtrl = TextEditingController();
+
+  // Marketplace & Markup controllers
+  final TextEditingController _rapidKeyCtrl = TextEditingController();
+  final TextEditingController _cuelinksPubCtrl = TextEditingController();
+  final TextEditingController _cuelinksKeyCtrl = TextEditingController();
+  final TextEditingController _markupValCtrl = TextEditingController(text: '0');
+  final TextEditingController _mrpExtraCtrl = TextEditingController(text: '0');
+
+  // Payments & Ads controllers
+  final TextEditingController _rzpKeyIdCtrl = TextEditingController();
+  final TextEditingController _rzpSecretCtrl = TextEditingController();
+  final TextEditingController _voucherCommCtrl = TextEditingController(text: '2');
+  final TextEditingController _woohooKeyCtrl = TextEditingController();
+  final TextEditingController _xoxodayKeyCtrl = TextEditingController();
+  final TextEditingController _gyftrKeyCtrl = TextEditingController();
+  final TextEditingController _admobIdCtrl = TextEditingController();
+  final TextEditingController _adRewardCtrl = TextEditingController(text: '2');
+  final TextEditingController _refBonusCtrl = TextEditingController(text: '10');
+  final TextEditingController _minWithdrawCtrl = TextEditingController(text: '500');
+  final TextEditingController _minRefOrdersCtrl = TextEditingController(text: '1');
+
+  // Add Voucher controllers
+  final TextEditingController _vBrandCtrl = TextEditingController();
+  final TextEditingController _vTitleCtrl = TextEditingController();
+  final TextEditingController _vActualCtrl = TextEditingController();
+  final TextEditingController _vCostCtrl = TextEditingController();
+  final TextEditingController _vSellCtrl = TextEditingController();
+  final TextEditingController _vCodeCtrl = TextEditingController();
+
+  bool _checkingStatus = true;
+  bool _needsSetup = false;
+  bool _obscurePass = true;
+  bool _busy = false;
+  String? _authHeader;
+  String? _errorMsg;
+  int _sectionIndex = 0;
+
+  Map<String, dynamic> _config = {};
+  List<dynamic> _stores = [];
+  List<dynamic> _vouchers = [];
+  List<dynamic> _users = [];
+  List<dynamic> _withdrawals = [];
+
+  // Toggle states synced from _config
+  String _markupType = 'flat';
+  bool _enableRapidApi = true;
+  bool _enableCustomFeed = false;
+  bool _razorpayEnabled = false;
+  bool _woohooEnabled = false;
+  bool _xoxodayEnabled = false;
+  bool _gyftrEnabled = false;
+  bool _cheapestRouting = true;
+  String _voucherCommType = 'fixed_inr';
+  bool _showAdBeforeShare = true;
+  bool _requireRefOrder = true;
+  String _newVoucherProvider = 'manual';
+
+  @override
+  void initState() {
+    super.initState();
+    _checkAdminStatus();
+  }
+
+  @override
+  void dispose() {
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    _confirmPassCtrl.dispose();
+    _rapidKeyCtrl.dispose();
+    _cuelinksPubCtrl.dispose();
+    _cuelinksKeyCtrl.dispose();
+    _markupValCtrl.dispose();
+    _mrpExtraCtrl.dispose();
+    _rzpKeyIdCtrl.dispose();
+    _rzpSecretCtrl.dispose();
+    _voucherCommCtrl.dispose();
+    _woohooKeyCtrl.dispose();
+    _xoxodayKeyCtrl.dispose();
+    _gyftrKeyCtrl.dispose();
+    _admobIdCtrl.dispose();
+    _adRewardCtrl.dispose();
+    _refBonusCtrl.dispose();
+    _minWithdrawCtrl.dispose();
+    _minRefOrdersCtrl.dispose();
+    _vBrandCtrl.dispose();
+    _vTitleCtrl.dispose();
+    _vActualCtrl.dispose();
+    _vCostCtrl.dispose();
+    _vSellCtrl.dispose();
+    _vCodeCtrl.dispose();
+    super.dispose();
+  }
+
+  String _makeBasicHeader(String username, String password) {
+    final encoded = base64Encode(utf8.encode('$username:$password'));
+    return 'Basic $encoded';
+  }
+
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _checkAdminStatus() async {
+    setState(() {
+      _checkingStatus = true;
+      _errorMsg = null;
+    });
+    try {
+      final res = await http
+          .get(Uri.parse('$kBaseUrl/api/admin/status'))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final expectedUser = (data['username'] ?? 'admin').toString();
+        if (mounted) {
+          setState(() {
+            _needsSetup = data['needs_setup'] == true;
+            _userCtrl.text = expectedUser;
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _errorMsg = 'Backend connect nahi ho paya. Internet check karke Retry tap karein.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _checkingStatus = false);
+    }
+  }
+
+  Future<void> _completeFirstTimeSetup() async {
+    final pw = _passCtrl.text.trim();
+    final confirm = _confirmPassCtrl.text.trim();
+    if (pw.length < 6) {
+      setState(() => _errorMsg = 'Password kam se kam 6 characters ka hona chahiye.');
+      return;
+    }
+    if (pw != confirm) {
+      setState(() => _errorMsg = 'Dono passwords match nahi kar rahe.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _errorMsg = null;
+    });
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$kBaseUrl/api/admin/setup'),
+            body: {'password': pw},
+          )
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final header = _makeBasicHeader(_userCtrl.text.trim(), pw);
+        if (mounted) {
+          setState(() {
+            _needsSetup = false;
+            _authHeader = header;
+          });
+        }
+        await _loadOverview(header);
+        _showSnack('Master Admin password set! Panel unlocked.');
+      } else {
+        final err = jsonDecode(res.body);
+        setState(() => _errorMsg = (err['detail'] ?? 'Setup failed').toString());
+      }
+    } catch (_) {
+      setState(() => _errorMsg = 'Network error. Please try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _loginAdmin() async {
+    final user = _userCtrl.text.trim().isEmpty ? 'admin' : _userCtrl.text.trim();
+    final pw = _passCtrl.text.trim();
+    if (pw.isEmpty) {
+      setState(() => _errorMsg = 'ADMIN_PASSWORD enter karein.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _errorMsg = null;
+    });
+
+    try {
+      final loginRes = await http
+          .post(
+            Uri.parse('$kBaseUrl/api/admin/login'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'username': user, 'password': pw}),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      if (loginRes.statusCode == 200) {
+        final decoded = jsonDecode(loginRes.body) as Map<String, dynamic>;
+        final token = (decoded['token'] ?? '').toString().trim();
+        final header = token.isNotEmpty ? 'Bearer $token' : _makeBasicHeader(user, pw);
+        final ok = await _loadOverview(header);
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            if (ok) {
+              _authHeader = header;
+            }
+          });
+        }
+        return;
+      }
+
+      if (loginRes.statusCode == 404) {
+        // Backward compatibility if Railway is still rolling out /api/admin/login
+        final fallbackHeader = _makeBasicHeader(user, pw);
+        final ok = await _loadOverview(fallbackHeader);
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            if (ok) _authHeader = fallbackHeader;
+          });
+        }
+        return;
+      }
+
+      String detail = 'Galat Admin Password.';
+      try {
+        final err = jsonDecode(loginRes.body);
+        if (err['detail'] != null) detail = err['detail'].toString();
+      } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _errorMsg = detail;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _errorMsg = 'Railway backend se connect nahi ho paya. Internet check karein.';
+        });
+      }
+    }
+  }
+
+  Future<bool> _loadOverview(String authHeader) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse('$kBaseUrl/api/admin/overview'),
+            headers: {'Authorization': authHeader},
+          )
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final cfg = (data['config'] as Map<String, dynamic>?) ?? {};
+        if (!mounted) return true;
+        setState(() {
+          _config = cfg;
+          _stores = (data['stores'] as List<dynamic>?) ?? [];
+          _vouchers = (data['vouchers'] as List<dynamic>?) ?? [];
+          _users = (data['users'] as List<dynamic>?) ?? [];
+          _withdrawals = (data['withdrawals'] as List<dynamic>?) ?? [];
+
+          _markupType = (cfg['markup_type'] ?? 'flat').toString();
+          _markupValCtrl.text = (cfg['markup_value'] ?? 0).toString();
+          _mrpExtraCtrl.text = (cfg['fake_mrp_extra'] ?? 0).toString();
+          _cuelinksPubCtrl.text = (cfg['cuelinks_pub_id'] ?? '').toString();
+          _enableRapidApi = cfg['enable_rapidapi_scraper'] == true;
+          _enableCustomFeed = cfg['enable_custom_json_feed'] == true;
+
+          _razorpayEnabled = cfg['razorpay_enabled'] == true;
+          _rzpKeyIdCtrl.text = (cfg['razorpay_key_id'] ?? '').toString();
+          _woohooEnabled = cfg['woohoo_enabled'] == true;
+          _xoxodayEnabled = cfg['xoxoday_enabled'] == true;
+          _gyftrEnabled = cfg['gyftr_enabled'] == true;
+          _cheapestRouting = cfg['cheapest_voucher_routing'] == true;
+          _voucherCommType = (cfg['voucher_commission_type'] ?? 'fixed_inr').toString();
+          _voucherCommCtrl.text = (cfg['voucher_commission_value'] ?? 2).toString();
+
+          _admobIdCtrl.text = (cfg['admob_interstitial_id'] ?? '').toString();
+          _showAdBeforeShare = cfg['show_ad_before_share'] == true;
+          _adRewardCtrl.text = (cfg['reward_per_ad_share'] ?? 2).toString();
+          _refBonusCtrl.text = (cfg['referral_bonus'] ?? 10).toString();
+          _minWithdrawCtrl.text = (cfg['min_withdrawal_amount'] ?? 500).toString();
+          _requireRefOrder = cfg['require_referred_friend_order'] == true;
+          _minRefOrdersCtrl.text = (cfg['min_referred_orders'] ?? 1).toString();
+          _errorMsg = null;
+        });
+        return true;
+      } else if (res.statusCode == 401) {
+        if (mounted) setState(() => _errorMsg = 'Galat username ya password.');
+        return false;
+      } else {
+        if (mounted) setState(() => _errorMsg = 'Server error (${res.statusCode}).');
+        return false;
+      }
+    } catch (_) {
+      if (mounted) setState(() => _errorMsg = 'Server connect nahi ho paya.');
+      return false;
+    }
+  }
+
+  Future<void> _postAdminJson(String path, Map<String, dynamic> payload, String successMsg) async {
+    final auth = _authHeader;
+    if (auth == null) return;
+    setState(() => _busy = true);
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$kBaseUrl$path'),
+            headers: {
+              'Authorization': auth,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        await _loadOverview(auth);
+        await widget.onConfigUpdated();
+        _showSnack(successMsg);
+      } else {
+        String detail = 'Action failed (${res.statusCode})';
+        try {
+          final err = jsonDecode(res.body);
+          if (err['detail'] != null) detail = err['detail'].toString();
+        } catch (_) {}
+        _showSnack(detail);
+      }
+    } catch (_) {
+      _showSnack('Network error. Try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _buildChoiceRow(
+    String label,
+    List<MapEntry<String, String>> options,
+    String current,
+    ValueChanged<String> onSelected,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF334155))),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: options.map((opt) {
+            final selected = opt.key == current;
+            return ChoiceChip(
+              label: Text(opt.value),
+              selected: selected,
+              selectedColor: const Color(0xFFD1FAE5),
+              onSelected: (_) => onSelected(opt.key),
+            );
+          }).toList(),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildField(TextEditingController ctrl, String label, {bool obscure = false, TextInputType? type}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: TextField(
+        controller: ctrl,
+        obscureText: obscure,
+        keyboardType: type,
+        decoration: InputDecoration(
+          labelText: label,
+          filled: true,
+          fillColor: Colors.white,
+          isDense: true,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAuthView() {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: const Text('Master Admin Panel', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: _checkAdminStatus,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: _checkingStatus
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(20),
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFD1FAE5),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(Icons.admin_panel_settings, color: Color(0xFF047857)),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _needsSetup ? 'One-Time Admin Setup' : 'Admin Login Required',
+                                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                                ),
+                                Text(
+                                  _needsSetup
+                                      ? 'Apna Master Admin password set karein (kam se kam 6 letters)'
+                                      : 'Scrapers, Vouchers, AdMob aur UPI payouts control karein',
+                                  style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+                      TextField(
+                        controller: _userCtrl,
+                        enabled: !_needsSetup,
+                        decoration: InputDecoration(
+                          labelText: 'Admin Username',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _passCtrl,
+                        obscureText: _obscurePass,
+                        decoration: InputDecoration(
+                          labelText: _needsSetup ? 'New Master Password' : 'Admin Password',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                          suffixIcon: IconButton(
+                            onPressed: () => setState(() => _obscurePass = !_obscurePass),
+                            icon: Icon(_obscurePass ? Icons.visibility : Icons.visibility_off),
+                          ),
+                        ),
+                      ),
+                      if (_needsSetup) ...[
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _confirmPassCtrl,
+                          obscureText: _obscurePass,
+                          decoration: InputDecoration(
+                            labelText: 'Confirm Master Password',
+                            filled: true,
+                            fillColor: const Color(0xFFF8FAFC),
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                        ),
+                      ],
+                      if (_errorMsg != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFFFECACA)),
+                          ),
+                          child: Text(
+                            _errorMsg!,
+                            style: const TextStyle(fontSize: 12, color: Color(0xFFB91C1C), fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        onPressed: _busy ? null : (_needsSetup ? _completeFirstTimeSetup : _loginAdmin),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF059669),
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: Icon(_needsSetup ? Icons.verified_user : Icons.lock_open),
+                        label: Text(
+                          _busy
+                              ? 'Please wait...'
+                              : _needsSetup
+                                  ? 'Create Password & Unlock Admin'
+                                  : 'Unlock Admin Panel',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildScrapersSection() {
+    final secrets = (_config['secrets'] as Map<String, dynamic>?) ?? {};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Unified RapidAPI Scraper', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+          value: _enableRapidApi,
+          onChanged: (v) => setState(() => _enableRapidApi = v),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Custom JSON Feed', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+          value: _enableCustomFeed,
+          onChanged: (v) => setState(() => _enableCustomFeed = v),
+        ),
+        const SizedBox(height: 8),
+        _buildField(_cuelinksPubCtrl, 'Cuelinks Publisher ID (Affiliate Links)'),
+        _buildField(
+          _rapidKeyCtrl,
+          'Update RapidAPI Key (Status: ${secrets['rapidapi'] ?? 'none'})',
+          obscure: true,
+        ),
+        _buildField(
+          _cuelinksKeyCtrl,
+          'Update Cuelinks API Key (Status: ${secrets['cuelinks'] ?? 'none'})',
+          obscure: true,
+        ),
+        _buildChoiceRow(
+          'Price Markup Mode',
+          const [MapEntry('flat', 'Flat ₹ Add'), MapEntry('percent', 'Percent % Add')],
+          _markupType,
+          (v) => setState(() => _markupType = v),
+        ),
+        const SizedBox(height: 10),
+        _buildField(_markupValCtrl, 'Dynamic Markup Value (0 = Live Rate)', type: TextInputType.number),
+        _buildField(_mrpExtraCtrl, 'Extra MRP Strikethrough Buffer (₹)', type: TextInputType.number),
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () async {
+                  await _postAdminJson(
+                    '/api/admin/settings/marketplace',
+                    {
+                      'cuelinks_pub_id': _cuelinksPubCtrl.text.trim(),
+                      'rapidapi_key': _rapidKeyCtrl.text.trim(),
+                      'cuelinks_api_key': _cuelinksKeyCtrl.text.trim(),
+                      'markup_type': _markupType,
+                      'markup_value': double.tryParse(_markupValCtrl.text.trim()) ?? 0.0,
+                      'fake_mrp_extra': double.tryParse(_mrpExtraCtrl.text.trim()) ?? 0.0,
+                      'enable_rapidapi_scraper': _enableRapidApi,
+                      'enable_custom_json_feed': _enableCustomFeed,
+                    },
+                    'Marketplace & markup settings saved!',
+                  );
+                  _rapidKeyCtrl.clear();
+                  _cuelinksKeyCtrl.clear();
+                },
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          child: const Text('Save Marketplace Settings', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStoresSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: _stores.map((raw) {
+        final s = raw as Map<String, dynamic>;
+        final id = (s['id'] as num).toInt();
+        final active = s['is_active'] == true;
+        return Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: SwitchListTile(
+            title: Text(
+              (s['name'] ?? '').toString(),
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+            ),
+            subtitle: Text(
+              '${s['category']} · ETA: ${s['eta_label']} · Markup: ₹${s['store_markup']}',
+              style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+            ),
+            value: active,
+            onChanged: _busy
+                ? null
+                : (val) => _postAdminJson(
+                      '/api/admin/stores/$id',
+                      {'is_active': val},
+                      '${s['name']} ${val ? 'enabled' : 'disabled'}.',
+                    ),
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  Widget _buildPaymentsAndAdsSection() {
+    final secrets = (_config['secrets'] as Map<String, dynamic>?) ?? {};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Razorpay & Voucher Providers', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Razorpay Checkout', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          value: _razorpayEnabled,
+          onChanged: (v) => setState(() => _razorpayEnabled = v),
+        ),
+        _buildField(_rzpKeyIdCtrl, 'RAZORPAY_KEY_ID (rzp_live_...)'),
+        _buildField(_rzpSecretCtrl, 'RAZORPAY_KEY_SECRET (Status: ${secrets['razorpay'] ?? 'none'})', obscure: true),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Cheapest Voucher Auto-Routing', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          value: _cheapestRouting,
+          onChanged: (v) => setState(() => _cheapestRouting = v),
+        ),
+        _buildChoiceRow(
+          'Voucher Commission Type',
+          const [MapEntry('fixed_inr', 'Fixed ₹'), MapEntry('percentage', 'Percent %')],
+          _voucherCommType,
+          (v) => setState(() => _voucherCommType = v),
+        ),
+        const SizedBox(height: 10),
+        _buildField(_voucherCommCtrl, 'Voucher Commission Value', type: TextInputType.number),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Woohoo / Qwikcilver', style: TextStyle(fontSize: 13)),
+          value: _woohooEnabled,
+          onChanged: (v) => setState(() => _woohooEnabled = v),
+        ),
+        _buildField(_woohooKeyCtrl, 'Woohoo API Key (Status: ${secrets['woohoo'] ?? 'none'})', obscure: true),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable Xoxoday Plum', style: TextStyle(fontSize: 13)),
+          value: _xoxodayEnabled,
+          onChanged: (v) => setState(() => _xoxodayEnabled = v),
+        ),
+        _buildField(_xoxodayKeyCtrl, 'Xoxoday API Key (Status: ${secrets['xoxoday'] ?? 'none'})', obscure: true),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable GyFTR', style: TextStyle(fontSize: 13)),
+          value: _gyftrEnabled,
+          onChanged: (v) => setState(() => _gyftrEnabled = v),
+        ),
+        _buildField(_gyftrKeyCtrl, 'GyFTR API Key (Status: ${secrets['gyftr'] ?? 'none'})', obscure: true),
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () async {
+                  await _postAdminJson(
+                    '/api/admin/settings/payments',
+                    {
+                      'razorpay_enabled': _razorpayEnabled,
+                      'razorpay_key_id': _rzpKeyIdCtrl.text.trim(),
+                      'razorpay_key_secret': _rzpSecretCtrl.text.trim(),
+                      'woohoo_enabled': _woohooEnabled,
+                      'woohoo_api_key': _woohooKeyCtrl.text.trim(),
+                      'xoxoday_enabled': _xoxodayEnabled,
+                      'xoxoday_api_key': _xoxodayKeyCtrl.text.trim(),
+                      'gyftr_enabled': _gyftrEnabled,
+                      'gyftr_api_key': _gyftrKeyCtrl.text.trim(),
+                      'cheapest_voucher_routing': _cheapestRouting,
+                      'voucher_commission_type': _voucherCommType,
+                      'voucher_commission_value': double.tryParse(_voucherCommCtrl.text.trim()) ?? 2.0,
+                    },
+                    'Payment & voucher settings saved!',
+                  );
+                  _rzpSecretCtrl.clear();
+                  _woohooKeyCtrl.clear();
+                  _xoxodayKeyCtrl.clear();
+                  _gyftrKeyCtrl.clear();
+                },
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          child: const Text('Save Payment & Voucher APIs', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        const Divider(height: 32),
+        const Text('AdMob & Referral Payout Rules', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        _buildField(_admobIdCtrl, 'AdMob Interstitial Ad Unit ID'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Show AdMob Ad Before Share', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          value: _showAdBeforeShare,
+          onChanged: (v) => setState(() => _showAdBeforeShare = v),
+        ),
+        _buildField(_adRewardCtrl, 'Reward Per Ad Share (₹)', type: TextInputType.number),
+        _buildField(_refBonusCtrl, 'Friend Referral Bonus (₹)', type: TextInputType.number),
+        _buildField(_minWithdrawCtrl, 'Min UPI Withdrawal Amount (₹)', type: TextInputType.number),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Require Referred Friend Order to Withdraw', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          value: _requireRefOrder,
+          onChanged: (v) => setState(() => _requireRefOrder = v),
+        ),
+        _buildField(_minRefOrdersCtrl, 'Min Referred Friend Orders', type: TextInputType.number),
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () => _postAdminJson(
+                    '/api/admin/settings/referrals',
+                    {
+                      'admob_interstitial_id': _admobIdCtrl.text.trim(),
+                      'show_ad_before_share': _showAdBeforeShare,
+                      'reward_per_ad_share': double.tryParse(_adRewardCtrl.text.trim()) ?? 2.0,
+                      'referral_bonus': double.tryParse(_refBonusCtrl.text.trim()) ?? 10.0,
+                      'min_withdrawal_amount': double.tryParse(_minWithdrawCtrl.text.trim()) ?? 500.0,
+                      'require_referred_friend_order': _requireRefOrder,
+                      'min_referred_orders': int.tryParse(_minRefOrdersCtrl.text.trim()) ?? 1,
+                    },
+                    'AdMob & referral rules saved!',
+                  ),
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF0F172A),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          child: const Text('Save AdMob & Referral Rules', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildVouchersSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Add New Voucher', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 10),
+        _buildField(_vBrandCtrl, 'Brand (e.g. Blinkit, Amazon, Zepto)'),
+        _buildField(_vTitleCtrl, 'Title (e.g. ₹500 Gift Card)'),
+        _buildChoiceRow(
+          'Provider',
+          const [
+            MapEntry('manual', 'Manual'),
+            MapEntry('woohoo', 'Woohoo'),
+            MapEntry('xoxoday', 'Xoxoday'),
+            MapEntry('gyftr', 'GyFTR'),
+          ],
+          _newVoucherProvider,
+          (v) => setState(() => _newVoucherProvider = v),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(child: _buildField(_vActualCtrl, 'MRP ₹', type: TextInputType.number)),
+            const SizedBox(width: 8),
+            Expanded(child: _buildField(_vCostCtrl, 'Cost ₹', type: TextInputType.number)),
+            const SizedBox(width: 8),
+            Expanded(child: _buildField(_vSellCtrl, 'Sell ₹', type: TextInputType.number)),
+          ],
+        ),
+        _buildField(_vCodeCtrl, 'Secret Coupon Code'),
+        FilledButton.icon(
+          onPressed: _busy
+              ? null
+              : () async {
+                  if (_vBrandCtrl.text.trim().isEmpty ||
+                      _vTitleCtrl.text.trim().isEmpty ||
+                      _vCodeCtrl.text.trim().isEmpty) {
+                    _showSnack('Brand, Title aur Secret Code zaroori hai.');
+                    return;
+                  }
+                  await _postAdminJson(
+                    '/api/admin/vouchers',
+                    {
+                      'brand': _vBrandCtrl.text.trim(),
+                      'title': _vTitleCtrl.text.trim(),
+                      'provider': _newVoucherProvider,
+                      'actual_value': double.tryParse(_vActualCtrl.text.trim()) ?? 100.0,
+                      'provider_cost': double.tryParse(_vCostCtrl.text.trim()) ?? 90.0,
+                      'selling_price': double.tryParse(_vSellCtrl.text.trim()) ?? 95.0,
+                      'coupon_code': _vCodeCtrl.text.trim(),
+                    },
+                    'New voucher added!',
+                  );
+                  _vBrandCtrl.clear();
+                  _vTitleCtrl.clear();
+                  _vActualCtrl.clear();
+                  _vCostCtrl.clear();
+                  _vSellCtrl.clear();
+                  _vCodeCtrl.clear();
+                },
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          icon: const Icon(Icons.add),
+          label: const Text('Add Voucher to Store', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        const Divider(height: 28),
+        Text('Voucher Inventory (${_vouchers.length})', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        ..._vouchers.map((raw) {
+          final v = raw as Map<String, dynamic>;
+          final sold = v['is_sold'] == true;
+          return Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${v['brand']} · ${v['title']}', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                      const SizedBox(height: 3),
+                      Text(
+                        'MRP ₹${v['actual_value']} · Sell ₹${v['selling_price']} · Code: ${v['coupon_code']}',
+                        style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                      ),
+                    ],
+                  ),
+                ),
+                Text(
+                  sold ? 'SOLD' : 'LIVE',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 11,
+                    color: sold ? const Color(0xFFDC2626) : const Color(0xFF059669),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }),
+      ],
+    );
+  }
+
+  Widget _buildPayoutsSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('UPI Withdrawal Requests (${_withdrawals.length})', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        if (_withdrawals.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Text('Abhi koi UPI withdrawal request nahi aayi hai.', style: TextStyle(color: Color(0xFF64748B))),
+          )
+        else
+          ..._withdrawals.map((raw) {
+            final w = raw as Map<String, dynamic>;
+            final id = (w['id'] as num).toInt();
+            final status = (w['status'] ?? 'Pending').toString();
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('₹${w['amount']} · ${w['upi_id']}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                      Text(
+                        status,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 12,
+                          color: status == 'Approved'
+                              ? const Color(0xFF059669)
+                              : status == 'Rejected'
+                                  ? const Color(0xFFDC2626)
+                                  : const Color(0xFFD97706),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text('Device: ${w['device_id']}', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                  if (status == 'Pending') ...[
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: _busy
+                                ? null
+                                : () => _postAdminJson('/api/admin/withdraw/$id', {'status': 'Approved'}, 'Withdrawal approved!'),
+                            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                            child: const Text('Approve'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: _busy
+                                ? null
+                                : () => _postAdminJson('/api/admin/withdraw/$id', {'status': 'Rejected'}, 'Withdrawal rejected & refunded.'),
+                            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+                            child: const Text('Reject & Refund'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            );
+          }),
+        const Divider(height: 28),
+        Text('User Wallets (${_users.length})', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        if (_users.isEmpty)
+          const Text('No registered wallets yet.', style: TextStyle(color: Color(0xFF64748B)))
+        else
+          ..._users.map((raw) {
+            final u = raw as Map<String, dynamic>;
+            final id = (u['id'] as num).toInt();
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('${u['device_id']} · Code: ${u['referral_code']}',
+                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Bal: ₹${u['balance']} · Shares: ${u['ad_share_count']} · Orders: ${u['referred_orders_count']}',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => _postAdminJson('/api/admin/users/$id/verify-order', {}, '+1 Verified Order added!'),
+                    child: const Text('+1 Order'),
+                  ),
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_authHeader == null) {
+      return _buildAuthView();
+    }
+
+    const tabs = ['Scrapers', 'Stores', 'Payments & Ads', 'Vouchers', 'Payouts'];
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: const Text('Master Admin Panel', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
+        actions: [
+          IconButton(
+            tooltip: 'Open Web Admin',
+            onPressed: () {
+              final uri = Uri.tryParse('$kBaseUrl/admin');
+              if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+            },
+            icon: const Icon(Icons.open_in_new),
+          ),
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: _busy ? null : () => _loadOverview(_authHeader!),
+            icon: const Icon(Icons.refresh),
+          ),
+          IconButton(
+            tooltip: 'Lock Admin',
+            onPressed: () {
+              setState(() {
+                _authHeader = null;
+                _passCtrl.clear();
+              });
+            },
+            icon: const Icon(Icons.lock_outline),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Container(
+            color: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: List.generate(tabs.length, (idx) {
+                  final selected = idx == _sectionIndex;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(tabs[idx]),
+                      selected: selected,
+                      selectedColor: const Color(0xFFD1FAE5),
+                      onSelected: (_) => setState(() => _sectionIndex = idx),
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
+          if (_busy) const LinearProgressIndicator(minHeight: 2, color: Color(0xFF059669)),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: () => _loadOverview(_authHeader!),
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_sectionIndex == 0) _buildScrapersSection(),
+                  if (_sectionIndex == 1) _buildStoresSection(),
+                  if (_sectionIndex == 2) _buildPaymentsAndAdsSection(),
+                  if (_sectionIndex == 3) _buildVouchersSection(),
+                  if (_sectionIndex == 4) _buildPayoutsSection(),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

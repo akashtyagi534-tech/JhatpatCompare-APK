@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import html
@@ -6,6 +7,7 @@ import os
 import re
 import secrets
 import socket
+import time
 from datetime import datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import quote, quote_plus, urlparse
@@ -14,7 +16,7 @@ import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, create_engine
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -102,6 +104,7 @@ class AppConfig(Base):
     woohoo_api_key_db = Column(String(256), default="")
     xoxoday_api_key_db = Column(String(256), default="")
     gyftr_api_key_db = Column(String(256), default="")
+    admin_password_hash = Column(String(256), default="")
 
 
 class MarketplaceStore(Base):
@@ -159,7 +162,7 @@ class WithdrawalRequest(Base):
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="JhatpatCompare SuperApp API", version="2.0.0")
-security = HTTPBasic()
+security = HTTPBasic(auto_error=False)
 
 
 @app.middleware("http")
@@ -168,11 +171,22 @@ async def scoped_public_cors(request: Request, call_next):
     if request.url.path.startswith("/api/") or request.url.path == "/health":
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     return response
 
 
+def ensure_schema_migrations() -> None:
+    try:
+        cols = {c["name"] for c in inspect(engine).get_columns("app_config")}
+        if "admin_password_hash" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE app_config ADD COLUMN admin_password_hash VARCHAR(256) DEFAULT ''"))
+    except Exception:
+        pass
+
+
 def init_db() -> None:
+    ensure_schema_migrations()
     db = SessionLocal()
     try:
         if not db.query(AppConfig).first():
@@ -321,23 +335,108 @@ def resolve_secret(env_name: str, db_fallback: Optional[str]) -> str:
     return (db_fallback or "").strip()
 
 
-def verify_admin(credentials: HTTPBasicCredentials = Depends(security)) -> str:
+def hash_admin_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return f"{salt.hex()}:{dk.hex()}"
+
+
+def verify_admin_password_hash(password: str, stored_hash: str) -> bool:
+    if not stored_hash or ":" not in stored_hash:
+        return False
+    try:
+        salt_hex, dk_hex = stored_hash.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+        computed = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+        return hmac.compare_digest(computed, expected)
+    except Exception:
+        return False
+
+
+def get_active_admin_secret() -> tuple[str, str, str]:
+    """Returns (expected_username, env_password, db_password_hash)."""
     expected_user = os.getenv("ADMIN_USERNAME", "admin")
-    expected_pass = os.getenv("ADMIN_PASSWORD", "")
-    if not expected_pass:
+    env_pass = os.getenv("ADMIN_PASSWORD", "").strip()
+    if env_pass:
+        return expected_user, env_pass, ""
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        stored_hash = (cfg.admin_password_hash or "").strip() if cfg else ""
+    finally:
+        db.close()
+    return expected_user, "", stored_hash
+
+
+def check_admin_password(password: str, env_pass: str, stored_hash: str) -> bool:
+    if env_pass:
+        return secrets.compare_digest(password.encode("utf-8"), env_pass.encode("utf-8"))
+    if stored_hash:
+        return verify_admin_password_hash(password, stored_hash)
+    return False
+
+
+def create_admin_session_token(username: str, signing_material: str) -> str:
+    exp = int(time.time()) + 86400
+    payload = f"{username}:{exp}"
+    sig = hmac.new(signing_material.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw = f"{payload}:{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def verify_admin_session_token(token: str, expected_user: str, signing_material: str) -> bool:
+    try:
+        decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+        parts = decoded.split(":")
+        if len(parts) != 3:
+            return False
+        user, exp_str, sig = parts
+        if int(exp_str) < int(time.time()):
+            return False
+        if not secrets.compare_digest(user.encode("utf-8"), expected_user.encode("utf-8")):
+            return False
+        expected_sig = hmac.new(
+            signing_material.encode("utf-8"), f"{user}:{exp_str}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+    except Exception:
+        return False
+
+
+def verify_admin(
+    request: Request,
+    credentials: Optional[HTTPBasicCredentials] = Depends(security),
+) -> str:
+    expected_user, env_pass, stored_hash = get_active_admin_secret()
+    signing_material = env_pass or stored_hash
+    if not signing_material:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Set ADMIN_PASSWORD in Railway environment variables to access /admin.",
+            detail="Admin password not configured yet. Set ADMIN_PASSWORD in Railway or complete one-time setup in the app.",
         )
-    user_ok = secrets.compare_digest(credentials.username.encode("utf-8"), expected_user.encode("utf-8"))
-    pass_ok = secrets.compare_digest(credentials.password.encode("utf-8"), expected_pass.encode("utf-8"))
-    if not (user_ok and pass_ok):
+
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if verify_admin_session_token(token, expected_user, signing_material):
+            return expected_user
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid admin credentials.",
-            headers={"WWW-Authenticate": "Basic"},
+            detail="Admin session expired or invalid. Please log in again.",
         )
-    return credentials.username
+
+    if credentials is not None:
+        user_ok = secrets.compare_digest(credentials.username.encode("utf-8"), expected_user.encode("utf-8"))
+        pass_ok = check_admin_password(credentials.password, env_pass, stored_hash)
+        if user_ok and pass_ok:
+            return credentials.username
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid admin credentials.",
+        headers={"WWW-Authenticate": "Basic"},
+    )
 
 
 def is_safe_http_url(raw_url: str) -> bool:
@@ -1572,5 +1671,373 @@ def update_withdrawal(
                     user.balance = round(user.balance + w.amount, 2)
             db.commit()
         return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Authenticated JSON Admin API (Powers In-App Flutter Admin Panel)
+# ---------------------------------------------------------------------------
+@app.get("/api/admin/status")
+def admin_setup_status():
+    env_pass = os.getenv("ADMIN_PASSWORD", "").strip()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        has_db_pass = bool(cfg and (cfg.admin_password_hash or "").strip())
+        return {
+            "needs_setup": (not env_pass) and (not has_db_pass),
+            "username": os.getenv("ADMIN_USERNAME", "admin"),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/login")
+async def admin_api_login(request: Request):
+    expected_user, env_pass, stored_hash = get_active_admin_secret()
+    signing_material = env_pass or stored_hash
+    if not signing_material:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin password is not configured yet. Set ADMIN_PASSWORD in Railway or use One-Time Setup.",
+        )
+
+    username = expected_user
+    password = ""
+    content_type = request.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        body = await request.json()
+        if isinstance(body, dict):
+            if body.get("username"):
+                username = str(body.get("username")).strip()
+            password = str(body.get("password") or "").strip()
+    else:
+        form = await request.form()
+        if form.get("username"):
+            username = str(form.get("username")).strip()
+        password = str(form.get("password") or "").strip()
+
+    user_ok = secrets.compare_digest(username.encode("utf-8"), expected_user.encode("utf-8"))
+    pass_ok = check_admin_password(password, env_pass, stored_hash)
+    if not (user_ok and pass_ok):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Admin Password.")
+
+    token = create_admin_session_token(expected_user, signing_material)
+    return {
+        "status": "ok",
+        "authenticated": True,
+        "username": expected_user,
+        "token": token,
+    }
+
+
+@app.post("/api/admin/setup")
+def admin_first_time_setup(password: str = Form(...)):
+    if os.getenv("ADMIN_PASSWORD", "").strip():
+        raise HTTPException(status_code=403, detail="Admin password is already managed by Railway environment variables.")
+    clean_pw = password.strip()
+    if len(clean_pw) < 6 or len(clean_pw) > 128:
+        raise HTTPException(status_code=400, detail="Password must be between 6 and 128 characters.")
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        if cfg.admin_password_hash and cfg.admin_password_hash.strip():
+            raise HTTPException(status_code=403, detail="Admin password is already configured. Please log in.")
+        cfg.admin_password_hash = hash_admin_password(clean_pw)
+        db.commit()
+        return {"status": "ok", "message": "Master Admin password created successfully."}
+    finally:
+        db.close()
+
+
+@app.get("/api/admin/overview")
+def admin_api_overview(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        stores = db.query(MarketplaceStore).order_by(MarketplaceStore.id.asc()).all()
+        vouchers = db.query(Voucher).order_by(Voucher.id.desc()).all()
+        users = db.query(UserWallet).order_by(UserWallet.balance.desc(), UserWallet.id.desc()).limit(50).all()
+        withdrawals = db.query(WithdrawalRequest).order_by(WithdrawalRequest.id.desc()).all()
+
+        def secret_state(env_name: str, db_val: Optional[str]) -> str:
+            if os.getenv(env_name, "").strip():
+                return "env"
+            return "db" if (db_val or "").strip() else "none"
+
+        return {
+            "config": {
+                "markup_type": cfg.markup_type,
+                "markup_value": cfg.markup_value,
+                "fake_mrp_extra": cfg.fake_mrp_extra,
+                "enable_rapidapi_scraper": cfg.enable_rapidapi_scraper,
+                "enable_custom_json_feed": cfg.enable_custom_json_feed,
+                "grocery_scraper_url": cfg.grocery_scraper_url or "",
+                "ecommerce_scraper_url": cfg.ecommerce_scraper_url or "",
+                "fashion_scraper_url": cfg.fashion_scraper_url or "",
+                "custom_json_feed_url": cfg.custom_json_feed_url or "",
+                "cuelinks_pub_id": cfg.cuelinks_pub_id or "",
+                "razorpay_enabled": cfg.razorpay_enabled,
+                "razorpay_key_id": cfg.razorpay_key_id or "",
+                "woohoo_enabled": cfg.woohoo_enabled,
+                "woohoo_base_url": cfg.woohoo_base_url or "",
+                "xoxoday_enabled": cfg.xoxoday_enabled,
+                "xoxoday_base_url": cfg.xoxoday_base_url or "",
+                "gyftr_enabled": cfg.gyftr_enabled,
+                "gyftr_base_url": cfg.gyftr_base_url or "",
+                "voucher_commission_type": cfg.voucher_commission_type,
+                "voucher_commission_value": cfg.voucher_commission_value,
+                "cheapest_voucher_routing": cfg.cheapest_voucher_routing,
+                "admob_interstitial_id": cfg.admob_interstitial_id or "",
+                "show_ad_before_share": cfg.show_ad_before_share,
+                "reward_per_ad_share": cfg.reward_per_ad_share,
+                "referral_bonus": cfg.referral_bonus,
+                "min_withdrawal_amount": cfg.min_withdrawal_amount,
+                "require_referred_friend_order": cfg.require_referred_friend_order,
+                "min_referred_orders": cfg.min_referred_orders,
+                "secrets": {
+                    "rapidapi": secret_state("RAPIDAPI_KEY", cfg.rapidapi_key_db),
+                    "cuelinks": secret_state("CUELINKS_API_KEY", cfg.cuelinks_api_key_db),
+                    "razorpay": secret_state("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db),
+                    "woohoo": secret_state("WOOHOO_API_KEY", cfg.woohoo_api_key_db),
+                    "xoxoday": secret_state("XOXODAY_API_KEY", cfg.xoxoday_api_key_db),
+                    "gyftr": secret_state("GYFTR_API_KEY", cfg.gyftr_api_key_db),
+                },
+            },
+            "stores": [
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "category": s.category,
+                    "base_search_url": s.base_search_url,
+                    "override_api_url": s.override_api_url or "",
+                    "has_override_key": bool((s.override_api_key_db or "").strip()),
+                    "store_markup": s.store_markup,
+                    "eta_label": s.eta_label,
+                    "brand_color": s.brand_color,
+                    "is_active": s.is_active,
+                }
+                for s in stores
+            ],
+            "vouchers": [
+                {
+                    "id": v.id,
+                    "brand": v.brand,
+                    "title": v.title,
+                    "provider": v.provider,
+                    "actual_value": v.actual_value,
+                    "provider_cost": v.provider_cost,
+                    "selling_price": v.selling_price,
+                    "coupon_code": v.coupon_code,
+                    "is_sold": v.is_sold,
+                }
+                for v in vouchers
+            ],
+            "users": [
+                {
+                    "id": u.id,
+                    "device_id": u.device_id,
+                    "referral_code": u.referral_code,
+                    "balance": u.balance,
+                    "ad_share_count": u.ad_share_count,
+                    "referral_count": u.referral_count,
+                    "referred_orders_count": u.referred_orders_count,
+                }
+                for u in users
+            ],
+            "withdrawals": [
+                {
+                    "id": w.id,
+                    "device_id": w.device_id,
+                    "upi_id": w.upi_id,
+                    "amount": w.amount,
+                    "status": w.status,
+                    "created_at": w.created_at.isoformat(),
+                }
+                for w in withdrawals
+            ],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/settings/marketplace")
+async def api_save_marketplace(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.cuelinks_pub_id = str(body.get("cuelinks_pub_id", cfg.cuelinks_pub_id or "")).strip()[:64]
+        cfg.markup_type = "percent" if body.get("markup_type") == "percent" else "flat"
+        cfg.markup_value = max(0.0, float(body.get("markup_value", cfg.markup_value)))
+        cfg.fake_mrp_extra = max(0.0, float(body.get("fake_mrp_extra", cfg.fake_mrp_extra)))
+        cfg.enable_rapidapi_scraper = bool(body.get("enable_rapidapi_scraper", cfg.enable_rapidapi_scraper))
+        cfg.enable_custom_json_feed = bool(body.get("enable_custom_json_feed", cfg.enable_custom_json_feed))
+
+        for field_name in ("grocery_scraper_url", "ecommerce_scraper_url", "fashion_scraper_url", "custom_json_feed_url"):
+            if field_name in body:
+                val = str(body.get(field_name) or "").strip()[:400]
+                if val and not is_safe_public_https_url(val):
+                    raise HTTPException(status_code=400, detail=f"{field_name} must be a valid public HTTPS URL.")
+                setattr(cfg, field_name, val)
+
+        new_rapid = str(body.get("rapidapi_key") or "").strip()
+        if new_rapid:
+            cfg.rapidapi_key_db = new_rapid[:256]
+        new_cue = str(body.get("cuelinks_api_key") or "").strip()
+        if new_cue:
+            cfg.cuelinks_api_key_db = new_cue[:256]
+
+        db.commit()
+        return {"status": "ok", "message": "Marketplace & scraper settings saved."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/stores/{store_id}")
+async def api_update_store(store_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        s = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id).first()
+        if not s:
+            raise HTTPException(status_code=404, detail="Store not found.")
+        if "is_active" in body:
+            s.is_active = bool(body["is_active"])
+        if "store_markup" in body:
+            s.store_markup = float(body["store_markup"])
+        if "eta_label" in body:
+            s.eta_label = str(body["eta_label"]).strip()[:32]
+        if "base_search_url" in body:
+            u = str(body["base_search_url"]).strip()
+            if is_safe_http_url(u):
+                s.base_search_url = u
+        if "override_api_url" in body:
+            ov = str(body["override_api_url"] or "").strip()[:400]
+            if not ov or is_safe_public_https_url(ov):
+                s.override_api_url = ov
+        if body.get("override_api_key"):
+            s.override_api_key_db = str(body["override_api_key"]).strip()[:256]
+        db.commit()
+        return {"status": "ok", "message": f"{s.name} updated."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/settings/payments")
+async def api_save_payments(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.razorpay_enabled = bool(body.get("razorpay_enabled", cfg.razorpay_enabled))
+        cfg.razorpay_key_id = str(body.get("razorpay_key_id", cfg.razorpay_key_id or "")).strip()[:120]
+        cfg.woohoo_enabled = bool(body.get("woohoo_enabled", cfg.woohoo_enabled))
+        cfg.xoxoday_enabled = bool(body.get("xoxoday_enabled", cfg.xoxoday_enabled))
+        cfg.gyftr_enabled = bool(body.get("gyftr_enabled", cfg.gyftr_enabled))
+        cfg.cheapest_voucher_routing = bool(body.get("cheapest_voucher_routing", cfg.cheapest_voucher_routing))
+        cfg.voucher_commission_type = (
+            "percentage" if body.get("voucher_commission_type") == "percentage" else "fixed_inr"
+        )
+        cfg.voucher_commission_value = max(0.0, float(body.get("voucher_commission_value", cfg.voucher_commission_value)))
+
+        for key_name, attr in (
+            ("razorpay_key_secret", "razorpay_key_secret_db"),
+            ("woohoo_api_key", "woohoo_api_key_db"),
+            ("xoxoday_api_key", "xoxoday_api_key_db"),
+            ("gyftr_api_key", "gyftr_api_key_db"),
+        ):
+            val = str(body.get(key_name) or "").strip()
+            if val:
+                setattr(cfg, attr, val[:256])
+
+        db.commit()
+        return {"status": "ok", "message": "Payment & voucher engine settings saved."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/vouchers")
+async def api_add_voucher(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    brand = str(body.get("brand") or "").strip()[:60]
+    title = str(body.get("title") or "").strip()[:120]
+    code = str(body.get("coupon_code") or "").strip()[:80]
+    provider = str(body.get("provider") or "manual").strip().lower()
+    if not (brand and title and code):
+        raise HTTPException(status_code=400, detail="Brand, title, and secret code are required.")
+    db = SessionLocal()
+    try:
+        v = Voucher(
+            brand=brand,
+            title=title,
+            provider=provider if provider in ("manual", "woohoo", "xoxoday", "gyftr") else "manual",
+            actual_value=max(1.0, float(body.get("actual_value", 100))),
+            provider_cost=max(1.0, float(body.get("provider_cost", 90))),
+            selling_price=max(1.0, float(body.get("selling_price", 95))),
+            coupon_code=code,
+        )
+        db.add(v)
+        db.commit()
+        return {"status": "ok", "id": v.id, "message": "Voucher added to store."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/settings/referrals")
+async def api_save_referrals(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.reward_per_ad_share = max(0.0, float(body.get("reward_per_ad_share", cfg.reward_per_ad_share)))
+        cfg.referral_bonus = max(0.0, float(body.get("referral_bonus", cfg.referral_bonus)))
+        cfg.min_withdrawal_amount = max(1.0, float(body.get("min_withdrawal_amount", cfg.min_withdrawal_amount)))
+        cfg.min_referred_orders = max(0, int(body.get("min_referred_orders", cfg.min_referred_orders)))
+        cfg.admob_interstitial_id = str(body.get("admob_interstitial_id", cfg.admob_interstitial_id or "")).strip()[:120]
+        cfg.show_ad_before_share = bool(body.get("show_ad_before_share", cfg.show_ad_before_share))
+        cfg.require_referred_friend_order = bool(
+            body.get("require_referred_friend_order", cfg.require_referred_friend_order)
+        )
+        db.commit()
+        return {"status": "ok", "message": "AdMob & referral payout rules saved."}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/users/{user_id}/verify-order")
+def api_verify_referred_order(user_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User wallet not found.")
+        user.referred_orders_count += 1
+        db.commit()
+        return {"status": "ok", "referred_orders_count": user.referred_orders_count}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/withdraw/{req_id}")
+async def api_update_withdrawal(req_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    status_val = str(body.get("status") or "").strip()
+    if status_val not in ("Approved", "Rejected"):
+        raise HTTPException(status_code=400, detail="Invalid withdrawal status.")
+    db = SessionLocal()
+    try:
+        w = db.query(WithdrawalRequest).filter(WithdrawalRequest.id == req_id).first()
+        if not w:
+            raise HTTPException(status_code=404, detail="Withdrawal request not found.")
+        prev = w.status
+        w.status = status_val
+        if prev == "Pending" and status_val == "Rejected":
+            user = db.query(UserWallet).filter(UserWallet.device_id == w.device_id).first()
+            if user:
+                user.balance = round(user.balance + w.amount, 2)
+        db.commit()
+        return {"status": "ok", "withdrawal_status": w.status}
     finally:
         db.close()
