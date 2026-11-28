@@ -11,6 +11,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: apk-build
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -37,15 +41,15 @@ jobs:
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
-          # Ensure minSdk is at least 23 for AdMob, Geolocator, and Razorpay
+          # Ensure minSdk is at least 24 for GMA SDK v25, Geolocator, and Razorpay
           if [ -f android/app/build.gradle.kts ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle.kts
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle.kts
           elif [ -f android/app/build.gradle ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle
-            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle
           fi
 
-          # Allow third-party Android SDK namespace compatibility on AGP 8+
+          # Allow third-party Android SDK namespace compatibility on modern AGP
           if [ -f android/gradle.properties ]; then
             grep -q "android.packageNamespacingViolationRestriction" android/gradle.properties || \
               echo "android.packageNamespacingViolationRestriction=NON_FATAL" >> android/gradle.properties
