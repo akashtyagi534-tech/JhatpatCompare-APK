@@ -4,14 +4,18 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:in_app_update/in_app_update.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:razorpay_flutter/razorpay_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -19,7 +23,16 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-import 'jhatpat_extras.dart';
+const List<String> kPreferredStoreOptions = [
+  'Auto',
+  'Blinkit',
+  'Zepto',
+  'Flipkart Minutes',
+  'BigBasket',
+  'Instamart',
+  'Swiggy',
+  'Zomato',
+];
 
 // Dynamically injected by GitHub Actions:
 // https://github.com/akashtyagi534-tech/JhatpatCompare-APK
@@ -5770,6 +5783,1656 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           ),
         ],
       ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PUSH & LOCAL NOTIFICATION SERVICE (Safe Firebase FCM + Price-Drop Alerts)
+// ---------------------------------------------------------------------------
+class JhatpatNotificationService {
+  JhatpatNotificationService._();
+  static final JhatpatNotificationService instance = JhatpatNotificationService._();
+
+  final FlutterLocalNotificationsPlugin _local = FlutterLocalNotificationsPlugin();
+  bool _initialized = false;
+
+  Future<void> init({
+    required String baseUrl,
+    required String deviceId,
+    String pincode = '482001',
+  }) async {
+    if (_initialized) return;
+    _initialized = true;
+
+    try {
+      const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const initSettings = InitializationSettings(android: androidSettings);
+      await _local.initialize(initSettings);
+      final androidPlugin =
+          _local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      await androidPlugin?.requestNotificationsPermission();
+    } catch (_) {}
+
+    // Safe Firebase init — never crashes if google-services.json is absent
+    try {
+      await Firebase.initializeApp();
+      final messaging = FirebaseMessaging.instance;
+      await messaging.requestPermission(alert: true, badge: true, sound: true);
+      try {
+        await messaging.subscribeToTopic('jhatpat_deals');
+      } catch (_) {}
+
+      final token = await messaging.getToken();
+      if (token != null && token.isNotEmpty) {
+        try {
+          await http
+              .post(
+                Uri.parse('$baseUrl/api/notifications/register-token'),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode({
+                  'device_id': deviceId,
+                  'fcm_token': token,
+                  'pincode': pincode,
+                  'platform': 'android',
+                }),
+              )
+              .timeout(const Duration(seconds: 8));
+        } catch (_) {}
+      }
+
+      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        final title = message.notification?.title ?? 'JhatpatCompare Deal Alert ⚡';
+        final body = message.notification?.body ?? 'Fresh price drop available near you!';
+        showLocalAlert(title: title, body: body);
+      });
+    } catch (_) {
+      // Gracefully ignore when google-services.json is not yet configured
+    }
+  }
+
+  Future<void> showLocalAlert({
+    required String title,
+    required String body,
+  }) async {
+    try {
+      const androidDetails = AndroidNotificationDetails(
+        'jhatpat_deals_channel',
+        'JhatpatCompare Deal Alerts',
+        channelDescription: 'Live price drops and daily deal broadcasts',
+        importance: Importance.high,
+        priority: Priority.high,
+      );
+      const details = NotificationDetails(android: androidDetails);
+      await _local.show(
+        DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        title,
+        body,
+        details,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> showPriceDropAlert({
+    required String productName,
+    required num oldPrice,
+    required num newPrice,
+    required String storeName,
+  }) async {
+    final drop = (oldPrice - newPrice).round();
+    if (drop <= 0) return;
+    await showLocalAlert(
+      title: 'Price Dropped ₹$drop! 🔥',
+      body: '$productName is now ₹$newPrice on $storeName (was ₹$oldPrice).',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CAMERA BARCODE SCANNER SCREEN
+// ---------------------------------------------------------------------------
+class BarcodeScannerScreen extends StatefulWidget {
+  final String baseUrl;
+  final bool isHindi;
+
+  const BarcodeScannerScreen({
+    super.key,
+    required this.baseUrl,
+    required this.isHindi,
+  });
+
+  @override
+  State<BarcodeScannerScreen> createState() => _BarcodeScannerScreenState();
+}
+
+class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
+  final MobileScannerController _scannerCtrl = MobileScannerController();
+  final TextEditingController _manualCtrl = TextEditingController();
+  bool _resolving = false;
+  String? _statusMsg;
+
+  @override
+  void dispose() {
+    _scannerCtrl.dispose();
+    _manualCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _lookupBarcode(String rawCode) async {
+    final code = rawCode.trim();
+    if (code.isEmpty || _resolving) return;
+    setState(() {
+      _resolving = true;
+      _statusMsg = widget.isHindi ? 'बारकोड खोजा जा रहा है ($code)...' : 'Looking up barcode ($code)...';
+    });
+
+    try {
+      final res = await http
+          .get(Uri.parse('${widget.baseUrl}/api/barcode/${Uri.encodeComponent(code)}'))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final found = data['found'] == true;
+        final query = (data['search_query'] ?? data['product_name'] ?? '').toString().trim();
+        if (found && query.isNotEmpty && mounted) {
+          Navigator.of(context).pop(<String, String>{
+            'query': query,
+            'category': (data['category'] ?? 'grocery').toString(),
+          });
+          return;
+        }
+        if (mounted) {
+          setState(() {
+            _statusMsg = (data['message'] ?? 'Barcode not found. Try typing product name.').toString();
+          });
+        }
+      } else if (mounted) {
+        setState(() => _statusMsg = 'Could not resolve barcode (${res.statusCode}).');
+      }
+    } catch (_) {
+      if (mounted) setState(() => _statusMsg = 'Network error while looking up barcode.');
+    } finally {
+      if (mounted) setState(() => _resolving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0F172A),
+        foregroundColor: Colors.white,
+        title: Text(
+          widget.isHindi ? 'बारकोड स्कैन करें' : 'Scan Product Barcode',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Toggle Flash',
+            onPressed: () => _scannerCtrl.toggleTorch(),
+            icon: const Icon(Icons.flash_on_rounded),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Stack(
+              children: [
+                MobileScanner(
+                  controller: _scannerCtrl,
+                  onDetect: (capture) {
+                    if (_resolving) return;
+                    for (final barcode in capture.barcodes) {
+                      final val = barcode.rawValue;
+                      if (val != null && val.trim().isNotEmpty) {
+                        _lookupBarcode(val.trim());
+                        break;
+                      }
+                    }
+                  },
+                ),
+                Center(
+                  child: Container(
+                    width: 240,
+                    height: 140,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: const Color(0xFF10B981), width: 3),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                ),
+                if (_resolving)
+                  Container(
+                    color: Colors.black54,
+                    child: const Center(
+                      child: CircularProgressIndicator(color: Color(0xFF10B981)),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Container(
+            color: Colors.white,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_statusMsg != null) ...[
+                  Text(
+                    _statusMsg!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _manualCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          hintText: widget.isHindi
+                              ? 'या बारकोड नंबर डालें (उदा. 8901725111113)'
+                              : 'Or enter barcode (e.g. 8901725111113)',
+                          isDense: true,
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _resolving ? null : () => _lookupBarcode(_manualCtrl.text),
+                      style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                      child: Text(widget.isHindi ? 'खोजें' : 'Lookup'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DEAL NOTIFICATIONS & PRICE ALERTS SCREEN
+// ---------------------------------------------------------------------------
+class DealsNotificationsScreen extends StatefulWidget {
+  final String baseUrl;
+  final bool isHindi;
+  final ValueChanged<String> onSearchDeal;
+
+  const DealsNotificationsScreen({
+    super.key,
+    required this.baseUrl,
+    required this.isHindi,
+    required this.onSearchDeal,
+  });
+
+  @override
+  State<DealsNotificationsScreen> createState() => _DealsNotificationsScreenState();
+}
+
+class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
+  bool _loading = true;
+  List<Map<String, dynamic>> _items = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http
+          .get(Uri.parse('${widget.baseUrl}/api/notifications'))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final raw = (decoded['notifications'] as List<dynamic>? ?? []);
+        setState(() {
+          _items = raw.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        });
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Text(
+          widget.isHindi ? 'डील अलर्ट्स और ऑफर' : 'Deal Alerts & Broadcasts',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+        ),
+        actions: [
+          IconButton(onPressed: _load, icon: const Icon(Icons.refresh)),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator(color: Color(0xFF059669)))
+          : _items.isEmpty
+              ? Center(
+                  child: Text(
+                    widget.isHindi ? 'अभी कोई नया अलर्ट नहीं है।' : 'No deal alerts right now.',
+                    style: const TextStyle(color: Color(0xFF64748B)),
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.all(14),
+                  itemCount: _items.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (_, idx) {
+                    final n = _items[idx];
+                    final title = (n['title'] ?? 'Hot Deal').toString();
+                    final body = (n['body'] ?? '').toString();
+                    final searchQ = (n['search_query'] ?? '').toString().trim();
+                    final dealUrl = (n['deal_url'] ?? '').toString().trim();
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(7),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFECFDF5),
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: const Icon(
+                                  Icons.notifications_active_rounded,
+                                  color: Color(0xFF059669),
+                                  size: 18,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  title,
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF0F172A),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (body.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              body,
+                              style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+                            ),
+                          ],
+                          if (searchQ.isNotEmpty || dealUrl.startsWith('http')) ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                if (searchQ.isNotEmpty)
+                                  FilledButton.icon(
+                                    onPressed: () {
+                                      Navigator.of(context).pop();
+                                      widget.onSearchDeal(searchQ);
+                                    },
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: const Color(0xFF059669),
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                    ),
+                                    icon: const Icon(Icons.search, size: 16),
+                                    label: Text(
+                                      widget.isHindi ? 'डील तुलना करें' : 'Compare Deal',
+                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                    ),
+                                  ),
+                                if (dealUrl.startsWith('http')) ...[
+                                  const SizedBox(width: 8),
+                                  OutlinedButton.icon(
+                                    onPressed: () {
+                                      final uri = Uri.tryParse(dealUrl);
+                                      if (uri != null) {
+                                        launchUrl(uri, mode: LaunchMode.externalApplication);
+                                      }
+                                    },
+                                    icon: const Icon(Icons.open_in_new, size: 15),
+                                    label: Text(
+                                      widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
+                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DAILY SCRATCH CARD REWARD WIDGET (1x / IST Day)
+// ---------------------------------------------------------------------------
+class DailyScratchCardWidget extends StatefulWidget {
+  final String baseUrl;
+  final String deviceId;
+  final String? authToken;
+  final bool isHindi;
+  final VoidCallback onRewardClaimed;
+
+  const DailyScratchCardWidget({
+    super.key,
+    required this.baseUrl,
+    required this.deviceId,
+    required this.authToken,
+    required this.isHindi,
+    required this.onRewardClaimed,
+  });
+
+  @override
+  State<DailyScratchCardWidget> createState() => _DailyScratchCardWidgetState();
+}
+
+class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
+  bool _loading = true;
+  bool _claiming = false;
+  bool _claimedToday = false;
+  num _rewardAmount = 0;
+  String _message = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _checkStatus();
+  }
+
+  @override
+  void didUpdateWidget(covariant DailyScratchCardWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.deviceId != widget.deviceId || oldWidget.authToken != widget.authToken) {
+      _checkStatus();
+    }
+  }
+
+  Map<String, String> _headers() {
+    return {
+      'Content-Type': 'application/json',
+      if (widget.authToken != null && widget.authToken!.isNotEmpty)
+        'Authorization': 'Bearer ${widget.authToken}',
+    };
+  }
+
+  Future<void> _checkStatus() async {
+    if (widget.deviceId.isEmpty) return;
+    setState(() => _loading = true);
+    try {
+      final uri = Uri.parse('${widget.baseUrl}/api/scratch-card/status')
+          .replace(queryParameters: {'device_id': widget.deviceId});
+      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        setState(() {
+          _claimedToday = data['claimed_today'] == true;
+          _rewardAmount = (data['today_reward'] ?? data['reward_amount'] ?? 0) as num;
+        });
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _claim() async {
+    if (_claiming || _claimedToday) return;
+    setState(() => _claiming = true);
+    try {
+      final res = await http
+          .post(
+            Uri.parse('${widget.baseUrl}/api/scratch-card/claim'),
+            headers: _headers(),
+            body: jsonEncode({'device_id': widget.deviceId}),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        setState(() {
+          _claimedToday = true;
+          _rewardAmount = (data['reward_amount'] ?? 0) as num;
+          _message = (data['message'] ?? '').toString();
+        });
+        widget.onRewardClaimed();
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _claiming = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: _claimedToday
+              ? [const Color(0xFFECFDF5), const Color(0xFFD1FAE5)]
+              : [const Color(0xFFFEF3C7), const Color(0xFFFDE68A)],
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: _claimedToday ? const Color(0xFF6EE7B7) : const Color(0xFFF59E0B),
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(
+              _claimedToday ? Icons.celebration_rounded : Icons.card_giftcard_rounded,
+              color: _claimedToday ? const Color(0xFF059669) : const Color(0xFFD97706),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _claimedToday
+                      ? (widget.isHindi
+                          ? 'आज का बोनस ₹$_rewardAmount मिला!'
+                          : 'Won ₹$_rewardAmount Today!')
+                      : (widget.isHindi
+                          ? 'डेली स्क्रैच कार्ड — ₹1 से ₹10 जीतें!'
+                          : 'Daily Scratch Card — Win ₹1 to ₹10!'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _claimedToday
+                      ? (_message.isNotEmpty
+                          ? _message
+                          : (widget.isHindi ? 'कल फिर नया स्क्रैच कार्ड खुलेगा' : 'Come back tomorrow for your next reward'))
+                      : (widget.isHindi ? 'वॉलेट में तुरंत कैशबैक जोड़ें' : 'Tap to scratch & credit your wallet'),
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                ),
+              ],
+            ),
+          ),
+          if (!_claimedToday)
+            FilledButton(
+              onPressed: _claiming ? null : _claim,
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFD97706),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              child: Text(
+                _claiming ? '...' : (widget.isHindi ? 'स्क्रैच करें' : 'Scratch'),
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TAB 2: SMART MULTI-ITEM BASKET OPTIMIZER + AI LIST / CART PHOTO SCANNER
+// ---------------------------------------------------------------------------
+class SmartBasketTab extends StatefulWidget {
+  final String baseUrl;
+  final String pincode;
+  final bool isHindi;
+  final List<Map<String, dynamic>> items;
+  final ValueChanged<List<Map<String, dynamic>>> onItemsChanged;
+  final void Function(String title, String url) onOpenCheckout;
+  final void Function(num savingAmount, String storeName) onTrackSaving;
+
+  const SmartBasketTab({
+    super.key,
+    required this.baseUrl,
+    required this.pincode,
+    required this.isHindi,
+    required this.items,
+    required this.onItemsChanged,
+    required this.onOpenCheckout,
+    required this.onTrackSaving,
+  });
+
+  @override
+  State<SmartBasketTab> createState() => _SmartBasketTabState();
+}
+
+class _SmartBasketTabState extends State<SmartBasketTab> {
+  final TextEditingController _addCtrl = TextEditingController();
+  final ImagePicker _picker = ImagePicker();
+  bool _comparing = false;
+  bool _scanning = false;
+  Map<String, dynamic>? _comparison;
+  String? _error;
+
+  static const List<String> _quickStaples = [
+    'Amul Taaza Toned Milk 1L',
+    'Aashirvaad Shudh Chakki Atta 5kg',
+    'Amul Malai Fresh Paneer 200g',
+    'Tata Sampann Toor Dal 1kg',
+    'Fortune Sunlite Sunflower Oil 1L',
+    'Harvest Gold White Bread 400g',
+  ];
+
+  @override
+  void dispose() {
+    _addCtrl.dispose();
+    super.dispose();
+  }
+
+  void _addItem(String rawName) {
+    final name = rawName.trim();
+    if (name.isEmpty) return;
+    final next = widget.items.map((e) => Map<String, dynamic>.from(e)).toList();
+    final idx = next.indexWhere((e) => (e['query'] ?? '').toString().toLowerCase() == name.toLowerCase());
+    if (idx >= 0) {
+      next[idx]['qty'] = ((next[idx]['qty'] ?? 1) as num).toInt() + 1;
+    } else {
+      next.add({'query': name, 'qty': 1});
+    }
+    _addCtrl.clear();
+    widget.onItemsChanged(next);
+  }
+
+  void _updateQty(int idx, int delta) {
+    final next = widget.items.map((e) => Map<String, dynamic>.from(e)).toList();
+    final cur = ((next[idx]['qty'] ?? 1) as num).toInt() + delta;
+    if (cur <= 0) {
+      next.removeAt(idx);
+    } else {
+      next[idx]['qty'] = cur;
+    }
+    widget.onItemsChanged(next);
+  }
+
+  Future<void> _scanListImage(ImageSource source) async {
+    try {
+      final XFile? file = await _picker.pickImage(source: source, imageQuality: 78, maxWidth: 1280);
+      if (file == null) return;
+      setState(() {
+        _scanning = true;
+        _error = null;
+      });
+      final bytes = await File(file.path).readAsBytes();
+      final b64 = base64Encode(bytes);
+      final res = await http
+          .post(
+            Uri.parse('${widget.baseUrl}/api/scan-list'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'image_base64': b64,
+              'mime_type': 'image/jpeg',
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
+
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final detected = (data['items'] as List<dynamic>? ?? []);
+        if (detected.isNotEmpty) {
+          final next = widget.items.map((e) => Map<String, dynamic>.from(e)).toList();
+          for (final raw in detected) {
+            final item = raw as Map<String, dynamic>;
+            final q = (item['query'] ?? item['name'] ?? '').toString().trim();
+            final qty = ((item['qty'] ?? 1) as num).toInt().clamp(1, 20);
+            if (q.isEmpty) continue;
+            final existing = next.indexWhere((e) => e['query'].toString().toLowerCase() == q.toLowerCase());
+            if (existing >= 0) {
+              next[existing]['qty'] = ((next[existing]['qty'] ?? 1) as num).toInt() + qty;
+            } else {
+              next.add({'query': q, 'qty': qty});
+            }
+          }
+          widget.onItemsChanged(next);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('AI detected ${detected.length} items! Comparing basket...')),
+            );
+          }
+          await _compareBasket(overrideItems: next);
+        } else if (mounted) {
+          setState(() => _error = 'Could not read items from image. Try a clearer photo.');
+        }
+      } else if (mounted) {
+        setState(() => _error = 'AI scan failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Unable to scan list right now.');
+    } finally {
+      if (mounted) setState(() => _scanning = false);
+    }
+  }
+
+  Future<void> _compareBasket({List<Map<String, dynamic>>? overrideItems}) async {
+    final activeItems = overrideItems ?? widget.items;
+    if (activeItems.isEmpty) return;
+    setState(() {
+      _comparing = true;
+      _error = null;
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('jhatpat_last_basket', jsonEncode(activeItems));
+
+      final res = await http
+          .post(
+            Uri.parse('${widget.baseUrl}/api/basket/compare'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'pincode': widget.pincode,
+              'items': activeItems,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode == 200 && mounted) {
+        setState(() {
+          _comparison = jsonDecode(res.body) as Map<String, dynamic>;
+        });
+      } else if (mounted) {
+        setState(() => _error = 'Could not compare basket (${res.statusCode}).');
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Network error comparing basket.');
+    } finally {
+      if (mounted) setState(() => _comparing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stores = (_comparison?['stores'] as List<dynamic>? ?? []);
+    final bestStore = _comparison?['best_store'] as Map<String, dynamic>?;
+    final maxSavings = ((_comparison?['max_savings'] ?? 0) as num).round();
+
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Text(
+          widget.isHindi ? 'स्मार्ट बास्केट ऑप्टिमाइज़र' : 'Smart Basket Optimizer',
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        actions: [
+          if (widget.items.isNotEmpty)
+            TextButton(
+              onPressed: () {
+                widget.onItemsChanged([]);
+                setState(() => _comparison = null);
+              },
+              child: Text(widget.isHindi ? 'खाली करें' : 'Clear'),
+            ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(14),
+        children: [
+          // Add Item + AI Photo Scan Bar
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _addCtrl,
+                        onSubmitted: _addItem,
+                        decoration: InputDecoration(
+                          hintText: widget.isHindi
+                              ? 'आइटम जोड़ें (उदा. Amul Milk 1L)'
+                              : 'Add item (e.g. Amul Milk 1L, Atta 5kg)',
+                          isDense: true,
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () => _addItem(_addCtrl.text),
+                      style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                      child: const Icon(Icons.add),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _scanning ? null : () => _scanListImage(ImageSource.camera),
+                        icon: const Icon(Icons.camera_alt_outlined, size: 17),
+                        label: Text(
+                          widget.isHindi ? 'लिस्ट फोटो खींचें' : 'Scan List Photo',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _scanning ? null : () => _scanListImage(ImageSource.gallery),
+                        icon: const Icon(Icons.photo_library_outlined, size: 17),
+                        label: Text(
+                          widget.isHindi ? 'कार्ट स्क्रीनशॉट' : 'Cart Screenshot',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_scanning) ...[
+                  const SizedBox(height: 10),
+                  const LinearProgressIndicator(color: Color(0xFF059669)),
+                ],
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _quickStaples.map((s) {
+                    return ActionChip(
+                      label: Text('+ ${s.split(' ').take(3).join(' ')}', style: const TextStyle(fontSize: 11)),
+                      onPressed: () => _addItem(s),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          if (widget.items.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '${widget.isHindi ? 'आपकी बास्केट' : 'Your Basket'} (${widget.items.length})',
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 8),
+                  ...List.generate(widget.items.length, (i) {
+                    final it = widget.items[i];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              (it['query'] ?? '').toString(),
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _updateQty(i, -1),
+                            icon: const Icon(Icons.remove_circle_outline, size: 20),
+                          ),
+                          Text('${it['qty'] ?? 1}', style: const TextStyle(fontWeight: FontWeight.w800)),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _updateQty(i, 1),
+                            icon: const Icon(Icons.add_circle_outline, size: 20, color: Color(0xFF059669)),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 10),
+                  FilledButton.icon(
+                    onPressed: _comparing ? null : () => _compareBasket(),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF059669),
+                      padding: const EdgeInsets.symmetric(vertical: 13),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    icon: const Icon(Icons.compare_arrows_rounded),
+                    label: Text(
+                      _comparing
+                          ? (widget.isHindi ? 'सबसे सस्ता स्टोर खोज रहे हैं...' : 'Comparing across stores...')
+                          : (widget.isHindi ? 'पूरी बास्केट तुलना करें' : 'Compare Full Basket'),
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          if (_error != null) ...[
+            const SizedBox(height: 10),
+            Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w600)),
+          ],
+
+          if (bestStore != null) ...[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: const Color(0xFF065F46),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10B981),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      maxSavings > 0
+                          ? 'BEST BASKET • Save ₹$maxSavings'
+                          : 'CHEAPEST BASKET WINNER',
+                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        (bestStore['platform'] ?? '').toString(),
+                        style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900),
+                      ),
+                      Text(
+                        '₹${bestStore['grand_total']}',
+                        style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w900),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Items: ₹${bestStore['items_subtotal']} + Delivery: ₹${bestStore['delivery_fee']} • ${bestStore['delivery_time']}',
+                    style: const TextStyle(color: Color(0xFFD1FAE5), fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () {
+                            if (maxSavings > 0) {
+                              widget.onTrackSaving(maxSavings, (bestStore['platform'] ?? '').toString());
+                            }
+                            final url = (bestStore['checkout_url'] ?? '').toString();
+                            if (url.startsWith('http')) {
+                              widget.onOpenCheckout('${bestStore['platform']} Basket', url);
+                            }
+                          },
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            foregroundColor: const Color(0xFF065F46),
+                          ),
+                          child: Text(
+                            widget.isHindi
+                                ? '${bestStore['platform']} पर ऑर्डर करें'
+                                : 'Buy Cheapest on ${bestStore['platform']}',
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        onPressed: () {
+                          Share.share(
+                            'I just saved ₹$maxSavings on my grocery basket using JhatpatCompare! Best store: ${bestStore['platform']} at ₹${bestStore['grand_total']}.',
+                          );
+                        },
+                        style: IconButton.styleFrom(backgroundColor: const Color(0xFF047857)),
+                        icon: const Icon(Icons.share, color: Colors.white),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          if (stores.length > 1) ...[
+            const SizedBox(height: 12),
+            ...stores.skip(1).map((raw) {
+              final st = raw as Map<String, dynamic>;
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${st['platform']} • ${st['delivery_time']}',
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                          ),
+                          Text(
+                            'Matched ${st['matched_count']}/${st['total_requested']} items · Delivery ₹${st['delivery_fee']}',
+                            style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '₹${st['grand_total']}',
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                        ),
+                        if (((st['extra_vs_cheapest'] ?? 0) as num) > 0)
+                          Text(
+                            '+₹${st['extra_vs_cheapest']} more',
+                            style: const TextStyle(fontSize: 11, color: Color(0xFFDC2626), fontWeight: FontWeight.w700),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ZERO-OTP MOBILE (+91) + PASSWORD & GOOGLE CLOUD ACCOUNT SCREEN
+// ---------------------------------------------------------------------------
+class CloudAuthScreen extends StatefulWidget {
+  final String baseUrl;
+  final String deviceId;
+  final String preferredStore;
+  final bool isHindi;
+  final void Function(String token, Map<String, dynamic> user) onAuthenticated;
+
+  const CloudAuthScreen({
+    super.key,
+    required this.baseUrl,
+    required this.deviceId,
+    required this.preferredStore,
+    required this.isHindi,
+    required this.onAuthenticated,
+  });
+
+  @override
+  State<CloudAuthScreen> createState() => _CloudAuthScreenState();
+}
+
+class _CloudAuthScreenState extends State<CloudAuthScreen> {
+  String _mode = 'login'; // 'login' | 'signup' | 'google'
+  final TextEditingController _nameCtrl = TextEditingController();
+  final TextEditingController _mobileCtrl = TextEditingController();
+  final TextEditingController _passCtrl = TextEditingController();
+  final TextEditingController _emailCtrl = TextEditingController();
+  bool _obscure = true;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _mobileCtrl.dispose();
+    _passCtrl.dispose();
+    _emailCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      late http.Response res;
+      if (_mode == 'signup') {
+        res = await http
+            .post(
+              Uri.parse('${widget.baseUrl}/api/auth/register'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'full_name': _nameCtrl.text.trim(),
+                'mobile_number': _mobileCtrl.text.trim(),
+                'password': _passCtrl.text,
+                'device_id': widget.deviceId,
+                'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
+              }),
+            )
+            .timeout(const Duration(seconds: 12));
+      } else if (_mode == 'google') {
+        res = await http
+            .post(
+              Uri.parse('${widget.baseUrl}/api/auth/google'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'full_name': _nameCtrl.text.trim(),
+                'email': _emailCtrl.text.trim(),
+                'mobile_number': _mobileCtrl.text.trim(),
+                'device_id': widget.deviceId,
+                'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
+              }),
+            )
+            .timeout(const Duration(seconds: 12));
+      } else {
+        res = await http
+            .post(
+              Uri.parse('${widget.baseUrl}/api/auth/login'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'mobile_number': _mobileCtrl.text.trim(),
+                'password': _passCtrl.text,
+                'device_id': widget.deviceId,
+              }),
+            )
+            .timeout(const Duration(seconds: 12));
+      }
+
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200 && body['token'] != null && body['user'] != null) {
+        final token = body['token'].toString();
+        final user = Map<String, dynamic>.from(body['user'] as Map);
+        widget.onAuthenticated(token, user);
+        if (mounted) Navigator.of(context).pop();
+      } else {
+        setState(() => _error = (body['detail'] ?? 'Authentication failed. Check your details.').toString());
+      }
+    } catch (_) {
+      setState(() => _error = 'Could not reach server. Please try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Text(
+          widget.isHindi ? 'क्लाउड अकाउंट सिंक (बिना OTP)' : 'Cloud Wallet Login (Zero-OTP)',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(18),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  widget.isHindi
+                      ? 'वॉलेट, स्क्रैच रिवॉर्ड्स और पसंदीदा स्टोर को हमेशा सेव रखें'
+                      : 'Keep your Wallet Balance, Scratch Rewards & Preferred Store synced across devices',
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
+                ),
+                const SizedBox(height: 14),
+                SegmentedButton<String>(
+                  segments: [
+                    ButtonSegment(value: 'login', label: Text(widget.isHindi ? 'लॉगिन' : 'Sign In')),
+                    ButtonSegment(value: 'signup', label: Text(widget.isHindi ? 'नया खाता' : 'Sign Up')),
+                    const ButtonSegment(value: 'google', label: Text('Google')),
+                  ],
+                  selected: {_mode},
+                  onSelectionChanged: (s) => setState(() {
+                    _mode = s.first;
+                    _error = null;
+                  }),
+                ),
+                const SizedBox(height: 16),
+                if (_mode == 'signup' || _mode == 'google') ...[
+                  TextField(
+                    controller: _nameCtrl,
+                    decoration: InputDecoration(
+                      labelText: widget.isHindi ? 'पूरा नाम' : 'Full Name',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (_mode == 'google') ...[
+                  TextField(
+                    controller: _emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: InputDecoration(
+                      labelText: 'Google Email (e.g. name@gmail.com)',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                TextField(
+                  controller: _mobileCtrl,
+                  keyboardType: TextInputType.phone,
+                  maxLength: 10,
+                  decoration: InputDecoration(
+                    prefixText: '+91 ',
+                    counterText: '',
+                    labelText: widget.isHindi ? '10 अंकों का मोबाइल नंबर' : '10-Digit Mobile Number',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                if (_mode != 'google') ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _passCtrl,
+                    obscureText: _obscure,
+                    decoration: InputDecoration(
+                      labelText: widget.isHindi ? 'पासवर्ड (कम से कम 6 अक्षर)' : 'Password (min 6 chars)',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      suffixIcon: IconButton(
+                        onPressed: () => setState(() => _obscure = !_obscure),
+                        icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
+                      ),
+                    ),
+                  ),
+                ],
+                if (_error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12, fontWeight: FontWeight.w600)),
+                ],
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: _busy ? null : _submit,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF059669),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: Text(
+                    _busy
+                        ? 'Please wait...'
+                        : _mode == 'signup'
+                            ? 'Create Account & Sync Wallet'
+                            : _mode == 'google'
+                                ? 'Continue with Google & Link Mobile'
+                                : 'Sign In & Restore Wallet',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ADMIN EXTRA SECTIONS: DEAL PUSH BROADCASTS + USERS & LEADS CRM
+// ---------------------------------------------------------------------------
+class AdminBroadcastsSection extends StatefulWidget {
+  final String baseUrl;
+  final String authHeader;
+  final ValueChanged<String> onMessage;
+
+  const AdminBroadcastsSection({
+    super.key,
+    required this.baseUrl,
+    required this.authHeader,
+    required this.onMessage,
+  });
+
+  @override
+  State<AdminBroadcastsSection> createState() => _AdminBroadcastsSectionState();
+}
+
+class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
+  final TextEditingController _titleCtrl = TextEditingController();
+  final TextEditingController _bodyCtrl = TextEditingController();
+  final TextEditingController _queryCtrl = TextEditingController();
+  final TextEditingController _urlCtrl = TextEditingController();
+  bool _sending = false;
+  List<Map<String, dynamic>> _list = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _bodyCtrl.dispose();
+    _queryCtrl.dispose();
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final res = await http.get(Uri.parse('${widget.baseUrl}/api/notifications'));
+      if (res.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        setState(() {
+          _list = (decoded['notifications'] as List<dynamic>? ?? [])
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _sendBroadcast() async {
+    if (_titleCtrl.text.trim().isEmpty || _bodyCtrl.text.trim().isEmpty) {
+      widget.onMessage('Enter title and message first.');
+      return;
+    }
+    setState(() => _sending = true);
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.baseUrl}/api/admin/notifications/broadcast'),
+        headers: {
+          'Authorization': widget.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'title': _titleCtrl.text.trim(),
+          'body': _bodyCtrl.text.trim(),
+          'search_query': _queryCtrl.text.trim(),
+          'deal_url': _urlCtrl.text.trim(),
+        }),
+      );
+      if (res.statusCode == 200) {
+        _titleCtrl.clear();
+        _bodyCtrl.clear();
+        _queryCtrl.clear();
+        _urlCtrl.clear();
+        widget.onMessage('Deal broadcast sent to all users!');
+        await _load();
+      } else {
+        widget.onMessage('Broadcast failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      widget.onMessage('Network error sending broadcast.');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Send Deal Push Broadcast', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _titleCtrl,
+          decoration: InputDecoration(labelText: 'Alert Title (e.g. Amul Paneer ₹79 Flash Deal!)', border: OutlineInputBorder(borderRadius: BorderRadius.circular(10))),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _bodyCtrl,
+          maxLines: 2,
+          decoration: InputDecoration(labelText: 'Deal Message', border: OutlineInputBorder(borderRadius: BorderRadius.circular(10))),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _queryCtrl,
+          decoration: InputDecoration(labelText: 'Optional Product Search Query', border: OutlineInputBorder(borderRadius: BorderRadius.circular(10))),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _urlCtrl,
+          decoration: InputDecoration(labelText: 'Optional Deal Link (https://...)', border: OutlineInputBorder(borderRadius: BorderRadius.circular(10))),
+        ),
+        const SizedBox(height: 10),
+        FilledButton.icon(
+          onPressed: _sending ? null : _sendBroadcast,
+          style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+          icon: const Icon(Icons.campaign_rounded),
+          label: Text(_sending ? 'Sending...' : 'Broadcast Deal Alert'),
+        ),
+        const SizedBox(height: 18),
+        Text('Recent Broadcasts (${_list.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        ..._list.map((n) => Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text((n['title'] ?? '').toString(), style: const TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  Text((n['body'] ?? '').toString(), style: const TextStyle(fontSize: 12, color: Color(0xFF475569))),
+                ],
+              ),
+            )),
+      ],
+    );
+  }
+}
+
+class AdminLeadsSection extends StatefulWidget {
+  final String baseUrl;
+  final String authHeader;
+  final List<dynamic> leads;
+  final VoidCallback onRefresh;
+  final ValueChanged<String> onMessage;
+
+  const AdminLeadsSection({
+    super.key,
+    required this.baseUrl,
+    required this.authHeader,
+    required this.leads,
+    required this.onRefresh,
+    required this.onMessage,
+  });
+
+  @override
+  State<AdminLeadsSection> createState() => _AdminLeadsSectionState();
+}
+
+class _AdminLeadsSectionState extends State<AdminLeadsSection> {
+  String _search = '';
+
+  Future<void> _resetUserPassword(dynamic userId, String userName) async {
+    final ctrl = TextEditingController();
+    final newPass = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Reset Password for $userName', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(labelText: 'New Temporary Password (min 6 chars)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (newPass == null || newPass.length < 6) return;
+
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.baseUrl}/api/admin/users/$userId/reset-password'),
+        headers: {
+          'Authorization': widget.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({'new_password': newPass}),
+      );
+      if (res.statusCode == 200) {
+        widget.onMessage('Password reset for $userName.');
+      } else {
+        widget.onMessage('Reset failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      widget.onMessage('Network error resetting password.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final filtered = widget.leads.where((raw) {
+      if (_search.trim().isEmpty) return true;
+      final q = _search.trim().toLowerCase();
+      final u = raw as Map<String, dynamic>;
+      return '${u['full_name'] ?? ''} ${u['mobile_number'] ?? ''} ${u['email'] ?? ''} ${u['preferred_store'] ?? ''}'
+          .toLowerCase()
+          .contains(q);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('Registered Users & Leads (${widget.leads.length})',
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+            OutlinedButton.icon(
+              onPressed: () {
+                final uri = Uri.tryParse('${widget.baseUrl}/admin');
+                if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+              },
+              icon: const Icon(Icons.download_rounded, size: 16),
+              label: const Text('CSV Export', style: TextStyle(fontSize: 12)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          onChanged: (v) => setState(() => _search = v),
+          decoration: InputDecoration(
+            hintText: 'Search by name, mobile, email, or preferred store...',
+            prefixIcon: const Icon(Icons.search, size: 18),
+            isDense: true,
+            filled: true,
+            fillColor: Colors.white,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+        ),
+        const SizedBox(height: 10),
+        if (filtered.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(20),
+            child: Center(child: Text('No registered leads yet.', style: TextStyle(color: Color(0xFF64748B)))),
+          )
+        else
+          ...filtered.map((raw) {
+            final u = raw as Map<String, dynamic>;
+            final name = (u['full_name'] ?? 'Guest User').toString();
+            final mobile = (u['mobile_number'] ?? 'N/A').toString();
+            final email = (u['email'] ?? '').toString();
+            final pref = (u['preferred_store'] ?? 'Auto').toString();
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('$name • $mobile', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                        if (email.isNotEmpty)
+                          Text(email, style: const TextStyle(fontSize: 11, color: Color(0xFF475569))),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Wallet: ₹${u['balance'] ?? 0} · Saved: ₹${u['total_money_saved'] ?? 0} · Usual: ${pref.isEmpty ? 'Auto' : pref}',
+                          style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _resetUserPassword(u['id'], name),
+                    child: const Text('Reset PW', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ),
+            );
+          }),
+      ],
     );
   }
 }
