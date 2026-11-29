@@ -2075,6 +2075,11 @@ def title_matches_query_meaningfully(title: str, query: str) -> bool:
     return len(matched) >= min(2, (len(tokens) + 1) // 2)
 
 
+RAPIDAPI_PRICE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+RAPIDAPI_CACHE_TTL_SEC = 180.0
+LIVE_STORE_PRICE_NOTE = "Live store rate • Delivery/handling fees may apply at checkout"
+
+
 async def fetch_rapidapi_items(
     endpoint_url: str,
     api_key: str,
@@ -2085,6 +2090,10 @@ async def fetch_rapidapi_items(
 ) -> list[dict[str, Any]]:
     if not endpoint_url or not api_key or not is_safe_public_https_url(endpoint_url):
         return []
+    cache_key = f"{endpoint_url}|{query.strip().lower()}|{pincode}|{category}"
+    cached = RAPIDAPI_PRICE_CACHE.get(cache_key)
+    if cached and cached[0] > time.time():
+        return [dict(x) for x in cached[1]]
     parsed = urlparse(endpoint_url)
     extracted: list[dict[str, Any]] = []
     try:
@@ -2098,6 +2107,7 @@ async def fetch_rapidapi_items(
                     "gl": "in",
                     "hl": "en",
                     "pincode": pincode,
+                    "zip": pincode,
                     "limit": "6",
                 },
                 headers={
@@ -2126,21 +2136,53 @@ async def fetch_rapidapi_items(
                     continue
 
                 offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
-                raw_price = str(
-                    offer.get("price")
+                raw_selling = str(
+                    offer.get("offer_price")
+                    or offer.get("selling_price")
+                    or offer.get("discounted_price")
+                    or offer.get("sale_price")
+                    or item.get("offer_price")
+                    or item.get("selling_price")
+                    or item.get("discounted_price")
+                    or item.get("sale_price")
+                    or item.get("final_price")
+                    or item.get("sp")
+                    or offer.get("price")
                     or item.get("product_price")
                     or item.get("price")
                     or ""
                 )
-                num_str = re.sub(r"[^0-9.]", "", raw_price.replace(",", ""))
-                try:
-                    base_price = float(num_str)
-                except ValueError:
-                    continue
+                raw_mrp = str(
+                    offer.get("original_price")
+                    or offer.get("mrp")
+                    or item.get("mrp")
+                    or item.get("product_original_price")
+                    or item.get("original_price")
+                    or item.get("list_price")
+                    or ""
+                )
+
+                def _parse_inr(val_str: str) -> float:
+                    cleaned = re.sub(r"[^0-9.]", "", val_str.replace(",", ""))
+                    try:
+                        v = float(cleaned)
+                        return v if v > 0 else 0.0
+                    except ValueError:
+                        return 0.0
+
+                parsed_selling = _parse_inr(raw_selling)
+                parsed_mrp = _parse_inr(raw_mrp)
+                if parsed_selling > 0 and parsed_mrp > 0:
+                    base_price = min(parsed_selling, parsed_mrp)
+                elif parsed_selling > 0:
+                    base_price = parsed_selling
+                else:
+                    base_price = parsed_mrp
                 if base_price <= 0:
                     continue
 
-                mrp, selling = apply_price_markup(base_price, cfg)
+                calc_mrp, selling = apply_price_markup(base_price, cfg)
+                mrp = parsed_mrp if parsed_mrp > selling else calc_mrp
                 raw_img = str(
                     item.get("product_photo")
                     or (item.get("product_photos")[0] if isinstance(item.get("product_photos"), list) and item.get("product_photos") else "")
@@ -2181,6 +2223,11 @@ async def fetch_rapidapi_items(
                         ),
                         "source": "rapidapi",
                     }
+                )
+            if extracted:
+                RAPIDAPI_PRICE_CACHE[cache_key] = (
+                    time.time() + RAPIDAPI_CACHE_TTL_SEC,
+                    [dict(x) for x in extracted],
                 )
     except Exception:
         return []
@@ -2703,6 +2750,8 @@ async def compare_products(
                 "pincode": clean_pin,
                 "category": "food",
                 "cuelinks_wrapped": cuelinks_wrapped,
+                "price_note": LIVE_STORE_PRICE_NOTE,
+                "cache_ttl_seconds": 180,
                 "no_exact_match": no_exact_food,
                 "message": (
                     f"Live Swiggy & Zomato menu prices for \"{clean_q}\" require an active RapidAPI food endpoint for pincode {clean_pin}. Order directly via verified links below (we never show guessed prices)."
@@ -2905,6 +2954,8 @@ async def compare_products(
             "pincode": clean_pin,
             "category": inferred_cat if clean_cat == "all" else clean_cat,
             "cuelinks_wrapped": cuelinks_wrapped,
+            "price_note": LIVE_STORE_PRICE_NOTE,
+            "cache_ttl_seconds": 180,
             "no_exact_match": no_exact_match,
             "message": NO_EXACT_MATCH_MESSAGE if no_exact_match else None,
             "suggested_products": get_product_suggestions(clean_q, clean_cat, 6) if no_exact_match else [],

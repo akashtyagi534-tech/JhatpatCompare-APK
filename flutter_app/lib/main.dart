@@ -58,6 +58,57 @@ const String kDefaultLiveInterstitialAdUnitId =
 const String kDefaultLiveAppOpenAdUnitId =
     'ca-app-pub-8854269216923512/3451593487';
 
+// Official Google Android Test Ad Unit IDs (automatic fallback on Error Code 3 / No-Fill before Play Store listing)
+const String kGoogleTestBannerAdUnitId =
+    'ca-app-pub-3940256099942544/6300978111';
+const String kGoogleTestInterstitialAdUnitId =
+    'ca-app-pub-3940256099942544/1033173712';
+const String kGoogleTestAppOpenAdUnitId =
+    'ca-app-pub-3940256099942544/9257395921';
+
+class AdMobStatusLogger {
+  AdMobStatusLogger._();
+  static bool _sdkInitialized = false;
+  static Future<void>? _initFuture;
+  static final List<String> logs = <String>[];
+  static String bannerStatus = 'Pending initialization';
+  static String interstitialStatus = 'Pending initialization';
+  static String appOpenStatus = 'Pending initialization';
+
+  static void log(String message) {
+    final ts = DateTime.now().toIso8601String().substring(11, 19);
+    final entry = '[$ts] $message';
+    logs.insert(0, entry);
+    if (logs.length > 40) {
+      logs.removeLast();
+    }
+    debugPrint('[JhatpatAdMob] $entry');
+  }
+
+  static Future<void> ensureInitialized() {
+    if (_sdkInitialized) return Future.value();
+    _initFuture ??= _doInitialize();
+    return _initFuture!;
+  }
+
+  static Future<void> _doInitialize() async {
+    try {
+      await MobileAds.instance
+          .initialize()
+          .timeout(const Duration(seconds: 4));
+      await MobileAds.instance.updateRequestConfiguration(
+        RequestConfiguration(
+          testDeviceIds: const <String>['EMULATOR', 'TEST_DEVICE_ID'],
+        ),
+      );
+      _sdkInitialized = true;
+      log('Google MobileAds SDK initialized & testDeviceIds registered.');
+    } catch (e) {
+      log('MobileAds initialize warning: $e');
+    }
+  }
+}
+
 const Map<String, String> kLiveNoCacheHeaders = {
   'Cache-Control': 'no-cache, no-store, must-revalidate',
   'Pragma': 'no-cache',
@@ -100,14 +151,10 @@ bool isVersionOlder(String current, String latest) {
   return false;
 }
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AdMobStatusLogger.ensureInitialized();
   runApp(const JhatpatCompareApp());
-  Future.microtask(() async {
-    try {
-      await MobileAds.instance.initialize();
-    } catch (_) {}
-  });
 }
 
 Color parseHexColor(String? hex, {Color fallback = const Color(0xFF059669)}) {
@@ -151,6 +198,7 @@ class JhatpatAppOpenAdManager {
       _appOpenAd?.dispose();
       _appOpenAd = null;
       _loadedAt = null;
+      AdMobStatusLogger.appOpenStatus = 'Disabled by Admin';
       return;
     }
 
@@ -166,6 +214,7 @@ class JhatpatAppOpenAdManager {
   }
 
   Future<void> preload() async {
+    await AdMobStatusLogger.ensureInitialized();
     try {
       http.Response res = await liveApiGet('/api/settings', timeout: const Duration(seconds: 6));
       if (res.statusCode != 200) {
@@ -182,12 +231,14 @@ class JhatpatAppOpenAdManager {
     }
   }
 
-  void _loadAd() {
-    if (!_adsEnabled || _isLoading) return;
+  Future<void> _loadAd({bool useTestFallback = false}) async {
+    if (!_adsEnabled || (_isLoading && !useTestFallback)) return;
     _isLoading = true;
+    await AdMobStatusLogger.ensureInitialized();
+    final activeUnit = useTestFallback ? kGoogleTestAppOpenAdUnitId : _adUnitId;
     try {
       AppOpenAd.load(
-        adUnitId: _adUnitId,
+        adUnitId: activeUnit,
         request: const AdRequest(),
         adLoadCallback: AppOpenAdLoadCallback(
           onAdLoaded: (AppOpenAd ad) {
@@ -195,18 +246,32 @@ class JhatpatAppOpenAdManager {
             _appOpenAd?.dispose();
             _appOpenAd = ad;
             _loadedAt = DateTime.now();
+            AdMobStatusLogger.appOpenStatus =
+                useTestFallback ? 'Loaded (Test Fallback)' : 'Loaded (Live)';
+            AdMobStatusLogger.log('AppOpenAd loaded (${AdMobStatusLogger.appOpenStatus})');
           },
-          onAdFailedToLoad: (LoadAdError _) {
+          onAdFailedToLoad: (LoadAdError err) {
+            AdMobStatusLogger.log(
+              'AppOpenAd failed (${err.code}: ${err.message}) on $activeUnit',
+            );
+            if (!useTestFallback && activeUnit != kGoogleTestAppOpenAdUnitId) {
+              AdMobStatusLogger.appOpenStatus =
+                  'Live code ${err.code} -> retrying Test AppOpenAd';
+              _loadAd(useTestFallback: true);
+              return;
+            }
             _isLoading = false;
             _appOpenAd = null;
             _loadedAt = null;
+            AdMobStatusLogger.appOpenStatus = 'No Fill (${err.code})';
           },
         ),
       );
-    } catch (_) {
+    } catch (e) {
       _isLoading = false;
       _appOpenAd = null;
       _loadedAt = null;
+      AdMobStatusLogger.log('AppOpenAd exception: $e');
     }
   }
 
@@ -574,6 +639,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   Map<String, dynamic>? _authUser;
   String _preferredStore = 'Auto';
   String _pincode = '482001';
+  int _cachedTotalSaved = 0;
+  bool _initialAuthPromptShown = false;
   List<Map<String, dynamic>> _basketItems = [];
   List<Map<String, dynamic>> _wishlist = [];
   int _unreadDealsCount = 0;
@@ -648,6 +715,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     final savedPin = prefs.getString('jhatpat_pincode');
     final savedLang = prefs.getBool('jhatpat_is_hindi') ?? false;
     final savedPrefStore = prefs.getString('jhatpat_preferred_store') ?? 'Auto';
+    final savedTotalSaved = prefs.getInt('jhatpat_total_saved') ?? 0;
     final savedToken = prefs.getString('jhatpat_auth_token');
     final savedWishlistRaw = prefs.getString('jhatpat_wishlist');
     List<Map<String, dynamic>> parsedWishlist = [];
@@ -664,6 +732,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       _deviceId = savedId!;
       _isHindi = savedLang;
       _preferredStore = savedPrefStore.isNotEmpty ? savedPrefStore : 'Auto';
+      _cachedTotalSaved = savedTotalSaved;
       if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
         _pincode = savedPin;
       }
@@ -679,6 +748,16 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
     if (_authToken != null) {
       await _restoreAuthSession(_authToken!);
+    }
+
+    // Show optional Login / Create Account screen right after Splash if not signed in
+    if (mounted && _authToken == null && !_initialAuthPromptShown) {
+      _initialAuthPromptShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _authToken == null) {
+          _openCloudAuth();
+        }
+      });
     }
 
     await Future.wait([
@@ -777,6 +856,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       } catch (_) {}
     }
     if (saveAmount <= 0 || _deviceId.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final nextLocalSaved = _cachedTotalSaved + saveAmount.round();
+      await prefs.setInt('jhatpat_total_saved', nextLocalSaved);
+      if (mounted) {
+        setState(() => _cachedTotalSaved = nextLocalSaved);
+      }
+    } catch (_) {}
     try {
       await http.post(
         Uri.parse('$kBaseUrl/api/wallet/track-saving'),
@@ -907,22 +994,25 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     } catch (_) {}
   }
 
-  void _syncBannerAd() {
+  Future<void> _syncBannerAd({bool useTestFallback = false}) async {
     if (!_adsEnabled) {
       _bannerAd?.dispose();
       _bannerAd = null;
       _loadedBannerUnitId = '';
+      AdMobStatusLogger.bannerStatus = 'Disabled by Admin';
       if (mounted && _bannerLoaded) {
         setState(() => _bannerLoaded = false);
       }
       return;
     }
 
+    await AdMobStatusLogger.ensureInitialized();
     final configured = (_adsConfig['admob_banner_id'] ?? _appConfig['admob_banner_id'] ?? '')
         .toString()
         .trim();
-    final unitId = configured.isNotEmpty ? configured : kDefaultLiveBannerAdUnitId;
-    if (_bannerAd != null && _loadedBannerUnitId == unitId) {
+    final primaryUnitId = configured.isNotEmpty ? configured : kDefaultLiveBannerAdUnitId;
+    final unitId = useTestFallback ? kGoogleTestBannerAdUnitId : primaryUnitId;
+    if (!useTestFallback && _bannerAd != null && _loadedBannerUnitId == unitId && _bannerLoaded) {
       return;
     }
 
@@ -944,13 +1034,26 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
               loadedAd.dispose();
               return;
             }
+            AdMobStatusLogger.bannerStatus =
+                useTestFallback ? 'Loaded (Test Fallback)' : 'Loaded (Live)';
+            AdMobStatusLogger.log('BannerAd loaded (${AdMobStatusLogger.bannerStatus})');
             setState(() {
               _bannerAd = loadedAd as BannerAd;
               _bannerLoaded = true;
             });
           },
-          onAdFailedToLoad: (Ad failedAd, LoadAdError _) {
+          onAdFailedToLoad: (Ad failedAd, LoadAdError err) {
             failedAd.dispose();
+            AdMobStatusLogger.log(
+              'BannerAd failed (${err.code}: ${err.message}) on $unitId',
+            );
+            if (!useTestFallback && unitId != kGoogleTestBannerAdUnitId) {
+              AdMobStatusLogger.bannerStatus =
+                  'Live code ${err.code} -> retrying Test Banner';
+              _syncBannerAd(useTestFallback: true);
+              return;
+            }
+            AdMobStatusLogger.bannerStatus = 'House Promo Fallback (code ${err.code})';
             if (mounted) {
               setState(() {
                 _bannerAd = null;
@@ -961,9 +1064,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         ),
       );
       ad.load();
-    } catch (_) {
+    } catch (e) {
       _bannerAd = null;
       _bannerLoaded = false;
+      AdMobStatusLogger.log('BannerAd exception: $e');
     }
   }
 
@@ -1175,6 +1279,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final serverSaved = ((decoded['total_money_saved'] ?? 0) as num).round();
+        if (serverSaved > _cachedTotalSaved) {
+          _cachedTotalSaved = serverSaved;
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setInt('jhatpat_total_saved', serverSaved);
+          } catch (_) {}
+        }
         if (mounted) setState(() => _walletData = decoded);
         return decoded;
       }
@@ -1184,13 +1296,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   bool get _adsEnabled => (_adsConfig['enable_ads'] ?? _adsConfig['ads_enabled'] ?? true) == true;
 
-  void _loadInterstitialAd() {
-    if (!_adsEnabled || _isLoadingAd) return;
+  Future<void> _loadInterstitialAd({bool useTestFallback = false}) async {
+    if (!_adsEnabled || (_isLoadingAd && !useTestFallback)) return;
     _isLoadingAd = true;
+    await AdMobStatusLogger.ensureInitialized();
     final configured = (_adsConfig['admob_interstitial_id'] ?? _appConfig['admob_interstitial_id'] ?? '')
         .toString()
         .trim();
-    final adUnitId = configured.isNotEmpty ? configured : kDefaultLiveInterstitialAdUnitId;
+    final primaryUnitId =
+        configured.isNotEmpty ? configured : kDefaultLiveInterstitialAdUnitId;
+    final adUnitId =
+        useTestFallback ? kGoogleTestInterstitialAdUnitId : primaryUnitId;
 
     try {
       InterstitialAd.load(
@@ -1201,16 +1317,32 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
             _isLoadingAd = false;
             _interstitialAd?.dispose();
             _interstitialAd = ad;
+            AdMobStatusLogger.interstitialStatus =
+                useTestFallback ? 'Loaded (Test Fallback)' : 'Loaded (Live)';
+            AdMobStatusLogger.log(
+              'InterstitialAd loaded (${AdMobStatusLogger.interstitialStatus})',
+            );
           },
-          onAdFailedToLoad: (_) {
+          onAdFailedToLoad: (LoadAdError err) {
+            AdMobStatusLogger.log(
+              'InterstitialAd failed (${err.code}: ${err.message}) on $adUnitId',
+            );
+            if (!useTestFallback && adUnitId != kGoogleTestInterstitialAdUnitId) {
+              AdMobStatusLogger.interstitialStatus =
+                  'Live code ${err.code} -> retrying Test Interstitial';
+              _loadInterstitialAd(useTestFallback: true);
+              return;
+            }
             _isLoadingAd = false;
             _interstitialAd = null;
+            AdMobStatusLogger.interstitialStatus = 'No Fill (${err.code})';
           },
         ),
       );
-    } catch (_) {
+    } catch (e) {
       _isLoadingAd = false;
       _interstitialAd = null;
+      AdMobStatusLogger.log('InterstitialAd exception: $e');
     }
   }
 
@@ -1299,7 +1431,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
-    final totalSaved = ((_walletData['total_money_saved'] ?? _authUser?['total_money_saved'] ?? 0) as num).round();
+    final serverSaved = ((_walletData['total_money_saved'] ?? _authUser?['total_money_saved'] ?? 0) as num).round();
+    final totalSaved = serverSaved > _cachedTotalSaved ? serverSaved : _cachedTotalSaved;
     final pages = [
       CompareHomeTab(
         adsConfig: _adsConfig,
@@ -1317,7 +1450,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onOpenAuth: _openCloudAuth,
         onOpenAdmin: _openAdminScreen,
         onSearchCompleted: _handleProductSearchCompleted,
-        onPincodeChanged: (pin) => setState(() => _pincode = pin),
+        onPincodeChanged: (pin) async {
+          setState(() => _pincode = pin);
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('jhatpat_pincode', pin);
+        },
         onToggleWishlist: _toggleWishlistItem,
         onTrackSaving: _trackSavingAndLearnStore,
         onRewardClaimed: () => _refreshWallet(),
@@ -1389,6 +1526,56 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                     height: _bannerAd!.size.height.toDouble(),
                     child: AdWidget(ad: _bannerAd!),
                   ),
+                ),
+              ),
+            )
+          else if (_adsEnabled)
+            InkWell(
+              onTap: () => setState(() => _selectedIndex = 2),
+              child: Container(
+                width: double.infinity,
+                height: 44,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFF065F46), Color(0xFF047857)],
+                  ),
+                  border: Border(top: BorderSide(color: Color(0xFF10B981))),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFACC15),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const Text(
+                        'AD',
+                        style: TextStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.w900,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _isHindi
+                            ? '⚡ झटपट वाउचर स्टोर: Blinkit, Zepto और Swiggy गिफ्ट कार्ड्स पर तुरंत डिस्काउंट पाएं!'
+                            : '⚡ Jhatpat Voucher Deals: Instant savings on Blinkit, Zepto & Swiggy Gift Cards!',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right, color: Color(0xFFA7F3D0), size: 18),
+                  ],
                 ),
               ),
             ),
@@ -1916,6 +2103,42 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     ]);
   }
 
+  void _showPermissionSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: SnackBarAction(
+          label: widget.isHindi ? 'सेटिंग्स खोलें' : 'Open Settings',
+          textColor: const Color(0xFF34D399),
+          onPressed: () {
+            Geolocator.openAppSettings();
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _shareDealOnWhatsApp(Map<String, dynamic> item) async {
+    final name = (item['product_name'] ?? 'Product').toString();
+    final store = (item['platform'] ?? 'Store').toString();
+    final price = item['selling_price'] ?? '';
+    final save = item['cheapest_save_amount'] ?? item['savings'] ?? 0;
+    final link = (item['affiliate_url'] ?? kBaseUrl).toString();
+    final text = widget.isHindi
+        ? '🔥 *$name* सबसे सस्ता *$store* पर सिर्फ *₹$price* में (बचत ₹$save)!\nअभी JhatpatCompare पर देखें: $link'
+        : '🔥 *$name* is cheapest on *$store* at *₹$price* (Save ₹$save)!\nCompare live on JhatpatCompare: $link';
+    final encoded = Uri.encodeComponent(text);
+    final waUri = Uri.parse('whatsapp://send?text=$encoded');
+    try {
+      if (await canLaunchUrl(waUri)) {
+        await launchUrl(waUri, mode: LaunchMode.externalApplication);
+        return;
+      }
+    } catch (_) {}
+    await Share.share(text);
+  }
+
   Future<void> _toggleVoiceSearch() async {
     if (_listeningVoice) {
       await _speech.stop();
@@ -1925,11 +2148,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     try {
       final available = await _speech.initialize();
       if (!available) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Voice search is unavailable on this device.')),
-          );
-        }
+        _showPermissionSnackBar(
+          widget.isHindi
+              ? 'माइक अनुमति आवश्यक है। कृपया सेटिंग्स में अनुमति दें।'
+              : 'Microphone permission required for voice search.',
+        );
         return;
       }
       setState(() => _listeningVoice = true);
@@ -1948,6 +2171,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       );
     } catch (_) {
       if (mounted) setState(() => _listeningVoice = false);
+      _showPermissionSnackBar(
+        widget.isHindi
+            ? 'वॉइस सर्च के लिए माइक अनुमति दें।'
+            : 'Please grant Microphone permission in Settings.',
+      );
     }
   }
 
@@ -2004,11 +2232,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         }
       }
     } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not scan grocery list photo.')),
-        );
-      }
+      _showPermissionSnackBar(
+        widget.isHindi
+            ? 'फोटो स्कैन करने के लिए कैमरा/गैलरी अनुमति आवश्यक है।'
+            : 'Camera/Gallery permission required to scan grocery list photo.',
+      );
     } finally {
       if (mounted) setState(() => _scanningList = false);
     }
@@ -2052,11 +2280,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Please enable GPS location services.')),
-          );
-        }
+        _showPermissionSnackBar(
+          widget.isHindi
+              ? 'कृपया GPS लोकेशन सर्विस चालू करें।'
+              : 'Please enable GPS location services.',
+        );
         return;
       }
 
@@ -2065,11 +2293,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         permission = await Geolocator.requestPermission();
       }
       if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Location permission denied. Enter pincode manually.')),
-          );
-        }
+        _showPermissionSnackBar(
+          widget.isHindi
+              ? 'लोकेशन अनुमति अस्वीकृत। सेटिंग्स में अनुमति दें या पिनकोड टाइप करें।'
+              : 'Location permission denied. Tap Open Settings or enter pincode manually.',
+        );
         return;
       }
 
@@ -2114,11 +2342,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         ]);
       }
     } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not detect GPS pincode. Enter manually.')),
-        );
-      }
+      _showPermissionSnackBar(
+        widget.isHindi
+            ? 'GPS पिनकोड नहीं मिला। कृपया पिनकोड दर्ज करें।'
+            : 'Could not detect GPS pincode. Enter manually.',
+      );
     } finally {
       if (mounted) setState(() => _locating = false);
     }
@@ -3358,15 +3586,32 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                   size: 20,
                                 ),
                               ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                tooltip: 'Share on WhatsApp',
-                                onPressed: () {
-                                  Share.share(
-                                    '${cheapest['product_name']} is cheapest on ${cheapest['platform']} at ₹${cheapest['selling_price']} (Save ₹${cheapest['cheapest_save_amount'] ?? cheapest['savings']})! Compare on JhatpatCompare: $kBaseUrl',
-                                  );
-                                },
-                                icon: const Icon(Icons.share, color: Colors.white, size: 19),
+                              InkWell(
+                                onTap: () => _shareDealOnWhatsApp(cheapest),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: Colors.white24),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.share, color: Colors.white, size: 14),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        widget.isHindi ? 'शेयर' : 'Share',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -3476,6 +3721,17 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                 : 'Buy Cheapest on ${cheapest['platform']}',
                             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
                           ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        widget.isHindi
+                            ? 'लाइव स्टोर रेट (पिनकोड ${ _pinCtrl.text.trim() }) • चेकआउट पर डिलीवरी शुल्क लागू हो सकता है'
+                            : 'Live store rate (Pincode ${_pinCtrl.text.trim()}) • Delivery/handling fees may apply at checkout',
+                        style: const TextStyle(
+                          color: Color(0xFFA7F3D0),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
@@ -3669,6 +3925,19 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                       ),
                                     ),
                                   ),
+                                const SizedBox(width: 4),
+                                InkWell(
+                                  onTap: () => _shareDealOnWhatsApp(item),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                    child: Icon(
+                                      Icons.share_outlined,
+                                      size: 16,
+                                      color: color,
+                                    ),
+                                  ),
+                                ),
                               ],
                             ),
                             const SizedBox(height: 2),
@@ -5372,6 +5641,48 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           ),
           child: const Text('Save Ad Management Settings', style: TextStyle(fontWeight: FontWeight.w700)),
         ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF8FAFC),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'AdMob Live Diagnostics & Fallback Status',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() {}),
+                    child: const Text('Refresh Status', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ),
+              Text('SDK Initialized: ${AdMobStatusLogger.initialized ? "YES" : "PENDING"}',
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF334155))),
+              Text('Banner Ad: ${AdMobStatusLogger.bannerStatus}',
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600)),
+              Text('Interstitial Ad: ${AdMobStatusLogger.interstitialStatus}',
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600)),
+              Text('App Open Ad: ${AdMobStatusLogger.appOpenStatus}',
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600)),
+              if (AdMobStatusLogger.logs.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  AdMobStatusLogger.logs.take(5).join('\n'),
+                  style: const TextStyle(fontSize: 10, fontFamily: 'monospace', color: Color(0xFF64748B)),
+                ),
+              ],
+            ],
+          ),
+        ),
         const Divider(height: 32),
         const Text('Referral Payout Rules', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
         const SizedBox(height: 8),
@@ -5849,6 +6160,35 @@ class JhatpatNotificationService {
     } catch (_) {
       // Gracefully ignore when google-services.json is not yet configured
     }
+
+    // Fallback poll of latest backend notification broadcast so users get alerts even without FCM
+    _checkLatestBackendBroadcast(baseUrl);
+  }
+
+  Future<void> _checkLatestBackendBroadcast(String baseUrl) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/notifications'))
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) return;
+      final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+      final list = (decoded['notifications'] as List<dynamic>? ?? []);
+      if (list.isEmpty) return;
+      final latest = Map<String, dynamic>.from(list.first as Map);
+      final latestId = (latest['id'] ?? '').toString();
+      if (latestId.isEmpty) return;
+      final prefs = await SharedPreferences.getInstance();
+      final seenId = prefs.getString('jhatpat_last_seen_notif_id') ?? '';
+      if (seenId != latestId) {
+        await prefs.setString('jhatpat_last_seen_notif_id', latestId);
+        if (seenId.isNotEmpty) {
+          await showLocalAlert(
+            title: (latest['title'] ?? 'JhatpatCompare Deal Alert ⚡').toString(),
+            body: (latest['body'] ?? 'Tap to compare today\'s lowest prices!').toString(),
+          );
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> showLocalAlert({
@@ -6143,60 +6483,77 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                     final body = (n['body'] ?? '').toString();
                     final searchQ = (n['search_query'] ?? '').toString().trim();
                     final dealUrl = (n['deal_url'] ?? '').toString().trim();
-                    return Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
+                    void handleNotificationTap() {
+                      if (searchQ.isNotEmpty) {
+                        Navigator.of(context).pop();
+                        widget.onSearchDeal(searchQ);
+                      } else if (dealUrl.startsWith('http')) {
+                        final uri = Uri.tryParse(dealUrl);
+                        if (uri != null) {
+                          launchUrl(uri, mode: LaunchMode.externalApplication);
+                        }
+                      } else {
+                        // Extract product keyword from title if search_query wasn't set
+                        Navigator.of(context).pop();
+                        widget.onSearchDeal(title);
+                      }
+                    }
+
+                    return Material(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        onTap: handleNotificationTap,
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(7),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFECFDF5),
-                                  borderRadius: BorderRadius.circular(9),
-                                ),
-                                child: const Icon(
-                                  Icons.notifications_active_rounded,
-                                  color: Color(0xFF059669),
-                                  size: 18,
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  title,
-                                  style: const TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w800,
-                                    color: Color(0xFF0F172A),
-                                  ),
-                                ),
-                              ),
-                            ],
+                        child: Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
                           ),
-                          if (body.isNotEmpty) ...[
-                            const SizedBox(height: 8),
-                            Text(
-                              body,
-                              style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
-                            ),
-                          ],
-                          if (searchQ.isNotEmpty || dealUrl.startsWith('http')) ...[
-                            const SizedBox(height: 10),
-                            Row(
-                              children: [
-                                if (searchQ.isNotEmpty)
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(7),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFECFDF5),
+                                      borderRadius: BorderRadius.circular(9),
+                                    ),
+                                    child: const Icon(
+                                      Icons.notifications_active_rounded,
+                                      color: Color(0xFF059669),
+                                      size: 18,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      title,
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                  ),
+                                  const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8), size: 20),
+                                ],
+                              ),
+                              if (body.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Text(
+                                  body,
+                                  style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+                                ),
+                              ],
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
                                   FilledButton.icon(
-                                    onPressed: () {
-                                      Navigator.of(context).pop();
-                                      widget.onSearchDeal(searchQ);
-                                    },
+                                    onPressed: handleNotificationTap,
                                     style: FilledButton.styleFrom(
                                       backgroundColor: const Color(0xFF059669),
                                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -6207,26 +6564,27 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                     ),
                                   ),
-                                if (dealUrl.startsWith('http')) ...[
-                                  const SizedBox(width: 8),
-                                  OutlinedButton.icon(
-                                    onPressed: () {
-                                      final uri = Uri.tryParse(dealUrl);
-                                      if (uri != null) {
-                                        launchUrl(uri, mode: LaunchMode.externalApplication);
-                                      }
-                                    },
-                                    icon: const Icon(Icons.open_in_new, size: 15),
-                                    label: Text(
-                                      widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
-                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                  if (dealUrl.startsWith('http')) ...[
+                                    const SizedBox(width: 8),
+                                    OutlinedButton.icon(
+                                      onPressed: () {
+                                        final uri = Uri.tryParse(dealUrl);
+                                        if (uri != null) {
+                                          launchUrl(uri, mode: LaunchMode.externalApplication);
+                                        }
+                                      },
+                                      icon: const Icon(Icons.open_in_new, size: 15),
+                                      label: Text(
+                                        widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
+                                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 ],
-                              ],
-                            ),
-                          ],
-                        ],
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     );
                   },
@@ -7015,6 +7373,19 @@ class _CloudAuthScreenState extends State<CloudAuthScreen> {
           widget.isHindi ? 'क्लाउड अकाउंट सिंक (बिना OTP)' : 'Cloud Wallet Login (Zero-OTP)',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(
+              widget.isHindi ? 'अभी छोड़ें ➔' : 'Skip for Now ➔',
+              style: const TextStyle(
+                color: Color(0xFF059669),
+                fontWeight: FontWeight.w800,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        ],
       ),
       body: ListView(
         padding: const EdgeInsets.all(18),
@@ -7117,6 +7488,18 @@ class _CloudAuthScreenState extends State<CloudAuthScreen> {
                                 ? 'Continue with Google & Link Mobile'
                                 : 'Sign In & Restore Wallet',
                     style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: _busy ? null : () => Navigator.of(context).pop(),
+                  child: Text(
+                    widget.isHindi ? 'बिना लॉगिन के जारी रखें (Skip for Now)' : 'Continue without Login (Skip for Now)',
+                    style: const TextStyle(
+                      color: Color(0xFF64748B),
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                    ),
                   ),
                 ),
               ],
