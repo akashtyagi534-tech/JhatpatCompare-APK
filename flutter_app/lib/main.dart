@@ -1758,6 +1758,14 @@ class CompareHomeTab extends StatefulWidget {
     required this.onSendItemsToBasket,
   });
 
+  void onAddToBasket(String query) {
+    final clean = query.trim();
+    if (clean.isEmpty) return;
+    onSendItemsToBasket([
+      {'query': clean, 'qty': 1},
+    ]);
+  }
+
   @override
   State<CompareHomeTab> createState() => _CompareHomeTabState();
 }
@@ -3751,7 +3759,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                           SizedBox(
                             height: 40,
                             child: OutlinedButton(
-                              onPressed: () => widget.onAddToBasket(rawTitle),
+                              onPressed: () {
+                                widget.onAddToBasket(rawTitle);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text('Added "$rawTitle" to Smart Basket'),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                              },
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: Colors.white,
                                 side: const BorderSide(color: Colors.white54),
@@ -4092,7 +4108,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                             const SizedBox(width: 4),
                             OutlinedButton(
                               onPressed: () => _openInAppCheckout(item),
-                              onLongPress: () => widget.onAddToBasket(rawTitle),
+                              onLongPress: () {
+                                widget.onAddToBasket(rawTitle);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text('Added "$rawTitle" to Smart Basket'),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                              },
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: const Color(0xFF047857),
                                 backgroundColor: Colors.white,
