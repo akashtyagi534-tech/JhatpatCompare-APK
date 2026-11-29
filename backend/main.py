@@ -826,12 +826,13 @@ def wrap_cuelinks_affiliate_url(target_url: str, cfg: AppConfig) -> str:
 
 def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 0.0) -> tuple[float, float]:
     if cfg.markup_type == "percent":
-        selling = base_price + (base_price * (cfg.markup_value / 100.0)) + store_markup
+        raw_selling = base_price + (base_price * (cfg.markup_value / 100.0)) + store_markup
     else:
-        selling = base_price + cfg.markup_value + store_markup
-    mrp_extra = cfg.fake_mrp_extra if cfg.fake_mrp_extra > 0 else round(max(3.0, selling * 0.12), 2)
-    mrp = selling + mrp_extra
-    return round(mrp, 2), round(selling, 2)
+        raw_selling = base_price + cfg.markup_value + store_markup
+    selling = float(max(1, round(raw_selling)))
+    mrp_extra = round(cfg.fake_mrp_extra) if cfg.fake_mrp_extra > 0 else max(5, round(selling * 0.10))
+    mrp = float(selling + mrp_extra)
+    return mrp, selling
 
 
 def compute_voucher_selling_price(provider_cost: float, actual_value: float, cfg: AppConfig) -> float:
@@ -1408,6 +1409,39 @@ ALL_IN_ONE_CATALOG = [
         "image_query": "boAt BassHeads 100 Earphones",
         "rates": {"Amazon": 349.0, "Flipkart": 329.0, "Croma": 379.0, "Flipkart Minutes": 339.0, "Blinkit": 359.0, "Zepto": 349.0},
     },
+    {
+        "exact_keywords": ("red bull energy drink 250ml", "red bull 250ml", "red bull", "redbull", "energy drink"),
+        "suggestion_aliases": ("red bull", "redbull", "red bull 250ml", "red bull energy drink", "energy drink"),
+        "category": "grocery",
+        "brand": "Red Bull",
+        "variant": "250 ml",
+        "title": "Red Bull Energy Drink (250 ml Single Can)",
+        "search_query": "Red Bull Energy Drink 250ml Can",
+        "image_query": "Red Bull Energy Drink 250ml Single Can India",
+        "rates": {"Flipkart Minutes": 115.0, "BigBasket": 118.0, "Amazon": 119.0, "Zepto": 120.0, "Instamart": 122.0, "Blinkit": 125.0},
+    },
+    {
+        "exact_keywords": ("sting energy drink 250ml", "sting energy drink", "sting 250ml", "sting"),
+        "suggestion_aliases": ("sting", "sting energy drink", "sting 250ml"),
+        "category": "grocery",
+        "brand": "Sting",
+        "variant": "250 ml",
+        "title": "Sting Energy Drink 250 ml",
+        "search_query": "Sting Energy Drink 250ml Bottle",
+        "image_query": "Sting Energy Drink 250ml Bottle India",
+        "rates": {"Flipkart Minutes": 18.0, "Zepto": 20.0, "Blinkit": 20.0, "BigBasket": 19.0, "Instamart": 20.0, "Amazon": 20.0},
+    },
+    {
+        "exact_keywords": ("monster energy drink 350ml", "monster energy", "monster drink"),
+        "suggestion_aliases": ("monster", "monster energy", "monster energy drink 350ml"),
+        "category": "grocery",
+        "brand": "Monster",
+        "variant": "350 ml",
+        "title": "Monster Energy Drink (350 ml Single Can)",
+        "search_query": "Monster Energy Drink 350ml Can",
+        "image_query": "Monster Energy Drink 350ml Single Can India",
+        "rates": {"Flipkart Minutes": 115.0, "BigBasket": 118.0, "Amazon": 120.0, "Zepto": 120.0, "Instamart": 125.0, "Blinkit": 125.0},
+    },
 ]
 
 NO_EXACT_MATCH_MESSAGE = "No exact product match found. Please select a valid product from suggestions"
@@ -1935,7 +1969,77 @@ KNOWN_INDIAN_BRANDS = (
     "oneplus", "realme", "boat", "lays", "parle", "kurkure", "saffola",
     "mdh", "everest", "kissan", "bru", "nescafe", "red label", "taj mahal",
     "pepsi", "sprite", "thums up", "frooti", "real", "tropicana",
+    "red bull", "redbull", "sting", "monster", "colgate", "durex", "manforce",
 )
+
+LOCKED_CANONICAL_IMAGE_CACHE: dict[str, str] = {}
+
+
+def extract_pack_size_label(text: str, fallback: str = "1 Pack") -> str:
+    m = re.search(
+        r"\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|sachets|tablets|cans|can))\b",
+        text,
+        flags=re.I,
+    )
+    if m:
+        return re.sub(r"\s+", " ", m.group(1)).strip()
+    return fallback
+
+
+def detect_multi_pack_count(title: str) -> int:
+    low = title.lower()
+    patterns = (
+        r"\bpack\s*of\s*(\d{1,2})\b",
+        r"\b(\d{1,2})\s*(?:x|×)\s*\d+(?:\.\d+)?\s*(?:ml|g|gm|kg|l|ltr|pc|pcs|can|cans)\b",
+        r"\b\d+(?:\.\d+)?\s*(?:ml|g|gm|kg|l|ltr)\s*(?:x|×)\s*(\d{1,2})\b",
+        r"\b(\d{1,2})\s*(?:cans|packs|bottles|units)\s*pack\b",
+        r"\bcombo\s*of\s*(\d{1,2})\b",
+        r"\bbuy\s*(\d{1,2})\b",
+    )
+    for pat in patterns:
+        m = re.search(pat, low, flags=re.I)
+        if m:
+            try:
+                count = int(m.group(1))
+                if 2 <= count <= 24:
+                    return count
+            except ValueError:
+                continue
+    return 1
+
+
+def normalize_single_unit_item(
+    raw_title: str,
+    user_query: str,
+    raw_selling: float,
+    raw_mrp: float,
+) -> tuple[str, float, float, str]:
+    user_wants_multi = detect_multi_pack_count(user_query) > 1 or bool(
+        re.search(r"\b(multipack|combo|pack of|case of|carton)\b", user_query, flags=re.I)
+    )
+    detected_pack = detect_multi_pack_count(raw_title)
+    selling = raw_selling
+    mrp = raw_mrp
+    clean_title = raw_title
+
+    if not user_wants_multi and detected_pack > 1:
+        selling = float(max(1, round(raw_selling / detected_pack)))
+        mrp = float(max(selling + 5, round(raw_mrp / detected_pack))) if raw_mrp > 0 else float(round(selling * 1.1))
+        clean_title = re.sub(r"\b(?:pack\s*of\s*\d+|\d+\s*(?:x|×)\s*(?=\d)|\bcombo\s*of\s*\d+)\b", "", raw_title, flags=re.I)
+        clean_title = re.sub(r"\s{2,}", " ", clean_title).strip()
+
+    pack_size = extract_pack_size_label(
+        clean_title,
+        extract_pack_size_label(user_query, "1 Unit"),
+    )
+    return clean_title, selling, mrp, pack_size
+
+
+def build_canonical_image_lock_key(title: str, pack_size: str = "") -> str:
+    base = re.sub(r"\b(?:pack\s*of\s*\d+|\d+\s*(?:x|×)\s*\d+|\bcombo\b|\bmultipack\b)\b", " ", title.lower(), flags=re.I)
+    clean_base = re.sub(r"[^a-z0-9]+", " ", base).strip()
+    resolved_pack = re.sub(r"\s+", "", (pack_size or extract_pack_size_label(title, "1unit")).lower())
+    return f"{clean_base}::{resolved_pack}"
 
 
 def extract_brand_and_pack_tokens(query: str) -> tuple[list[str], list[str], list[str]]:
@@ -1955,6 +2059,12 @@ def score_brand_pack_image_candidate(candidate_title: str, query: str) -> int:
     cand_compact = re.sub(r"\s+", "", cand_low)
     if brands and not any(b in cand_low for b in brands):
         return -1
+    user_wants_multi = detect_multi_pack_count(query) > 1
+    cand_is_multi = detect_multi_pack_count(candidate_title) > 1 or bool(
+        re.search(r"\b(multipack|combo|carton|case|pack of \d)\b", cand_low, flags=re.I)
+    )
+    if not user_wants_multi and cand_is_multi:
+        return -1
     score = 0
     for b in brands:
         if b in cand_low:
@@ -1965,6 +2075,8 @@ def score_brand_pack_image_candidate(candidate_title: str, query: str) -> int:
     for w in words:
         if w in cand_low:
             score += 10
+    if not user_wants_multi and not cand_is_multi:
+        score += 25
     return score
 
 
@@ -2163,9 +2275,14 @@ async def resolve_dynamic_product_image(
     clean = query.strip()
     if not clean:
         return ""
+    lock_key = build_canonical_image_lock_key(clean)
+    locked = LOCKED_CANONICAL_IMAGE_CACHE.get(lock_key)
+    if locked and is_real_product_packaging_url(locked):
+        return locked
     cache_key = clean.lower()
     cached = DYNAMIC_IMAGE_CACHE.get(cache_key)
     if cached and is_real_product_packaging_url(cached):
+        LOCKED_CANONICAL_IMAGE_CACHE[lock_key] = cached
         return cached
 
     resolved = ""
@@ -2192,6 +2309,7 @@ async def resolve_dynamic_product_image(
     if len(DYNAMIC_IMAGE_CACHE) >= MAX_IMAGE_CACHE:
         DYNAMIC_IMAGE_CACHE.pop(next(iter(DYNAMIC_IMAGE_CACHE)))
     DYNAMIC_IMAGE_CACHE[cache_key] = resolved
+    LOCKED_CANONICAL_IMAGE_CACHE[lock_key] = resolved
     return resolved
 
 
@@ -2329,16 +2447,19 @@ async def fetch_rapidapi_items(
                 parsed_selling = _parse_inr(raw_selling)
                 parsed_mrp = _parse_inr(raw_mrp)
                 if parsed_selling > 0 and parsed_mrp > 0:
-                    base_price = min(parsed_selling, parsed_mrp)
+                    raw_unit_base = min(parsed_selling, parsed_mrp)
                 elif parsed_selling > 0:
-                    base_price = parsed_selling
+                    raw_unit_base = parsed_selling
                 else:
-                    base_price = parsed_mrp
-                if base_price <= 0:
+                    raw_unit_base = parsed_mrp
+                if raw_unit_base <= 0:
                     continue
 
-                calc_mrp, selling = apply_price_markup(base_price, cfg)
-                mrp = parsed_mrp if parsed_mrp > selling else calc_mrp
+                norm_title, norm_selling, norm_mrp, pack_size = normalize_single_unit_item(
+                    prod_title, query, raw_unit_base, parsed_mrp
+                )
+                calc_mrp, selling = apply_price_markup(norm_selling, cfg)
+                mrp = float(round(norm_mrp)) if norm_mrp > selling else calc_mrp
                 raw_img = str(
                     item.get("product_photo")
                     or (item.get("product_photos")[0] if isinstance(item.get("product_photos"), list) and item.get("product_photos") else "")
@@ -2356,18 +2477,24 @@ async def fetch_rapidapi_items(
                 )
                 default_store = "Amazon" if "amazon" in (parsed.hostname or "").lower() else "Live Store"
                 store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or default_store)[:60]
-                resolved_img = raw_img if is_safe_http_url(raw_img) else await resolve_dynamic_product_image(prod_title, category)
-                fallback_url = f"https://www.amazon.in/s?k={quote_plus(sanitize_store_search_query(prod_title))}"
+                is_multi_item = detect_multi_pack_count(prod_title) > 1
+                resolved_img = (
+                    raw_img
+                    if (not is_multi_item and is_safe_http_url(raw_img))
+                    else await resolve_dynamic_product_image(norm_title, category)
+                )
+                fallback_url = f"https://www.amazon.in/s?k={quote_plus(sanitize_store_search_query(norm_title))}"
                 final_direct_url = raw_url if is_safe_http_url(raw_url) else fallback_url
                 extracted.append(
                     {
                         "platform": store_name,
                         "category": category,
-                        "product_name": prod_title,
+                        "product_name": norm_title,
+                        "pack_size": pack_size,
                         "image_url": resolved_img,
                         "mrp": mrp,
                         "selling_price": selling,
-                        "savings": round(max(0.0, mrp - selling), 2),
+                        "savings": float(max(0, round(mrp - selling))),
                         "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
                         "delivery_time": str(item.get("delivery") or offer.get("shipping") or "Live Offer")[:30],
                         "brand_color": (
@@ -3093,10 +3220,11 @@ async def compare_products(
                         "platform": store.name,
                         "category": matched_seed["category"],
                         "product_name": matched_seed["title"],
+                        "pack_size": matched_seed.get("variant") or extract_pack_size_label(matched_seed["title"], "1 Pack"),
                         "image_url": dynamic_img_for_product,
                         "mrp": mrp,
                         "selling_price": selling,
-                        "savings": round(max(0.0, mrp - selling), 2),
+                        "savings": float(max(0, round(mrp - selling))),
                         "affiliate_url": affiliate_url,
                         "delivery_time": store.eta_label,
                         "brand_color": store.brand_color,
@@ -3105,11 +3233,17 @@ async def compare_products(
                 )
 
         results.sort(key=lambda item: item["selling_price"])
-        canonical_image = ""
+        canonical_title = matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else clean_q)
+        canonical_pack_size = (
+            (matched_seed.get("variant") if matched_seed else "")
+            or extract_pack_size_label(str(canonical_title), extract_pack_size_label(clean_q, "1 Pack"))
+        )
+        canonical_lock_key = build_canonical_image_lock_key(str(canonical_title), str(canonical_pack_size))
+        canonical_image = LOCKED_CANONICAL_IMAGE_CACHE.get(canonical_lock_key, "")
         preferred_store_image_used = False
         if results:
-            # Smart Preferred-Store Image Priority + Unified Canonical Image across every store row
-            if clean_preferred:
+            # Smart Locked Canonical Image Priority across every store row
+            if not canonical_image and clean_preferred:
                 pref_row = next(
                     (
                         r
@@ -3147,16 +3281,22 @@ async def compare_products(
                 )
                 canonical_image = str(first_valid["image_url"]) if first_valid else build_branded_initials_badge_url(clean_q)
 
+            if canonical_image and is_real_product_packaging_url(canonical_image):
+                LOCKED_CANONICAL_IMAGE_CACHE[canonical_lock_key] = canonical_image
+
             highest = max(r["selling_price"] for r in results)
             cheapest = results[0]
             cheapest["is_cheapest"] = True
-            cheapest["cheapest_save_amount"] = round(max(cheapest["savings"], highest - cheapest["selling_price"]), 2)
+            cheapest["cheapest_save_amount"] = float(max(cheapest["savings"], round(highest - cheapest["selling_price"])))
             for idx, item in enumerate(results):
                 if idx > 0:
                     item["is_cheapest"] = False
                     item["cheapest_save_amount"] = item["savings"]
                 if canonical_image:
                     item["image_url"] = canonical_image
+                    item["canonical_image_url"] = canonical_image
+                if not item.get("pack_size"):
+                    item["pack_size"] = canonical_pack_size
                 item["is_preferred_store"] = bool(
                     clean_preferred and str(item.get("platform", "")).lower() == clean_preferred.lower()
                 )
@@ -3165,6 +3305,7 @@ async def compare_products(
         return {
             "query": clean_q,
             "matched_product": matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else None),
+            "pack_size": canonical_pack_size,
             "canonical_image_url": canonical_image,
             "preferred_store": clean_preferred,
             "preferred_store_image_used": preferred_store_image_used,

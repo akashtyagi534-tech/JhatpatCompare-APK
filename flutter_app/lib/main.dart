@@ -3510,16 +3510,24 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               const SizedBox(height: 16),
             ],
 
-            // Big Green "BEST DEAL • Save ₹X" Hero Card (Unified Canonical Product Image)
+            // Sleek & Compact "BEST DEAL • Save ₹X" Winner Card (Locked Canonical Product Image)
             if (!_loading && cheapest != null) ...[
               Builder(builder: (context) {
                 final heroImg = _canonicalImageUrl.isNotEmpty
                     ? _canonicalImageUrl
                     : (cheapest['canonical_image_url'] ?? cheapest['image_url'] ?? '').toString();
+                final rawTitle = (cheapest['product_name'] ?? '').toString();
+                final packMatch = RegExp(
+                  r'\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|can|cans))\b',
+                  caseSensitive: false,
+                ).firstMatch(rawTitle);
+                final heroPackSize = (cheapest['pack_size'] ?? '').toString().trim().isNotEmpty
+                    ? (cheapest['pack_size']).toString().trim()
+                    : (packMatch?.group(1) ?? '1 Unit');
                 final isWishlisted = widget.wishlist.any(
                   (w) =>
                       (w['product_name'] ?? '').toString().toLowerCase() ==
-                      (cheapest['product_name'] ?? '').toString().toLowerCase(),
+                      rawTitle.toLowerCase(),
                 );
                 final isPreferredWinner = cheapest['is_preferred_store'] == true ||
                     (widget.preferredStore != 'Auto' &&
@@ -3527,10 +3535,21 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                             widget.preferredStore.toLowerCase());
                 return Container(
                   decoration: BoxDecoration(
-                    color: const Color(0xFF065F46),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF065F46), Color(0xFF047857)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
                     borderRadius: BorderRadius.circular(18),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF065F46).withValues(alpha: 0.18),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
                   ),
-                  padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(14),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -3542,7 +3561,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                             runSpacing: 4,
                             children: [
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
                                 decoration: BoxDecoration(
                                   color: const Color(0xFF10B981),
                                   borderRadius: BorderRadius.circular(8),
@@ -3552,23 +3571,23 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                   style: const TextStyle(
                                     color: Colors.white,
                                     fontWeight: FontWeight.w800,
-                                    fontSize: 12,
+                                    fontSize: 11.5,
                                   ),
                                 ),
                               ),
                               if (isPreferredWinner)
                                 Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
                                   decoration: BoxDecoration(
                                     color: const Color(0xFFF59E0B),
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                   child: const Text(
-                                    '★ Your Usual Store',
+                                    '★ Usual Store',
                                     style: TextStyle(
                                       color: Colors.white,
                                       fontWeight: FontWeight.w800,
-                                      fontSize: 11,
+                                      fontSize: 10.5,
                                     ),
                                   ),
                                 ),
@@ -3579,14 +3598,17 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                             children: [
                               IconButton(
                                 visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                                 tooltip: 'Track Price Drop',
                                 onPressed: () => widget.onToggleWishlist(cheapest),
                                 icon: Icon(
                                   isWishlisted ? Icons.favorite : Icons.favorite_border,
                                   color: isWishlisted ? const Color(0xFFFCA5A5) : Colors.white,
-                                  size: 20,
+                                  size: 19,
                                 ),
                               ),
+                              const SizedBox(width: 4),
                               InkWell(
                                 onTap: () => _shareDealOnWhatsApp(cheapest),
                                 borderRadius: BorderRadius.circular(8),
@@ -3597,37 +3619,23 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                     borderRadius: BorderRadius.circular(8),
                                     border: Border.all(color: Colors.white24),
                                   ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.share, color: Colors.white, size: 14),
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        widget.isHindi ? 'शेयर' : 'Share',
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w800,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
+                                  child: const Icon(Icons.share_outlined, color: Colors.white, size: 15),
                                 ),
                               ),
                             ],
                           ),
                         ],
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
                       Row(
                         children: [
                           _buildProductThumb(
                             heroImg,
                             parseHexColor(cheapest['brand_color']?.toString()),
-                            82,
+                            74,
                             category: (cheapest['category'] ?? '').toString(),
                           ),
-                          const SizedBox(width: 14),
+                          const SizedBox(width: 12),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3647,7 +3655,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
                                           color: Color(0xFFD1FAE5),
-                                          fontSize: 12,
+                                          fontSize: 11.5,
                                           fontWeight: FontWeight.w700,
                                         ),
                                       ),
@@ -3656,46 +3664,58 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  (cheapest['product_name'] ?? '').toString(),
+                                  rawTitle,
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w700,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w800,
+                                    height: 1.2,
                                   ),
                                 ),
-                                if ((cheapest['restaurant_name'] ?? '').toString().isNotEmpty) ...[
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    '${cheapest['restaurant_name']}${cheapest['rating'] != null ? '  ★ ${cheapest['rating']}' : ''}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Color(0xFFFDE68A),
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                                const SizedBox(height: 6),
+                                const SizedBox(height: 5),
                                 Row(
                                   children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withValues(alpha: 0.15),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        heroPackSize,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Text(
+                                        '₹${cheapest['selling_price']}',
+                                        style: const TextStyle(
+                                          color: Color(0xFF065F46),
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w900,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
                                     Text(
                                       '₹${cheapest['mrp']}',
                                       style: const TextStyle(
                                         color: Color(0xFFA7F3D0),
                                         decoration: TextDecoration.lineThrough,
-                                        fontSize: 13,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      '₹${cheapest['selling_price']}',
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 24,
-                                        fontWeight: FontWeight.w900,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ],
@@ -3705,35 +3725,46 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 14),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 46,
-                        child: FilledButton(
-                          onPressed: () => _openInAppCheckout(cheapest),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: Colors.white,
-                            foregroundColor: const Color(0xFF065F46),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: 40,
+                              child: FilledButton(
+                                onPressed: () => _openInAppCheckout(cheapest),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: const Color(0xFF065F46),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                ),
+                                child: Text(
+                                  (cheapest['category'] == 'food')
+                                      ? 'Order on ${cheapest['platform']}'
+                                      : 'Buy Cheapest (${cheapest['platform']})',
+                                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                                ),
+                              ),
+                            ),
                           ),
-                          child: Text(
-                            (cheapest['category'] == 'food')
-                                ? 'Order Cheapest on ${cheapest['platform']}'
-                                : 'Buy Cheapest on ${cheapest['platform']}',
-                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            height: 40,
+                            child: OutlinedButton(
+                              onPressed: () => widget.onAddToBasket(rawTitle),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: const BorderSide(color: Colors.white54),
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              child: const Text(
+                                '+ ADD',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        widget.isHindi
-                            ? 'लाइव स्टोर रेट (पिनकोड ${ _pinCtrl.text.trim() }) • चेकआउट पर डिलीवरी शुल्क लागू हो सकता है'
-                            : 'Live store rate (Pincode ${_pinCtrl.text.trim()}) • Delivery/handling fees may apply at checkout',
-                        style: const TextStyle(
-                          color: Color(0xFFA7F3D0),
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                        ),
+                        ],
                       ),
                     ],
                   ),
@@ -3849,156 +3880,246 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               const SizedBox(height: 16),
             ],
 
-            // Remaining Store Comparisons
+            // Zepto/Blinkit-Style 2-Column Quick-Commerce Store Comparison Grid
             if (!_loading && otherDeals.isNotEmpty) ...[
-              const Text(
-                'More Store Offers',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Color(0xFF334155)),
-              ),
-              const SizedBox(height: 10),
-              ...otherDeals.map((raw) {
-                final item = raw as Map<String, dynamic>;
-                final color = parseHexColor(item['brand_color']?.toString());
-                final unifiedImg = _canonicalImageUrl.isNotEmpty
-                    ? _canonicalImageUrl
-                    : (item['canonical_image_url'] ?? item['image_url'] ?? '').toString();
-                final isPreferredRow = item['is_preferred_store'] == true ||
-                    (widget.preferredStore != 'Auto' &&
-                        (item['platform'] ?? '').toString().toLowerCase() ==
-                            widget.preferredStore.toLowerCase());
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  decoration: BoxDecoration(
-                    color: isPreferredRow ? const Color(0xFFFFFBEB) : Colors.white,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isPreferredRow ? const Color(0xFFF59E0B) : const Color(0xFFE2E8F0),
-                      width: isPreferredRow ? 1.5 : 1,
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    widget.isHindi ? 'अन्य स्टोर ऑफर्स (लाइव तुलना)' : 'Compare Store Prices',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF1E293B),
                     ),
                   ),
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    children: [
-                      _buildProductThumb(
-                        unifiedImg,
-                        color,
-                        62,
-                        category: (item['category'] ?? '').toString(),
+                  Text(
+                    '${otherDeals.length} stores',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF64748B),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: otherDeals.length,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  crossAxisSpacing: 10,
+                  mainAxisSpacing: 10,
+                  mainAxisExtent: 238,
+                ),
+                itemBuilder: (context, idx) {
+                  final item = otherDeals[idx] as Map<String, dynamic>;
+                  final color = parseHexColor(item['brand_color']?.toString());
+                  final unifiedImg = _canonicalImageUrl.isNotEmpty
+                      ? _canonicalImageUrl
+                      : (item['canonical_image_url'] ?? item['image_url'] ?? '').toString();
+                  final rawTitle = (item['product_name'] ?? '').toString();
+                  final packMatch = RegExp(
+                    r'\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|can|cans))\b',
+                    caseSensitive: false,
+                  ).firstMatch(rawTitle);
+                  final packSizeTag = (item['pack_size'] ?? '').toString().trim().isNotEmpty
+                      ? (item['pack_size']).toString().trim()
+                      : (packMatch?.group(1) ?? '1 Unit');
+                  final isPreferredRow = item['is_preferred_store'] == true ||
+                      (widget.preferredStore != 'Auto' &&
+                          (item['platform'] ?? '').toString().toLowerCase() ==
+                              widget.preferredStore.toLowerCase());
+                  return Container(
+                    decoration: BoxDecoration(
+                      color: isPreferredRow ? const Color(0xFFFFFBEB) : Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: isPreferredRow ? const Color(0xFFF59E0B) : const Color(0xFFE2E8F0),
+                        width: isPreferredRow ? 1.5 : 1,
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.04),
+                          blurRadius: 8,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    padding: const EdgeInsets.all(10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Top Row: Store Badge + ETA + Prominent Top-Right Share Icon
+                        Row(
                           children: [
-                            Row(
-                              children: [
-                                _buildStoreBadge(
-                                  (item['platform'] ?? '').toString(),
-                                  color,
-                                  size: 20,
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    '${item['platform']} • ${item['delivery_time']}',
+                            _buildStoreBadge(
+                              (item['platform'] ?? '').toString(),
+                              color,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    (item['platform'] ?? '').toString(),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: Color(0xFF334155),
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFF0F172A),
                                     ),
                                   ),
-                                ),
-                                if (isPreferredRow)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFFEF3C7),
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: const Text(
-                                      '★ Usual Store',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w800,
-                                        color: Color(0xFFB45309),
-                                      ),
+                                  Text(
+                                    (item['delivery_time'] ?? '10 mins').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF64748B),
                                     ),
                                   ),
-                                const SizedBox(width: 4),
-                                InkWell(
-                                  onTap: () => _shareDealOnWhatsApp(item),
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                                    child: Icon(
-                                      Icons.share_outlined,
-                                      size: 16,
-                                      color: color,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              (item['product_name'] ?? '').toString(),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                            ),
-                            if ((item['restaurant_name'] ?? '').toString().isNotEmpty) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                '${item['restaurant_name']}${item['rating'] != null ? ' · ★ ${item['rating']}' : ''}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w600),
+                                ],
                               ),
-                            ],
-                            const SizedBox(height: 4),
-                            Row(
-                              children: [
-                                Text(
-                                  '₹${item['mrp']}',
-                                  style: const TextStyle(
-                                    decoration: TextDecoration.lineThrough,
-                                    fontSize: 12,
-                                    color: Color(0xFF94A3B8),
-                                  ),
+                            ),
+                            InkWell(
+                              onTap: () => _shareDealOnWhatsApp(item),
+                              borderRadius: BorderRadius.circular(8),
+                              child: Container(
+                                padding: const EdgeInsets.all(5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFF8FAFC),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: const Color(0xFFE2E8F0)),
                                 ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  '₹${item['selling_price']}',
-                                  style: const TextStyle(
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w800,
-                                    color: Color(0xFF0F172A),
-                                  ),
+                                child: Icon(
+                                  Icons.share_outlined,
+                                  size: 14,
+                                  color: color,
                                 ),
-                              ],
+                              ),
                             ),
                           ],
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: () => _openInAppCheckout(item),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: (item['category'] == 'food') ? color : const Color(0xFF0F172A),
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        const SizedBox(height: 8),
+                        // Centered Locked Canonical Product Image
+                        Center(
+                          child: _buildProductThumb(
+                            unifiedImg,
+                            color,
+                            68,
+                            category: (item['category'] ?? '').toString(),
+                          ),
                         ),
-                        child: Text(
-                          (item['category'] == 'food') ? 'Order on ${item['platform']}' : 'Buy Now',
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        const SizedBox(height: 8),
+                        // Product Title (2 lines max)
+                        Text(
+                          rawTitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF1E293B),
+                            height: 1.2,
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                );
-              }),
+                        const SizedBox(height: 4),
+                        // Clear Pack Size Tag (e.g. "250 ml")
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            packSizeTag,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF475569),
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        // Bottom Row: Bold Green Price Badge + Strikethrough MRP + Clean Outline "COMPARE / ADD" Pill Button
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Flexible(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFECFDF5),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: const Color(0xFFA7F3D0)),
+                                    ),
+                                    child: Text(
+                                      '₹${item['selling_price']}',
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w900,
+                                        color: Color(0xFF047857),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 1),
+                                  Text(
+                                    'MRP ₹${item['mrp']}',
+                                    style: const TextStyle(
+                                      decoration: TextDecoration.lineThrough,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF94A3B8),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            OutlinedButton(
+                              onPressed: () => _openInAppCheckout(item),
+                              onLongPress: () => widget.onAddToBasket(rawTitle),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFF047857),
+                                backgroundColor: Colors.white,
+                                side: const BorderSide(color: Color(0xFF059669), width: 1.2),
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                                minimumSize: const Size(0, 30),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                              child: const Text(
+                                'COMPARE / ADD',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.1,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
             ],
           ],
         ),
