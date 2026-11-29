@@ -69,6 +69,7 @@ const String kGoogleTestAppOpenAdUnitId =
 class AdMobStatusLogger {
   AdMobStatusLogger._();
   static bool _sdkInitialized = false;
+  static bool get initialized => _sdkInitialized;
   static Future<void>? _initFuture;
   static final List<String> logs = <String>[];
   static String bannerStatus = 'Pending initialization';
