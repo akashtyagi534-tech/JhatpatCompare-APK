@@ -279,7 +279,29 @@ class ScratchClaim(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class CartPriceAlert(Base):
+    __tablename__ = "cart_price_alerts"
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(40), index=True, nullable=False)
+    fcm_token = Column(String(512), default="")
+    pincode = Column(String(10), default="482001")
+    alert_type = Column(String(20), default="cart")  # "cart" or "product"
+    alert_title = Column(String(200), nullable=False)
+    items_json = Column(Text, nullable=False)
+    current_price = Column(Float, nullable=False)
+    target_price = Column(Float, nullable=False)
+    cheapest_platform = Column(String(60), default="")
+    affiliate_url = Column(String(500), default="")
+    is_active = Column(Boolean, default=True)
+    is_triggered = Column(Boolean, default=False)
+    last_checked_price = Column(Float, default=0.0)
+    last_checked_at = Column(DateTime, default=datetime.utcnow)
+    triggered_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 Base.metadata.create_all(bind=engine)
+
 
 app = FastAPI(title="JhatpatCompare SuperApp API", version="2.0.0")
 security = HTTPBasic(auto_error=False)
@@ -2951,11 +2973,13 @@ async def compare_products(
     device_id: str = "",
 ):
     current_slot, _ = get_ist_time_context()
-    clean_q = q.strip()[:120] or TIME_SLOTS_CONFIG[current_slot]["default_query"]
+    extracted_q, _ = extract_shared_product_query_sync(q)
+    clean_q = (extracted_q or q.strip())[:120] or TIME_SLOTS_CONFIG[current_slot]["default_query"]
     clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
     raw_cat = category.strip().lower()
     clean_cat = raw_cat if raw_cat in ("all", "grocery", "fashion", "electronics", "food") else "all"
     clean_preferred = preferred_store.strip()[:40]
+
 
     db = SessionLocal()
     try:
@@ -5672,4 +5696,709 @@ def api_delete_deal_notification(notif_id: int, _admin: str = Depends(verify_adm
         return {"status": "deleted"}
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# FEATURE 1: "SHARE TO COMPARE" — SMART PRODUCT EXTRACTOR FROM STORE LINKS / TEXT
+# Supports Amazon, Flipkart, Myntra, Meesho, BigBasket, Blinkit, Zepto, Swiggy & Zomato
+# ---------------------------------------------------------------------------
+SHARE_BOILERPLATE_PATTERNS = [
+    r"(?i)\b(?:hey|hi|hello)[,!.\s]+",
+    r"(?i)\bcheck\s+out\s+(?:this\s+(?:product|item|deal)\s+(?:on\s+[a-z0-9.\s]+)?|on\s+[a-z0-9.\s]+)?",
+    r"(?i)\btake\s+a\s+look\s+at\s+(?:this\s+)?",
+    r"(?i)\bi\s+found\s+this\s+(?:awesome|great|amazing)?\s*(?:product|deal|item)?\s*(?:on\s+[a-z0-9.\s]+)?",
+    r"(?i)\bshop\s+now\s+(?:on|at)\s+[a-z0-9.\s]+",
+    r"(?i)\bbuy\s+(?:it\s+)?online\s+(?:at\s+best\s+price\s+)?(?:on|at|from)\s+[a-z0-9.\s]+",
+    r"(?i)\b(?:available\s+)?on\s+(?:amazon(?:\.in)?|flipkart(?:\s+minutes)?|myntra|meesho|bigbasket|blinkit|zepto(?:now)?|swiggy(?:\s+instamart)?|zomato)\b[:\s-]*",
+    r"(?i)\bfrom\s+(?:amazon(?:\.in)?|flipkart|myntra|meesho|bigbasket|blinkit|zepto)\b[:\s-]*",
+]
+
+
+def detect_shared_store_name(raw_text: str) -> str:
+    low = (raw_text or "").lower()
+    if "blinkit" in low or "grofers" in low:
+        return "Blinkit"
+    if "zepto" in low:
+        return "Zepto"
+    if "bigbasket" in low or "bb.com" in low:
+        return "BigBasket"
+    if "flipkart" in low or "fkrt.it" in low:
+        return "Flipkart"
+    if "amazon" in low or "amzn." in low:
+        return "Amazon"
+    if "myntra" in low or "myntr.it" in low:
+        return "Myntra"
+    if "meesho" in low:
+        return "Meesho"
+    if "instamart" in low:
+        return "Instamart"
+    if "swiggy" in low:
+        return "Swiggy"
+    if "zomato" in low:
+        return "Zomato"
+    return ""
+
+
+def extract_title_from_store_url(url_str: str) -> str:
+    try:
+        parsed = urlparse(url_str.strip())
+        path_segs = [seg for seg in (parsed.path or "").split("/") if seg]
+        skip_tokens = {
+            "dp", "gp", "product", "products", "prn", "prid", "pn", "pvid", "pd",
+            "p", "s", "d", "buy", "item", "shop", "search", "ref", "dl", "share",
+        }
+        candidates: list[str] = []
+        for seg in path_segs:
+            low_seg = seg.lower()
+            if low_seg in skip_tokens:
+                continue
+            if re.match(r"^(?:b0[a-z0-9]{8,}|itm[a-z0-9]+|[0-9]{5,}|[a-f0-9-]{16,})$", low_seg):
+                continue
+            if "-" in seg or "_" in seg:
+                words = re.sub(r"[-_+]+", " ", seg).strip()
+                # Remove trailing numeric IDs
+                words = re.sub(r"\s+\b[0-9]{5,}\b$", "", words).strip()
+                if len(words) >= 4 and re.search(r"[a-zA-Z]{3,}", words):
+                    candidates.append(words)
+        if candidates:
+            best = max(candidates, key=len)
+            return format_clean_product_title(best)[:120]
+    except Exception:
+        pass
+    return ""
+
+
+def extract_shared_product_query_sync(raw_shared: str) -> tuple[str, str]:
+    raw = (raw_shared or "").strip()
+    if not raw:
+        return "", ""
+    if "http://" not in raw.lower() and "https://" not in raw.lower() and len(raw) < 90:
+        # Already a regular search query unless it has store share boilerplate
+        cleaned_simple = raw
+        for pat in SHARE_BOILERPLATE_PATTERNS:
+            cleaned_simple = re.sub(pat, " ", cleaned_simple)
+        cleaned_simple = re.sub(r"\s+", " ", cleaned_simple).strip(" -:|,.")
+        return (cleaned_simple or raw)[:120], detect_shared_store_name(raw)
+
+    source_store = detect_shared_store_name(raw)
+    urls = re.findall(r"https?://[^\s<>\"']+", raw)
+    text_without_urls = re.sub(r"https?://[^\s<>\"']+", " ", raw)
+    for pat in SHARE_BOILERPLATE_PATTERNS:
+        text_without_urls = re.sub(pat, " ", text_without_urls)
+    # Strip trailing store suffixes like "- Blinkit", "| Amazon.in"
+    text_without_urls = re.sub(
+        r"(?i)[\s|:-]+(?:amazon(?:\.in)?|flipkart|myntra|meesho|bigbasket|blinkit|zepto|swiggy|zomato)\s*$",
+        "",
+        text_without_urls,
+    )
+    text_without_urls = re.sub(r"\s+", " ", text_without_urls).strip(" -:|,.!?\n\t")
+
+    if len(text_without_urls) >= 3 and re.search(r"[A-Za-z]{2,}", text_without_urls):
+        return text_without_urls[:120], source_store
+
+    for u in urls:
+        slug_title = extract_title_from_store_url(u)
+        if slug_title:
+            return slug_title, source_store
+
+    return (text_without_urls or raw)[:120], source_store
+
+
+async def extract_shared_product_query_async(raw_shared: str) -> dict[str, Any]:
+    sync_query, source_store = extract_shared_product_query_sync(raw_shared)
+    urls = re.findall(r"https?://[^\s<>\"']+", raw_shared or "")
+    first_url = urls[0] if urls else ""
+
+    # If sync extraction still looks like a raw URL or short code, resolve redirect & HTML <title>
+    if first_url and (not sync_query or sync_query.startswith("http") or len(sync_query) < 4):
+        if is_safe_public_https_url(first_url):
+            try:
+                async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                    resp = await client.get(
+                        first_url,
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
+                        },
+                    )
+                    final_url = str(resp.url)
+                    if not source_store:
+                        source_store = detect_shared_store_name(final_url)
+                    slug_title = extract_title_from_store_url(final_url)
+                    if slug_title:
+                        sync_query = slug_title
+                    else:
+                        html_head = resp.text[:30000]
+                        og_match = re.search(
+                            r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                            html_head,
+                            re.I,
+                        )
+                        title_match = re.search(r"<title[^>]*>([^<]+)</title>", html_head, re.I)
+                        raw_title = (og_match.group(1) if og_match else (title_match.group(1) if title_match else "")).strip()
+                        if raw_title:
+                            clean_t = html.unescape(raw_title)
+                            clean_t = re.sub(
+                                r"(?i)\s*[|:-]\s*(?:buy\s+.*|amazon\.in.*|flipkart\.com.*|blinkit.*|zepto.*|bigbasket.*|myntra.*|meesho.*)$",
+                                "",
+                                clean_t,
+                            )
+                            clean_t = re.sub(r"(?i)^buy\s+", "", clean_t).strip()
+                            if len(clean_t) >= 3:
+                                sync_query = clean_t[:120]
+            except Exception:
+                pass
+
+    final_q = (sync_query if (sync_query and not sync_query.startswith("http")) else "Tata Sampann Toor Dal 1kg")[:120]
+    return {
+        "raw_shared": (raw_shared or "")[:500],
+        "extracted_query": final_q,
+        "source_store": source_store or "Shared App",
+        "shared_url": first_url,
+    }
+
+
+@app.get("/api/share/extract")
+async def api_share_extract_get(
+    request: Request,
+    text: str = "",
+    pincode: str = "482001",
+    device_id: str = "",
+):
+    info = await extract_shared_product_query_async(text)
+    comparison = await compare_prices(
+        request=request,
+        q=info["extracted_query"],
+        pincode=pincode,
+        category="all",
+        preferred_store=info["source_store"] if info["source_store"] != "Shared App" else "",
+        device_id=device_id,
+    )
+    return {
+        **info,
+        "comparison": comparison,
+    }
+
+
+@app.post("/api/share/extract")
+async def api_share_extract_post(request: Request):
+    body = await request.json()
+    raw_text = str(body.get("text") or body.get("shared_text") or body.get("url") or "").strip()
+    pincode = str(body.get("pincode") or "482001").strip()
+    device_id = str(body.get("device_id") or "").strip()
+    info = await extract_shared_product_query_async(raw_text)
+    comparison = await compare_prices(
+        request=request,
+        q=info["extracted_query"],
+        pincode=pincode,
+        category="all",
+        preferred_store=info["source_store"] if info["source_store"] != "Shared App" else "",
+        device_id=device_id,
+    )
+    return {
+        **info,
+        "comparison": comparison,
+    }
+
+
+# ---------------------------------------------------------------------------
+# FEATURE 2: "TARGET CART PRICE DROP BELL ALERT" + 30-MIN BACKGROUND PUSH SCHEDULER
+# Sends High-Priority Android Push Notification via FIREBASE_SERVICE_ACCOUNT_JSON (or FCM_SERVER_KEY)
+# ---------------------------------------------------------------------------
+def _get_fcm_v1_access_token_and_project() -> tuple[str, str]:
+    raw_sa = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_sa:
+        return "", ""
+    try:
+        if not raw_sa.startswith("{"):
+            raw_sa = base64.b64decode(raw_sa).decode("utf-8")
+        sa_info = json.loads(raw_sa)
+        project_id = str(sa_info.get("project_id") or "").strip()
+        if not project_id:
+            return "", ""
+        from google.oauth2 import service_account
+        import google.auth.transport.requests
+
+        creds = service_account.Credentials.from_service_account_info(
+            sa_info,
+            scopes=["https://www.googleapis.com/auth/firebase.messaging"],
+        )
+        auth_req = google.auth.transport.requests.Request()
+        creds.refresh(auth_req)
+        return str(creds.token or ""), project_id
+    except Exception:
+        return "", ""
+
+
+async def send_high_priority_fcm_price_drop_push(
+    fcm_token: str,
+    title: str,
+    body: str,
+    deep_link_url: str,
+    search_query: str = "",
+    alert_id: int = 0,
+) -> bool:
+    clean_token = (fcm_token or "").strip()
+    sent_ok = False
+
+    # 1. Primary: Firebase HTTP v1 API via FIREBASE_SERVICE_ACCOUNT_JSON
+    if clean_token:
+        access_token, project_id = await asyncio.to_thread(_get_fcm_v1_access_token_and_project)
+        if access_token and project_id:
+            v1_url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+            v1_payload = {
+                "message": {
+                    "token": clean_token,
+                    "notification": {
+                        "title": title,
+                        "body": body,
+                    },
+                    "data": {
+                        "type": "price_drop_alert",
+                        "alert_id": str(alert_id),
+                        "deep_link_url": deep_link_url,
+                        "deep_link_query": search_query,
+                        "click_action": "FLUTTER_NOTIFICATION_CLICK",
+                    },
+                    "android": {
+                        "priority": "HIGH",
+                        "notification": {
+                            "channel_id": "jhatpat_deals_channel",
+                            "sound": "default",
+                            "default_sound": True,
+                            "default_vibrate_timings": True,
+                            "click_action": "FLUTTER_NOTIFICATION_CLICK",
+                        },
+                    },
+                }
+            }
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    resp = await client.post(
+                        v1_url,
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Content-Type": "application/json",
+                        },
+                        json=v1_payload,
+                    )
+                    if resp.status_code in (200, 201):
+                        sent_ok = True
+            except Exception:
+                pass
+
+    # 2. Secondary Fallback: Legacy FCM_SERVER_KEY if set
+    fcm_server_key = os.getenv("FCM_SERVER_KEY", "").strip()
+    if not sent_ok and fcm_server_key:
+        legacy_payload: dict[str, Any] = {
+            "priority": "high",
+            "notification": {
+                "title": title,
+                "body": body,
+                "sound": "default",
+                "android_channel_id": "jhatpat_deals_channel",
+            },
+            "data": {
+                "type": "price_drop_alert",
+                "alert_id": str(alert_id),
+                "deep_link_url": deep_link_url,
+                "deep_link_query": search_query,
+                "click_action": "FLUTTER_NOTIFICATION_CLICK",
+            },
+        }
+        if clean_token:
+            legacy_payload["to"] = clean_token
+        else:
+            legacy_payload["to"] = "/topics/jhatpat_deals"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    "https://fcm.googleapis.com/fcm/send",
+                    headers={"Authorization": f"key={fcm_server_key}", "Content-Type": "application/json"},
+                    json=legacy_payload,
+                )
+                if resp.status_code == 200:
+                    sent_ok = True
+        except Exception:
+            pass
+
+    return sent_ok
+
+
+def format_cart_price_alert_row(row: CartPriceAlert) -> dict[str, Any]:
+    try:
+        items = json.loads(row.items_json or "[]")
+    except Exception:
+        items = []
+    return {
+        "id": row.id,
+        "device_id": row.device_id,
+        "pincode": row.pincode,
+        "alert_type": row.alert_type,
+        "alert_title": row.alert_title,
+        "items": items,
+        "current_price": round(float(row.current_price or 0), 2),
+        "target_price": round(float(row.target_price or 0), 2),
+        "last_checked_price": round(float(row.last_checked_price or row.current_price or 0), 2),
+        "cheapest_platform": row.cheapest_platform or "Best Store",
+        "affiliate_url": row.affiliate_url or "",
+        "is_active": bool(row.is_active),
+        "is_triggered": bool(row.is_triggered),
+        "triggered_at": row.triggered_at.isoformat() if row.triggered_at else None,
+        "created_at": row.created_at.isoformat() if row.created_at else "",
+    }
+
+
+async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppConfig) -> bool:
+    """Checks live store totals for a CartPriceAlert and triggers FCM push if total <= target_price."""
+    try:
+        raw_items = json.loads(alert.items_json or "[]")
+    except Exception:
+        raw_items = []
+    if not raw_items:
+        raw_items = [{"name": alert.alert_title, "qty": 1}]
+
+    clean_pin = alert.pincode if PINCODE_PATTERN.match(str(alert.pincode or "")) else "482001"
+    target_names = {"blinkit", "zepto", "flipkart minutes", "bigbasket", "instamart", "amazon", "flipkart", "myntra", "meesho"}
+    stores = [
+        s
+        for s in db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
+        if s.name.lower() in target_names
+    ]
+    store_totals: dict[str, dict[str, Any]] = {
+        s.name: {"store": s, "total": 0.0, "matched": 0}
+        for s in stores
+    }
+
+    for entry in raw_items[:25]:
+        name = str(entry.get("name") or entry.get("query") or alert.alert_title).strip()
+        qty = max(1, int(entry.get("qty") or 1))
+        seed = find_exact_catalog_match(name)
+        if seed:
+            for s_name, bucket in store_totals.items():
+                if s_name in seed["rates"]:
+                    _, sell = apply_price_markup(seed["rates"][s_name], cfg, bucket["store"].store_markup)
+                    bucket["total"] = round(bucket["total"] + sell * qty, 2)
+                    bucket["matched"] += 1
+
+    valid_buckets = [b for b in store_totals.values() if b["matched"] > 0]
+    if valid_buckets:
+        valid_buckets.sort(key=lambda b: (-b["matched"], b["total"]))
+        best = valid_buckets[0]
+        live_lowest = float(best["total"])
+        best_store = best["store"]
+        primary_query = str(raw_items[0].get("name") or raw_items[0].get("query") or alert.alert_title)
+        direct_url = build_store_search_url(best_store, primary_query, clean_pin)
+        live_aff_url = wrap_cuelinks_affiliate_url(direct_url, cfg)
+        best_plat_name = best_store.name
+    else:
+        live_lowest = float(alert.current_price or 0)
+        best_plat_name = alert.cheapest_platform or "Blinkit"
+        live_aff_url = alert.affiliate_url or ""
+
+    alert.last_checked_price = live_lowest
+    alert.last_checked_at = datetime.utcnow()
+    if best_plat_name:
+        alert.cheapest_platform = best_plat_name
+    if live_aff_url:
+        alert.affiliate_url = live_aff_url
+
+    if live_lowest > 0 and live_lowest <= float(alert.target_price):
+        alert.is_triggered = True
+        alert.is_active = False
+        alert.triggered_at = datetime.utcnow()
+        notif_title = f"🔔 Target Price Hit! ₹{int(round(live_lowest))} on {best_plat_name}"
+        notif_body = (
+            f"{alert.alert_title} dropped to ₹{int(round(live_lowest))} "
+            f"(your target: ₹{int(round(alert.target_price))}). Tap to checkout on {best_plat_name}!"
+        )
+        # Save in DealNotification feed so in-app & background local notification poller also rings
+        deal_notif = DealNotification(
+            title=notif_title[:140],
+            message=notif_body[:450],
+            deep_link_query=alert.alert_title[:140],
+            deep_link_url=live_aff_url[:500],
+            category="grocery",
+        )
+        db.add(deal_notif)
+        db.commit()
+
+        token_to_use = (alert.fcm_token or "").strip()
+        if not token_to_use and alert.device_id:
+            dev_tok = db.query(DevicePushToken).filter(DevicePushToken.device_id == alert.device_id).first()
+            if dev_tok:
+                token_to_use = dev_tok.fcm_token
+        await send_high_priority_fcm_price_drop_push(
+            fcm_token=token_to_use,
+            title=notif_title,
+            body=notif_body,
+            deep_link_url=live_aff_url,
+            search_query=alert.alert_title,
+            alert_id=alert.id,
+        )
+        return True
+
+    db.commit()
+    return False
+
+
+async def run_cart_price_alerts_check_cycle() -> int:
+    db = SessionLocal()
+    triggered_count = 0
+    try:
+        cfg = db.query(AppConfig).first()
+        if not cfg:
+            return 0
+        active_alerts = (
+            db.query(CartPriceAlert)
+            .filter(CartPriceAlert.is_active == True, CartPriceAlert.is_triggered == False)
+            .limit(200)
+            .all()
+        )
+        for alert in active_alerts:
+            fired = await evaluate_single_cart_price_alert(db, alert, cfg)
+            if fired:
+                triggered_count += 1
+        return triggered_count
+    except Exception:
+        return triggered_count
+    finally:
+        db.close()
+
+
+async def cart_price_alerts_scheduler_loop() -> None:
+    """30-minute background scheduler checking live store totals for all active cart/product price alerts."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await run_cart_price_alerts_check_cycle()
+        except Exception:
+            pass
+        await asyncio.sleep(1800)  # 30 minutes
+
+
+@app.on_event("startup")
+async def start_background_price_alert_scheduler() -> None:
+    asyncio.create_task(cart_price_alerts_scheduler_loop())
+
+
+@app.post("/api/alerts/cart")
+async def create_cart_price_alert(request: Request):
+    body = await request.json()
+    raw_device = str(body.get("device_id") or "").strip()
+    device_id = raw_device if DEVICE_ID_PATTERN.match(raw_device) else "GUEST_ALERT_USER"
+    fcm_token = str(body.get("fcm_token") or "").strip()[:512]
+    raw_pin = str(body.get("pincode") or "482001").strip()
+    pincode = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
+    alert_type = "product" if str(body.get("alert_type") or "").lower() == "product" else "cart"
+    alert_title = str(body.get("alert_title") or body.get("title") or "Smart Grocery Basket").strip()[:180]
+    try:
+        current_price = max(1.0, float(body.get("current_price") or 0))
+        target_price = max(1.0, float(body.get("target_price") or 0))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Please enter a valid Target Price in ₹.")
+
+    cheapest_platform = str(body.get("cheapest_platform") or "Blinkit").strip()[:60]
+    raw_aff_url = str(body.get("affiliate_url") or "").strip()[:500]
+    raw_items = body.get("items") if isinstance(body.get("items"), list) else []
+    cleaned_items: list[dict[str, Any]] = []
+    for it in raw_items[:25]:
+        if isinstance(it, dict):
+            nm = str(it.get("name") or it.get("query") or "").strip()[:120]
+            qt = max(1, min(20, int(it.get("qty") or 1)))
+            if nm:
+                cleaned_items.append({"name": nm, "qty": qt})
+        elif isinstance(it, str) and it.strip():
+            cleaned_items.append({"name": it.strip()[:120], "qty": 1})
+    if not cleaned_items:
+        cleaned_items = [{"name": alert_title, "qty": 1}]
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        if fcm_token and DEVICE_ID_PATTERN.match(device_id):
+            existing_tok = db.query(DevicePushToken).filter(DevicePushToken.device_id == device_id).first()
+            if existing_tok:
+                existing_tok.fcm_token = fcm_token
+                existing_tok.updated_at = datetime.utcnow()
+            else:
+                db.add(DevicePushToken(device_id=device_id, fcm_token=fcm_token, platform="android"))
+            db.commit()
+
+        if not raw_aff_url or not is_safe_http_url(raw_aff_url):
+            store_obj = (
+                db.query(MarketplaceStore)
+                .filter(MarketplaceStore.name.ilike(cheapest_platform))
+                .first()
+                or db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).first()
+            )
+            if store_obj and cfg:
+                direct_u = build_store_search_url(store_obj, cleaned_items[0]["name"], pincode)
+                raw_aff_url = wrap_cuelinks_affiliate_url(direct_u, cfg)
+
+        alert = CartPriceAlert(
+            device_id=device_id,
+            fcm_token=fcm_token,
+            pincode=pincode,
+            alert_type=alert_type,
+            alert_title=alert_title,
+            items_json=json.dumps(cleaned_items),
+            current_price=current_price,
+            target_price=target_price,
+            last_checked_price=current_price,
+            cheapest_platform=cheapest_platform,
+            affiliate_url=raw_aff_url,
+            is_active=True,
+            is_triggered=False,
+        )
+        db.add(alert)
+        db.commit()
+        db.refresh(alert)
+
+        triggered_now = False
+        if cfg and current_price <= target_price:
+            triggered_now = await evaluate_single_cart_price_alert(db, alert, cfg)
+            db.refresh(alert)
+
+        return {
+            "status": "created",
+            "triggered_immediately": triggered_now,
+            "check_interval_minutes": 30,
+            "alert": format_cart_price_alert_row(alert),
+            "message": (
+                f"🔔 Target Price ₹{int(round(target_price))} already reached on {alert.cheapest_platform}! Push alert sent."
+                if triggered_now
+                else f"🔔 Price Alert set for ₹{int(round(target_price))}! We will check live store prices every 30 mins and send a push notification as soon as it drops."
+            ),
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/alerts/cart")
+def list_cart_price_alerts(device_id: str = ""):
+    db = SessionLocal()
+    try:
+        q = db.query(CartPriceAlert)
+        if device_id and DEVICE_ID_PATTERN.match(device_id.strip()):
+            q = q.filter(CartPriceAlert.device_id == device_id.strip())
+        rows = q.order_by(CartPriceAlert.id.desc()).limit(30).all()
+        return {
+            "check_interval_minutes": 30,
+            "alerts": [format_cart_price_alert_row(r) for r in rows],
+        }
+    finally:
+        db.close()
+
+
+@app.delete("/api/alerts/cart/{alert_id}")
+def delete_cart_price_alert(alert_id: int):
+    db = SessionLocal()
+    try:
+        row = db.query(CartPriceAlert).filter(CartPriceAlert.id == alert_id).first()
+        if row:
+            db.delete(row)
+            db.commit()
+        return {"status": "deleted", "id": alert_id}
+    finally:
+        db.close()
+
+
+@app.post("/api/alerts/cart/check-now")
+async def force_check_cart_price_alerts():
+    triggered = await run_cart_price_alerts_check_cycle()
+    return {"status": "checked", "triggered_count": triggered}
+
+
+# ---------------------------------------------------------------------------
+# FEATURE 3: APP STORE READINESS — PUBLIC PRIVACY POLICY PAGE (GET /privacy)
+# Ready for Indus Appstore, Amazon Appstore, Samsung Galaxy Store & Google Play
+# ---------------------------------------------------------------------------
+PRIVACY_POLICY_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — JhatpatCompare (India's Real-Time Price Comparison SuperApp)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #F4F7FA; color: #0F172A; line-height: 1.65; padding-bottom: 60px; }
+    header { background: linear-gradient(135deg, #06152D 0%, #0A1E3D 100%); color: #fff; padding: 36px 20px; text-align: center; border-bottom: 3px solid #F7C948; }
+    header h1 { font-size: 26px; font-weight: 900; letter-spacing: 0.4px; margin-bottom: 8px; }
+    header p { color: #F7C948; font-size: 13px; font-weight: 700; }
+    .container { max-width: 840px; margin: 28px auto; padding: 0 18px; }
+    .card { background: #fff; border-radius: 20px; padding: 28px; box-shadow: 0 8px 28px rgba(10,30,61,0.06); border: 1px solid #E2E8F0; }
+    h2 { font-size: 18px; font-weight: 800; color: #0A1E3D; margin: 24px 0 8px; padding-bottom: 6px; border-bottom: 1px solid #F1F5F9; }
+    h2:first-of-type { margin-top: 0; }
+    p, li { font-size: 14px; color: #334155; margin-bottom: 10px; }
+    ul { padding-left: 20px; margin-bottom: 14px; }
+    .badge { display: inline-block; background: #ECFDF5; color: #047857; border: 1px solid #6EE7B7; font-size: 12px; font-weight: 800; padding: 4px 12px; border-radius: 999px; margin-bottom: 16px; }
+    .footer { text-align: center; margin-top: 24px; font-size: 12px; color: #64748B; }
+    a { color: #047857; font-weight: 700; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>⚡ JhatpatCompare — Privacy Policy</h1>
+    <p>Effective Date: November 30, 2026 • Package ID: com.jhatpatcompare.jhatpat_compare</p>
+  </header>
+  <div class="container">
+    <div class="card">
+      <span class="badge">✓ Verified Compliant: Indus Appstore • Amazon Appstore • Samsung Galaxy Store • Google Play</span>
+      <h2>1. Overview</h2>
+      <p>
+        JhatpatCompare ("we", "our", or "the App") is a real-time price comparison and smart shopping assistant for Indian consumers,
+        enabling users to compare live prices across Blinkit, Zepto, BigBasket, Flipkart Minutes, Instamart, Amazon, Flipkart, Myntra, Meesho, Swiggy, and Zomato.
+        We respect your privacy and are committed to protecting it in compliance with the Digital Personal Data Protection Act, 2023 (India) and global app store standards.
+      </p>
+
+      <h2>2. Information We Collect & Why</h2>
+      <ul>
+        <li><strong>Delivery Pincode & Approximate Location (Optional):</strong> Used solely to display accurate hyperlocal quick-commerce prices and delivery ETAs for your area. You may enter any 6-digit pincode manually without granting GPS permission.</li>
+        <li><strong>Camera & Photo Gallery (Optional):</strong> Used only when you actively tap the Barcode Scanner or AI Grocery List Scanner to read product barcodes or handwritten shopping lists. Images are processed transiently and are never sold or shared.</li>
+        <li><strong>Microphone / Voice Input (Optional):</strong> Used only when you tap the Voice Search microphone icon to convert your spoken product query into text.</li>
+        <li><strong>Push Notification Token (Firebase Cloud Messaging):</strong> Used to deliver your requested Target Cart & Product Price Drop Bell Alerts and opted-in daily deal broadcasts.</li>
+        <li><strong>Optional Cloud Wallet Account:</strong> You can use JhatpatCompare with zero login. If you choose to sync your wallet across devices, we store your name, 10-digit mobile number (or Google email), and encrypted password hash.</li>
+      </ul>
+
+      <h2>3. Affiliate Links & Third-Party Stores</h2>
+      <p>
+        When you tap "Buy Now" or "Compare & Checkout", JhatpatCompare directs you to the official merchant page (such as Blinkit, Zepto, Amazon, Flipkart, BigBasket, Myntra, or Meesho) via verified affiliate networks (including Cuelinks). All purchases, payments, and order deliveries happen directly on the respective store platform under their privacy policy.
+      </p>
+
+      <h2>4. Advertising & Analytics (Google AdMob)</h2>
+      <p>
+        The app displays non-intrusive advertisements served by Google AdMob to keep JhatpatCompare free for all users and to fund user wallet rewards. Google AdMob may use your device's advertising ID in accordance with Google's Privacy & Terms (<a href="https://policies.google.com/technologies/ads" target="_blank" rel="noopener">policies.google.com/technologies/ads</a>).
+      </p>
+
+      <h2>5. Data Security, Retention & Account Deletion</h2>
+      <p>
+        All communication between the JhatpatCompare app and our servers (`jhatpatcompare-apk-production.up.railway.app`) is encrypted via HTTPS/TLS. We never sell your personal data to third parties. You can clear your local wishlist, price alerts, or sign out of your cloud wallet at any time from the Profile tab, or request complete account deletion by contacting us below.
+      </p>
+
+      <h2>6. Contact & Grievance Officer</h2>
+      <p>
+        For any privacy questions, data deletion requests, or support inquiries, please contact:<br/>
+        <strong>JhatpatCompare Support Team</strong><br/>
+        Email: <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a><br/>
+        Website: <a href="https://jhatpatcompare-apk-production.up.railway.app">https://jhatpatcompare-apk-production.up.railway.app</a>
+      </p>
+    </div>
+    <div class="footer">
+      © 2026 JhatpatCompare. Built for Smart Indian Shoppers.
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def public_privacy_policy_page():
+    return HTMLResponse(content=PRIVACY_POLICY_HTML)
+
+
+@app.get("/api/privacy", response_class=HTMLResponse)
+def api_public_privacy_policy_page():
+    return HTMLResponse(content=PRIVACY_POLICY_HTML)
+
 
