@@ -6842,6 +6842,9 @@ async def create_cart_price_alert(request: Request):
 
     db = SessionLocal()
     try:
+        authed = resolve_authenticated_user_py(request, db)
+        if authed and DEVICE_ID_PATTERN.match(authed.device_id or ""):
+            device_id = authed.device_id
         cfg = db.query(AppConfig).first()
         if fcm_token and DEVICE_ID_PATTERN.match(device_id):
             existing_tok = db.query(DevicePushToken).filter(DevicePushToken.device_id == device_id).first()
@@ -7063,20 +7066,28 @@ def public_landing_page():
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
     body {{ background: #F4F7FA; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
-    .card {{ max-width: 480px; width: 100%; background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 12px 36px rgba(10,30,61,0.08); border: 1px solid #E2E8F0; text-align: center; }}
-    .badge {{ display: inline-block; background: #ECFDF5; color: #047857; border: 1px solid #6EE7B7; font-size: 12px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 14px; }}
-    h1 {{ font-size: 24px; font-weight: 900; color: #065F46; margin-bottom: 10px; }}
-    p {{ font-size: 14px; color: #475569; line-height: 1.55; margin-bottom: 20px; }}
-    .btn {{ display: block; width: 100%; background: #059669; color: #fff; text-decoration: none; padding: 14px 18px; border-radius: 14px; font-weight: 800; font-size: 15px; margin-bottom: 10px; }}
+    .card {{ max-width: 500px; width: 100%; background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 14px 40px rgba(10,30,61,0.12); border: 1px solid #E2E8F0; text-align: center; overflow: hidden; }}
+    .hero {{ background: linear-gradient(135deg, #0A1E3D 0%, #102D5A 100%); color: #fff; border-radius: 18px; padding: 22px 18px; margin-bottom: 18px; }}
+    .badge {{ display: inline-block; background: rgba(247,201,72,0.18); color: #F7C948; border: 1px solid rgba(247,201,72,0.45); font-size: 12px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 12px; }}
+    h1 {{ font-size: 26px; font-weight: 900; color: #FFFFFF; margin-bottom: 8px; letter-spacing: -0.3px; }}
+    h1 span {{ color: #F7C948; }}
+    p {{ font-size: 14px; color: #E2E8F0; line-height: 1.55; margin-bottom: 0; }}
+    .note {{ font-size: 13px; color: #475569; margin: 14px 0 18px; line-height: 1.5; }}
+    .btn {{ display: block; width: 100%; background: #F7C948; color: #0A1E3D; text-decoration: none; padding: 14px 18px; border-radius: 14px; font-weight: 900; font-size: 15px; margin-bottom: 10px; box-shadow: 0 4px 12px rgba(247,201,72,0.35); }}
+    .btn-admin {{ display: block; width: 100%; background: #0A1E3D; color: #FFFFFF; text-decoration: none; padding: 13px 18px; border-radius: 14px; font-weight: 800; font-size: 14px; margin-bottom: 10px; border: 1px solid #1E3A5F; }}
     .btn-sec {{ display: block; width: 100%; background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1; text-decoration: none; padding: 12px 18px; border-radius: 14px; font-weight: 700; font-size: 13px; }}
   </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">⚡ Latest Release: v{ver} (64-bit Android)</span>
-    <h1>JhatpatCompare ⚡</h1>
-    <p>{msg}</p>
-    <a class="btn" href="/api/app/download">Download Latest Android APK (v{ver})</a>
+    <div class="hero">
+      <span class="badge">⚡ Latest Release: v{ver} (64-bit Android)</span>
+      <h1>Jhatpat<span>Compare</span> ⚡</h1>
+      <p>{msg}</p>
+    </div>
+    <p class="note">Download the official signed Android APK directly. If updating from an older test build with a different key, uninstall the previous app first.</p>
+    <a class="btn" href="/api/app/download?app_mode=client">Download Client App APK (v{ver})</a>
+    <a class="btn-admin" href="/api/app/download?app_mode=admin">Download Admin Panel APK (v{ver})</a>
     <a class="btn-sec" href="/privacy">Privacy Policy</a>
   </div>
 </body>

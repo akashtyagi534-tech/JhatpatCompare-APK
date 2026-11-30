@@ -162,6 +162,8 @@ jobs:
                       keyPassword = keystoreProperties.getProperty("keyPassword") ?: ""
                       storeFile = file(keystoreProperties.getProperty("storeFile") ?: "jhatpat-release.jks")
                       storePassword = keystoreProperties.getProperty("storePassword") ?: ""
+                      enableV1Signing = true
+                      enableV2Signing = true
                   }
               }
           """
@@ -237,6 +239,8 @@ jobs:
                       keyPassword keystoreProperties['keyPassword']
                       storeFile file(keystoreProperties['storeFile'])
                       storePassword keystoreProperties['storePassword']
+                      v1SigningEnabled true
+                      v2SigningEnabled true
                   }
               }
           """
@@ -384,6 +388,7 @@ jobs:
               )
               open(groovy_app, "w", encoding="utf-8").write(g_txt)
           PY
+          rm -rf build/app/intermediates/merged_manifest* build/app/intermediates/packaged_manifests* build/app/intermediates/manifest_merge_blame_file* build/app/outputs/flutter-apk/app-release.apk
           flutter build apk --release --target-platform android-arm64 \
             --build-name="${AUTO_VERSION}" \
             --build-number="${AUTO_BUILD_NUM}" \
