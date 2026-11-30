@@ -3297,6 +3297,19 @@ async def compare_products(
                     item["canonical_image_url"] = canonical_image
                 if not item.get("pack_size"):
                     item["pack_size"] = canonical_pack_size
+                item["direct_product_url"] = str(item.get("affiliate_url") or "")
+                item["single_product_page_url"] = build_single_product_direct_page_url(
+                    platform=str(item.get("platform") or "Store"),
+                    title=str(item.get("product_name") or canonical_title),
+                    pack_size=str(item.get("pack_size") or canonical_pack_size),
+                    selling_price=float(item.get("selling_price") or 0),
+                    mrp=float(item.get("mrp") or 0),
+                    image_url=str(item.get("image_url") or canonical_image),
+                    delivery_time=str(item.get("delivery_time") or "10-15 mins"),
+                    brand_color=str(item.get("brand_color") or "#0A1E3D"),
+                    pincode=clean_pin,
+                    target_url=str(item.get("affiliate_url") or ""),
+                )
                 item["is_preferred_store"] = bool(
                     clean_preferred and str(item.get("platform", "")).lower() == clean_preferred.lower()
                 )
@@ -3324,6 +3337,122 @@ async def compare_products(
         }
     finally:
         db.close()
+
+
+@app.get("/api/direct-buy", response_class=HTMLResponse)
+def single_product_direct_buy_page(
+    platform: str = "Store",
+    title: str = "Verified Single Product",
+    pack_size: str = "1 Pack",
+    price: float = 99.0,
+    mrp: float = 115.0,
+    image: str = "",
+    eta: str = "10–15 mins",
+    color: str = "#0A1E3D",
+    pincode: str = "482001",
+    target: str = "",
+):
+    import html as html_lib
+
+    p_clean = html_lib.escape(platform.strip()[:60] or "Store")
+    t_clean = html_lib.escape(title.strip()[:140] or "Verified Single Product")
+    pk_clean = html_lib.escape(pack_size.strip()[:40] or "1 Pack")
+    eta_clean = html_lib.escape(eta.strip()[:40] or "10–15 mins")
+    pin_clean = html_lib.escape(pincode.strip()[:10] or "482001")
+    price_int = max(1, int(round(price)))
+    mrp_int = max(price_int, int(round(mrp)))
+    save_int = max(0, mrp_int - price_int)
+    save_pct = max(1, int(round((save_int / mrp_int) * 100))) if mrp_int > 0 else 10
+    safe_img = html_lib.escape(image.strip()) if (is_safe_http_url(image.strip()) or image.strip().startswith("data:image/")) else ""
+    safe_target = (
+        html_lib.escape(target.strip())
+        if is_safe_http_url(target.strip())
+        else f"https://www.google.com/search?q={quote_plus(title + ' ' + platform)}"
+    )
+    img_block = f'<div class="img-box"><img src="{safe_img}" alt="{t_clean}" /></div>' if safe_img else ""
+
+    return HTMLResponse(
+        content=f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>{t_clean} — ₹{price_int} on {p_clean}</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+    body {{ background: #F4F7FA; color: #0A1E3D; min-height: 100vh; display: flex; flex-direction: column; padding-bottom: 96px; }}
+    .topbar {{ background: #0A1E3D; color: #fff; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 4px 14px rgba(10,30,61,0.18); }}
+    .topbar-title {{ font-size: 15px; font-weight: 800; display: flex; align-items: center; gap: 8px; }}
+    .badge-verified {{ background: #F7C948; color: #0A1E3D; font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 999px; }}
+    .container {{ max-width: 480px; width: 100%; margin: 16px auto; padding: 0 14px; flex: 1; }}
+    .card {{ background: #fff; border-radius: 24px; padding: 20px; box-shadow: 0 8px 28px rgba(10,30,61,0.07); border: 1px solid #E2E8F0; }}
+    .store-pill {{ display: inline-flex; align-items: center; gap: 6px; background: #FFFDF2; border: 1px solid #F7D774; color: #0A1E3D; font-size: 12px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 14px; }}
+    .img-box {{ width: 170px; height: 170px; margin: 0 auto 16px; border-radius: 20px; border: 1px solid #E2E8F0; background: #fff; padding: 12px; display: flex; align-items: center; justify-content: center; }}
+    .img-box img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+    .prod-title {{ font-size: 19px; font-weight: 800; color: #0A1E3D; line-height: 1.3; text-align: center; margin-bottom: 10px; }}
+    .pack-badge {{ display: inline-block; background: #F1F5F9; color: #334155; font-size: 12px; font-weight: 800; padding: 4px 12px; border-radius: 8px; margin-bottom: 16px; }}
+    .price-box {{ background: #ECFDF5; border: 1.5px solid #6EE7B7; border-radius: 18px; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }}
+    .price-main {{ font-size: 28px; font-weight: 900; color: #047857; }}
+    .price-mrp {{ font-size: 13px; color: #64748B; text-decoration: line-through; margin-left: 6px; font-weight: 600; }}
+    .save-tag {{ background: #047857; color: #fff; font-size: 12px; font-weight: 800; padding: 5px 10px; border-radius: 999px; }}
+    .meta-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }}
+    .meta-item {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; padding: 10px 12px; }}
+    .meta-label {{ font-size: 11px; color: #64748B; font-weight: 600; }}
+    .meta-val {{ font-size: 13px; color: #0A1E3D; font-weight: 800; margin-top: 2px; }}
+    .notice {{ font-size: 12px; color: #475569; background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 12px; padding: 10px 12px; line-height: 1.45; }}
+    .bottom-bar {{ position: fixed; bottom: 0; left: 0; right: 0; background: #fff; border-top: 1px solid #E2E8F0; padding: 12px 16px; box-shadow: 0 -6px 20px rgba(10,30,61,0.08); display: flex; align-items: center; justify-content: center; z-index: 50; }}
+    .buy-btn {{ max-width: 480px; width: 100%; background: #0A1E3D; color: #F7C948; text-decoration: none; height: 52px; border-radius: 16px; font-size: 16px; font-weight: 900; display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 6px 16px rgba(10,30,61,0.25); }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-title">⚡ Jhatpat Exact Product Match</div>
+    <span class="badge-verified">100% Same Rate</span>
+  </div>
+  <div class="container">
+    <div class="card">
+      <div style="text-align:center;">
+        <div class="store-pill">✓ Selected Store: {p_clean} • {eta_clean}</div>
+      </div>
+      {img_block}
+      <h1 class="prod-title">{t_clean}</h1>
+      <div style="text-align:center;">
+        <span class="pack-badge">Exact Pack Size: {pk_clean} (Single Unit)</span>
+      </div>
+      <div class="price-box">
+        <div>
+          <div style="font-size:11px;font-weight:700;color:#047857;text-transform:uppercase;">Matched Store Rate</div>
+          <div>
+            <span class="price-main">₹{price_int}</span>
+            <span class="price-mrp">MRP ₹{mrp_int}</span>
+          </div>
+        </div>
+        <span class="save-tag">Save ₹{save_int} ({save_pct}% OFF)</span>
+      </div>
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-label">Delivery Speed</div>
+          <div class="meta-val">{eta_clean}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Delivery Pincode</div>
+          <div class="meta-val">{pin_clean}</div>
+        </div>
+      </div>
+      <div class="notice">
+        <strong>Only This Exact Product:</strong> Tap <strong>"Buy Now on {p_clean}"</strong> below to open this exact <strong>{pk_clean}</strong> pack at <strong>₹{price_int}</strong> without multi-pack confusion.
+      </div>
+    </div>
+  </div>
+  <div class="bottom-bar">
+    <a class="buy-btn" href="{safe_target}">
+      <span>Buy Now on {p_clean} • ₹{price_int}</span>
+      <span>→</span>
+    </a>
+  </div>
+</body>
+</html>"""
+    )
 
 
 # ---------------------------------------------------------------------------

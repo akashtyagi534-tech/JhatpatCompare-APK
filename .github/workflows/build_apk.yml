@@ -304,7 +304,7 @@ jobs:
                       subprocess.run(["convert", logo, "-resize", f"{sz}x{sz}!", out_path], check=False)
           PY
 
-      - name: Build Pure 64-bit (arm64-v8a) Release APK
+      - name: Build Pure 64-bit (arm64-v8a) Client App & Admin Panel App Release APKs
         working-directory: ./flutter_app
         env:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
@@ -313,13 +313,41 @@ jobs:
         run: |
           TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
-          echo "Building 64-bit arm64-v8a JhatpatCompare APK for API_BASE_URL=${TARGET_URL}"
-          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}"
+
+          echo "1/2 Building 64-bit arm64-v8a CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=client
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-      - name: Upload JhatpatCompare 64-bit APK Artifact
+          echo "2/2 Building 64-bit arm64-v8a SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          python3 - <<'PY'
+          import os, re
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest):
+              m_txt = open(manifest, encoding="utf-8").read()
+              m_txt = re.sub(r'android:label="[^"]*"', 'android:label="Jhatpat Admin"', m_txt, count=1)
+              open(manifest, "w", encoding="utf-8").write(m_txt)
+
+          for g_file in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              if os.path.exists(g_file):
+                  g_txt = open(g_file, encoding="utf-8").read()
+                  g_txt = g_txt.replace("com.jhatpatcompare.jhatpat_compare", "com.jhatpatcompare.admin")
+                  open(g_file, "w", encoding="utf-8").write(g_txt)
+          PY
+          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=admin
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
+
+      - name: Upload 1. Client App 64-bit APK (JhatpatCompare-Client-arm64-APK)
         uses: actions/upload-artifact@v4
         with:
-          name: JhatpatCompare-arm64-APK
-          path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
+          name: JhatpatCompare-Client-arm64-APK
+          path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           retention-days: 30
+
+      - name: Upload 2. Separate Admin Panel 64-bit APK (JhatpatAdmin-Panel-arm64-APK)
+        uses: actions/upload-artifact@v4
+        with:
+          name: JhatpatAdmin-Panel-arm64-APK
+          path: flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
+          retention-days: 30
+

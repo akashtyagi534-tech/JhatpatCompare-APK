@@ -1619,13 +1619,386 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 }
 
 // ---------------------------------------------------------------------------
-// IN-APP CHECKOUT WEBVIEW (Persistent Cookies + DOM Storage for OTP Login)
+// DEDICATED SINGLE-PRODUCT DIRECT MATCH & INSTANT BUY SCREEN
+// (Eliminates 10-Item Store Search Grid Confusion — Shows ONLY That Exact Product & Rate)
+// ---------------------------------------------------------------------------
+class SingleProductDirectBuyScreen extends StatelessWidget {
+  final Map<String, dynamic> item;
+  final String canonicalImageUrl;
+  final String pincode;
+  final void Function(String title)? onAddToBasket;
+
+  const SingleProductDirectBuyScreen({
+    super.key,
+    required this.item,
+    required this.canonicalImageUrl,
+    this.pincode = '482001',
+    this.onAddToBasket,
+  });
+
+  void _proceedToStoreCheckout(BuildContext context) {
+    final url = (item['affiliate_url'] ?? '').toString().trim();
+    final platform = (item['platform'] ?? 'Store').toString();
+    final prodTitle = (item['product_name'] ?? 'Product').toString();
+    final packSize = (item['pack_size'] ?? '1 Pack').toString();
+    final sellingPrice = (item['selling_price'] ?? 0).toString();
+    final mrp = (item['mrp'] ?? 0).toString();
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => InAppCheckoutScreen(
+          title: '$platform · ₹$sellingPrice ($packSize)',
+          url: url,
+          productTitle: prodTitle,
+          packSize: packSize,
+          matchedPrice: sellingPrice,
+          mrpPrice: mrp,
+          platform: platform,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final platform = (item['platform'] ?? 'Store').toString();
+    final prodTitle = (item['product_name'] ?? 'Verified Single Product').toString();
+    final rawPack = (item['pack_size'] ?? '').toString().trim();
+    final packMatch = RegExp(
+      r'\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|can|cans))\b',
+      caseSensitive: false,
+    ).firstMatch(prodTitle);
+    final packSize = rawPack.isNotEmpty ? rawPack : (packMatch?.group(1) ?? '1 Unit');
+    final sellingNum = ((item['selling_price'] ?? 0) as num).round();
+    final mrpNum = ((item['mrp'] ?? sellingNum) as num).round();
+    final saveNum = max(0, mrpNum - sellingNum);
+    final savePct = mrpNum > 0 ? max(1, ((saveNum / mrpNum) * 100).round()) : 10;
+    final eta = (item['delivery_time'] ?? '10–15 mins').toString();
+    final imgUrl = canonicalImageUrl.isNotEmpty
+        ? canonicalImageUrl
+        : (item['canonical_image_url'] ?? item['image_url'] ?? '').toString();
+
+    return Scaffold(
+      backgroundColor: const Color(0xFFF4F7FA),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0A1E3D),
+        foregroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '$platform · Direct Product Match',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white),
+            ),
+            const Text(
+              'Only This Exact Product • 100% Same Rate',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFFF7C948)),
+            ),
+          ],
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 100),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF0A1E3D).withValues(alpha: 0.06),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: Column(
+              children: [
+                // Store & Pincode Badge Row
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFFDF2),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: const Color(0xFFF7D774)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.verified_rounded, size: 15, color: Color(0xFF059669)),
+                          const SizedBox(width: 5),
+                          Text(
+                            '$platform • $eta',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF0A1E3D),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        'Pin: $pincode',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF334155),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                // Product Image Box (Single Product Only)
+                Container(
+                  width: 155,
+                  height: 155,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: imgUrl.isNotEmpty
+                      ? CachedNetworkImage(
+                          imageUrl: imgUrl,
+                          fit: BoxFit.contain,
+                          errorWidget: (_, __, ___) => const Icon(
+                            Icons.shopping_bag_outlined,
+                            size: 56,
+                            color: Color(0xFF0A1E3D),
+                          ),
+                        )
+                      : const Icon(
+                          Icons.shopping_bag_outlined,
+                          size: 56,
+                          color: Color(0xFF0A1E3D),
+                        ),
+                ),
+                const SizedBox(height: 14),
+                // Exact Single Product Title
+                Text(
+                  prodTitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFF0A1E3D),
+                    height: 1.25,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                // Exact Single-Unit Pack Size Pill
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    'Exact Pack Size: $packSize (Single Unit)',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF334155),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                // Exact Matched Price Box
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFECFDF5),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFF6EE7B7), width: 1.5),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'MATCHED PRICE ON ${platform.toUpperCase()}',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF047857),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
+                            children: [
+                              Text(
+                                '₹$sellingNum',
+                                style: const TextStyle(
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w900,
+                                  color: Color(0xFF047857),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                'MRP ₹$mrpNum',
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF64748B),
+                                  decoration: TextDecoration.lineThrough,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF047857),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          'Save ₹$saveNum ($savePct%)',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                // Zero-Confusion Explanation Banner
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFFBEB),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFFDE68A)),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.bolt_rounded, color: Color(0xFFD97706), size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Direct Single-Product Match: Store par 10 alag-alag items me confuse hone ki zaroorat nahi hai. Neeche "Buy Now" dabayein — seedha yahi $packSize pack ₹$sellingNum rate ke saath highlight hoga.',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF334155),
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+          ),
+          child: Row(
+            children: [
+              if (onAddToBasket != null) ...[
+                SizedBox(
+                  height: 50,
+                  child: OutlinedButton(
+                    onPressed: () {
+                      onAddToBasket!(prodTitle);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('Added "$prodTitle" to Smart Basket')),
+                      );
+                    },
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF0A1E3D),
+                      side: const BorderSide(color: Color(0xFF0A1E3D), width: 1.5),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    child: const Text(
+                      '+ Basket',
+                      style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: SizedBox(
+                  height: 50,
+                  child: FilledButton.icon(
+                    onPressed: () => _proceedToStoreCheckout(context),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF0A1E3D),
+                      foregroundColor: const Color(0xFFF7C948),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    icon: const Icon(Icons.shopping_bag_rounded, size: 18),
+                    label: Text(
+                      'Buy Now on $platform • ₹$sellingNum',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IN-APP CHECKOUT WEBVIEW (Persistent Cookies + Exact Product & Price Filter Bar)
 // ---------------------------------------------------------------------------
 class InAppCheckoutScreen extends StatefulWidget {
   final String title;
   final String url;
+  final String? productTitle;
+  final String? packSize;
+  final String? matchedPrice;
+  final String? mrpPrice;
+  final String? platform;
 
-  const InAppCheckoutScreen({super.key, required this.title, required this.url});
+  const InAppCheckoutScreen({
+    super.key,
+    required this.title,
+    required this.url,
+    this.productTitle,
+    this.packSize,
+    this.matchedPrice,
+    this.mrpPrice,
+    this.platform,
+  });
 
   @override
   State<InAppCheckoutScreen> createState() => _InAppCheckoutScreenState();
@@ -1634,6 +2007,31 @@ class InAppCheckoutScreen extends StatefulWidget {
 class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
   late final WebViewController _controller;
   int _progress = 0;
+
+  void _highlightExactProductMatch() {
+    final targetPrice = (widget.matchedPrice ?? '').trim();
+    final targetPack = (widget.packSize ?? '').trim().toLowerCase();
+    if (targetPrice.isEmpty && targetPack.isEmpty) return;
+    final js = '''
+      (function() {
+        try {
+          var priceToken = "₹$targetPrice";
+          var packToken = "$targetPack";
+          var cards = document.querySelectorAll('a, div[role="button"], article, li');
+          for (var i = 0; i < cards.length; i++) {
+            var txt = (cards[i].innerText || "").toLowerCase();
+            if (txt.indexOf(priceToken.toLowerCase()) !== -1 && (!packToken || txt.indexOf(packToken) !== -1)) {
+              cards[i].style.outline = "3px solid #059669";
+              cards[i].style.borderRadius = "12px";
+              cards[i].scrollIntoView({behavior: "smooth", block: "center"});
+              break;
+            }
+          }
+        } catch (e) {}
+      })();
+    ''';
+    _controller.runJavaScript(js);
+  }
 
   @override
   void initState() {
@@ -1645,6 +2043,9 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
         NavigationDelegate(
           onProgress: (p) {
             if (mounted) setState(() => _progress = p);
+          },
+          onPageFinished: (_) {
+            _highlightExactProductMatch();
           },
           onNavigationRequest: (NavigationRequest req) {
             final uri = Uri.tryParse(req.url);
@@ -1664,11 +2065,16 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final hasMatchedInfo = (widget.productTitle ?? '').isNotEmpty && (widget.matchedPrice ?? '').isNotEmpty;
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: Colors.white,
+        backgroundColor: const Color(0xFF0A1E3D),
+        foregroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
-        title: Text(widget.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        title: Text(
+          widget.title,
+          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: Colors.white),
+        ),
         actions: [
           IconButton(
             tooltip: 'Back',
@@ -1685,7 +2091,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
             icon: const Icon(Icons.refresh, size: 20),
           ),
           IconButton(
-            tooltip: 'Open External',
+            tooltip: 'Open in Store App',
             onPressed: () {
               final uri = Uri.tryParse(widget.url);
               if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -1698,13 +2104,71 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
                 preferredSize: const Size.fromHeight(3),
                 child: LinearProgressIndicator(
                   value: _progress / 100,
-                  color: const Color(0xFF059669),
-                  backgroundColor: const Color(0xFFE2E8F0),
+                  color: const Color(0xFFF7C948),
+                  backgroundColor: const Color(0xFF1E3A8A),
                 ),
               )
             : null,
       ),
       body: WebViewWidget(controller: _controller),
+      bottomNavigationBar: hasMatchedInfo
+          ? SafeArea(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: const BoxDecoration(
+                  color: Color(0xFF0A1E3D),
+                  border: Border(top: BorderSide(color: Color(0xFFF7C948), width: 1.5)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${widget.productTitle} (${widget.packSize ?? '1 Pack'})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          Text(
+                            'Jhatpat Matched Price: ₹${widget.matchedPrice} on ${widget.platform ?? 'Store'}',
+                            style: const TextStyle(
+                              color: Color(0xFFF7C948),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () {
+                        final uri = Uri.tryParse(widget.url);
+                        if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+                      },
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFF7C948),
+                        foregroundColor: const Color(0xFF0A1E3D),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      child: const Text(
+                        'Open App →',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : null,
     );
   }
 }
@@ -2494,11 +2958,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     final platform = (item['platform'] ?? '').toString();
     final saveAmt = (item['cheapest_save_amount'] ?? item['savings'] ?? 0) as num;
     widget.onTrackSaving(saveAmt, platform);
+    final activePin =
+        RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => InAppCheckoutScreen(
-          title: '$platform · Secure Checkout',
-          url: url,
+        builder: (_) => SingleProductDirectBuyScreen(
+          item: item,
+          canonicalImageUrl: _canonicalImageUrl,
+          pincode: activePin,
+          onAddToBasket: (title) => widget.onAddToBasket(title),
         ),
       ),
     );
@@ -4566,11 +5034,12 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
           style: const TextStyle(fontWeight: FontWeight.w800),
         ),
         actions: [
-          IconButton(
-            tooltip: 'Master Admin Panel',
-            onPressed: widget.onOpenAdmin,
-            icon: const Icon(Icons.admin_panel_settings_outlined),
-          ),
+          if (kAppMode == 'admin')
+            IconButton(
+              tooltip: 'Master Admin Panel',
+              onPressed: widget.onOpenAdmin,
+              icon: const Icon(Icons.admin_panel_settings_outlined),
+            ),
         ],
       ),
       body: RefreshIndicator(
