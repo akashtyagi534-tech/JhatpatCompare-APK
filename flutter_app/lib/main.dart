@@ -46,8 +46,17 @@ const String kCurrentAppVersion = String.fromEnvironment(
   defaultValue: '2.0.0',
 );
 
+const String kAppMode = String.fromEnvironment(
+  'APP_MODE',
+  defaultValue: 'client',
+);
+
 const String kDefaultPlayStoreUrl =
     'https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare';
+const String kDefaultClientApkUrl =
+    'https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatCompare-Client-arm64.apk';
+const String kDefaultAdminApkUrl =
+    'https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatAdmin-Panel-arm64.apk';
 
 const String kDefaultLiveAdmobAppId =
     'ca-app-pub-8854269216923512~1132551909';
@@ -164,6 +173,212 @@ Color parseHexColor(String? hex, {Color fallback = const Color(0xFF059669)}) {
   if (clean.length != 6) return fallback;
   final parsed = int.tryParse('FF$clean', radix: 16);
   return parsed != null ? Color(parsed) : fallback;
+}
+
+class JhatpatOtaUpdater {
+  JhatpatOtaUpdater._();
+  static const MethodChannel _channel = MethodChannel('com.jhatpatcompare/updater');
+
+  static Future<void> runUpdateFlow(
+    BuildContext context, {
+    required String latestVersion,
+    required bool forceUpdate,
+    required String playStoreUrl,
+    required String apkUrl,
+  }) async {
+    // 1) Try native Google Play Store In-App Update first
+    try {
+      final info = await InAppUpdate.checkForUpdate();
+      if (info.updateAvailability == UpdateAvailability.updateAvailable) {
+        if (forceUpdate && info.immediateUpdateAllowed) {
+          await InAppUpdate.performImmediateUpdate();
+          return;
+        } else if (info.flexibleUpdateAllowed) {
+          final res = await InAppUpdate.startFlexibleUpdate();
+          if (res == AppUpdateResult.success) {
+            await InAppUpdate.completeFlexibleUpdate();
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2) Direct APK In-App Download & Native Android Package Installer
+    final targetApkUrl = apkUrl.trim().isNotEmpty
+        ? apkUrl.trim()
+        : (kAppMode == 'admin' ? kDefaultAdminApkUrl : kDefaultClientApkUrl);
+    if (!context.mounted) return;
+    if (Platform.isAndroid && (targetApkUrl.startsWith('http://') || targetApkUrl.startsWith('https://'))) {
+      final ok = await _downloadAndInstallApk(context, targetApkUrl, latestVersion);
+      if (ok) return;
+    }
+
+    // 3) External browser fallback
+    final fallbackUrl = targetApkUrl.startsWith('http') ? targetApkUrl : playStoreUrl;
+    final uri = Uri.tryParse(fallbackUrl);
+    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  static Future<bool> _downloadAndInstallApk(
+    BuildContext context,
+    String apkUrl,
+    String latestVersion,
+  ) async {
+    String? apkPath;
+    try {
+      apkPath = await _channel.invokeMethod<String>('getUpdateApkPath');
+    } catch (_) {
+      return false;
+    }
+    if (apkPath == null || apkPath.isEmpty || !context.mounted) return false;
+
+    final progressNotifier = ValueNotifier<double>(0.0);
+    final statusNotifier = ValueNotifier<String>('Connecting to update server...');
+    bool cancelled = false;
+    final client = http.Client();
+    IOSink? sink;
+    bool dialogOpen = true;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: Row(
+            children: [
+              const Icon(Icons.downloading_rounded, color: Color(0xFF059669)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Updating to v$latestVersion',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: ValueListenableBuilder<double>(
+            valueListenable: progressNotifier,
+            builder: (_, val, __) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LinearProgressIndicator(
+                  value: val > 0 ? val : null,
+                  color: const Color(0xFF059669),
+                  backgroundColor: const Color(0xFFE2E8F0),
+                ),
+                const SizedBox(height: 10),
+                ValueListenableBuilder<String>(
+                  valueListenable: statusNotifier,
+                  builder: (_, msg, __) => Text(
+                    msg,
+                    style: const TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                cancelled = true;
+                client.close();
+                if (dialogOpen && ctx.mounted) {
+                  dialogOpen = false;
+                  Navigator.of(ctx).pop();
+                }
+              },
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    ).then((_) => dialogOpen = false);
+
+    try {
+      final req = http.Request('GET', Uri.parse(apkUrl));
+      final resp = await client.send(req).timeout(const Duration(seconds: 25));
+      if (resp.statusCode != 200) {
+        throw Exception('HTTP ${resp.statusCode}');
+      }
+      final contentLen = resp.contentLength ?? 0;
+      final outFile = File(apkPath);
+      if (await outFile.exists()) {
+        await outFile.delete();
+      }
+      sink = outFile.openWrite();
+      int received = 0;
+      await for (final chunk in resp.stream) {
+        if (cancelled) break;
+        sink.add(chunk);
+        received += chunk.length;
+        if (contentLen > 0) {
+          final pct = (received / contentLen).clamp(0.0, 1.0);
+          progressNotifier.value = pct;
+          final mbDone = (received / (1024 * 1024)).toStringAsFixed(1);
+          final mbTotal = (contentLen / (1024 * 1024)).toStringAsFixed(1);
+          statusNotifier.value = 'Downloading APK... ${(pct * 100).round()}% ($mbDone / $mbTotal MB)';
+        } else {
+          final mbDone = (received / (1024 * 1024)).toStringAsFixed(1);
+          statusNotifier.value = 'Downloading APK... $mbDone MB';
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      client.close();
+
+      if (dialogOpen && context.mounted) {
+        dialogOpen = false;
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      if (cancelled || received < 200000) {
+        return cancelled;
+      }
+
+      final installStatus = await _channel.invokeMethod<String>('installApk', {'path': apkPath});
+      if (installStatus == 'NEEDS_PERMISSION' && context.mounted) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Allow App Installs', style: TextStyle(fontWeight: FontWeight.w800)),
+            content: const Text(
+              'Please allow "Install unknown apps" for JhatpatCompare in Android Settings, then tap Install Now.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Later')),
+              FilledButton(
+                onPressed: () async {
+                  Navigator.of(ctx).pop();
+                  await _channel.invokeMethod<String>('installApk', {'path': apkPath});
+                },
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                child: const Text('Install Now'),
+              ),
+            ],
+          ),
+        );
+      }
+      return true;
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      client.close();
+      if (dialogOpen && context.mounted) {
+        dialogOpen = false;
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      return false;
+    } finally {
+      progressNotifier.dispose();
+      statusNotifier.dispose();
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -427,14 +642,17 @@ class _JhatpatSplashScreenState extends State<JhatpatSplashScreen>
       Navigator.of(context).pushReplacement(
         PageRouteBuilder(
           transitionDuration: const Duration(milliseconds: 420),
-          pageBuilder: (_, __, ___) => const MainHomeScreen(),
+          pageBuilder: (_, __, ___) =>
+              kAppMode == 'admin' ? const AdminAppShellScreen() : const MainHomeScreen(),
           transitionsBuilder: (_, animation, __, child) =>
               FadeTransition(opacity: animation, child: child),
         ),
       );
-      Future.delayed(const Duration(milliseconds: 220), () {
-        JhatpatAppOpenAdManager.instance.showAfterSplashIfReady();
-      });
+      if (kAppMode != 'admin') {
+        Future.delayed(const Duration(milliseconds: 220), () {
+          JhatpatAppOpenAdManager.instance.showAfterSplashIfReady();
+        });
+      }
     });
   }
 
@@ -625,6 +843,80 @@ class _SplashLightningPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
+class AdminAppShellScreen extends StatefulWidget {
+  const AdminAppShellScreen({super.key});
+
+  @override
+  State<AdminAppShellScreen> createState() => _AdminAppShellScreenState();
+}
+
+class _AdminAppShellScreenState extends State<AdminAppShellScreen> {
+  @override
+  void initState() {
+    super.initState();
+    JhatpatNotificationService.instance.init(
+      baseUrl: kBaseUrl,
+      deviceId: 'JHP_ADMIN_PANEL',
+      onUpdateNotificationTap: _checkAdminAppUpdate,
+    );
+    _checkAdminAppUpdate();
+  }
+
+  Future<void> _checkAdminAppUpdate() async {
+    try {
+      final res = await liveApiGet(
+        '/api/app/version',
+        query: {'app_mode': 'admin'},
+        timeout: const Duration(seconds: 8),
+      );
+      if (res.statusCode != 200 || !mounted) return;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final latestVer = (data['latest_app_version'] ?? '').toString().trim();
+      final force = data['force_update'] == true;
+      final apkUrl = (data['apk_download_url'] ?? kDefaultAdminApkUrl).toString().trim();
+      final playUrl = (data['play_store_url'] ?? kDefaultPlayStoreUrl).toString().trim();
+      final msg = (data['update_message'] ?? 'A new version of Jhatpat Admin is available.').toString().trim();
+      if (latestVer.isNotEmpty && isVersionOlder(kCurrentAppVersion, latestVer) && mounted) {
+        await JhatpatNotificationService.instance.showAppUpdateNotification(
+          latestVersion: latestVer,
+          message: msg,
+        );
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: !force,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Jhatpat Admin Update Available', style: TextStyle(fontWeight: FontWeight.w800)),
+            content: Text('Installed v$kCurrentAppVersion → Latest v$latestVer\n\n$msg'),
+            actions: [
+              if (!force) TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Later')),
+              FilledButton(
+                onPressed: () async {
+                  if (!force && ctx.mounted) Navigator.of(ctx).pop();
+                  await JhatpatOtaUpdater.runUpdateFlow(
+                    context,
+                    latestVersion: latestVer,
+                    forceUpdate: force,
+                    playStoreUrl: playUrl,
+                    apkUrl: apkUrl,
+                  );
+                },
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+                child: const Text('Update Now'),
+              ),
+            ],
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AdminPanelTab(onConfigUpdated: () async {});
+  }
+}
+
 class MainHomeScreen extends StatefulWidget {
   const MainHomeScreen({super.key});
 
@@ -668,17 +960,28 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   int _liveSyncTick = 0;
   bool _checkingUpdate = false;
   bool _updateDialogOpen = false;
-  bool _dismissedOptionalUpdate = false;
+  String _dismissedUpdateVersion = '';
+  bool _dismissedBannerForSession = false;
+  String? _availableUpdateVersion;
+  String _availableUpdateMessage = '';
+  String _availableApkUrl = '';
+  String _availablePlayStoreUrl = kDefaultPlayStoreUrl;
+  bool _availableForceUpdate = false;
+  Timer? _updatePollTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initZeroLoginSession();
+    _updatePollTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+      _checkForAppUpdates();
+    });
   }
 
   @override
   void dispose() {
+    _updatePollTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _bannerAd?.dispose();
     _interstitialAd?.dispose();
@@ -745,6 +1048,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       baseUrl: kBaseUrl,
       deviceId: savedId,
       pincode: _pincode,
+      onUpdateNotificationTap: () {
+        _checkForAppUpdates(userInitiated: true);
+      },
     );
 
     if (_authToken != null) {
@@ -874,7 +1180,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         },
         body: jsonEncode({
           'device_id': _deviceId,
-          'saving_amount': saveAmount.round(),
+          'saved_amount': saveAmount.round(),
           'platform': storeName,
         }),
       ).timeout(const Duration(seconds: 8));
@@ -1072,18 +1378,23 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     }
   }
 
-  Future<void> _checkForAppUpdates() async {
+  Future<void> _checkForAppUpdates({bool userInitiated = false}) async {
     if (_checkingUpdate || !mounted) return;
     _checkingUpdate = true;
     try {
       String latestVersion = kCurrentAppVersion;
       bool forceUpdate = false;
       String playStoreUrl = kDefaultPlayStoreUrl;
+      String apkDownloadUrl = kAppMode == 'admin' ? kDefaultAdminApkUrl : kDefaultClientApkUrl;
       String updateMessage =
           'A new version of JhatpatCompare is available with faster price sync and better deals.';
 
       try {
-        final res = await liveApiGet('/api/app/version', timeout: const Duration(seconds: 8));
+        final res = await liveApiGet(
+          '/api/app/version',
+          query: {'app_mode': kAppMode},
+          timeout: const Duration(seconds: 8),
+        );
         if (res.statusCode == 200) {
           final data = jsonDecode(res.body) as Map<String, dynamic>;
           final remoteVer = (data['latest_app_version'] ?? '').toString().trim();
@@ -1093,40 +1404,70 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           if (remoteUrl.startsWith('http://') || remoteUrl.startsWith('https://')) {
             playStoreUrl = remoteUrl;
           }
+          final remoteApk = (data['apk_download_url'] ?? '').toString().trim();
+          if (remoteApk.startsWith('http://') || remoteApk.startsWith('https://')) {
+            apkDownloadUrl = remoteApk;
+          }
           final remoteMsg = (data['update_message'] ?? '').toString().trim();
           if (remoteMsg.isNotEmpty) updateMessage = remoteMsg;
         }
       } catch (_) {}
 
-      // 1) Try native Google Play In-App Update (Immediate / Flexible)
-      try {
-        final info = await InAppUpdate.checkForUpdate();
-        if (info.updateAvailability == UpdateAvailability.updateAvailable) {
-          if (forceUpdate && info.immediateUpdateAllowed) {
-            await InAppUpdate.performImmediateUpdate();
-            return;
-          } else if (info.flexibleUpdateAllowed) {
-            final result = await InAppUpdate.startFlexibleUpdate();
-            if (result == AppUpdateResult.success) {
-              await InAppUpdate.completeFlexibleUpdate();
-              return;
-            }
-          }
-        }
-      } catch (_) {
-        // Sideloaded APK or non-Play install: gracefully fall back to backend version popup
+      final hasBackendUpdate = isVersionOlder(kCurrentAppVersion, latestVersion);
+      if (hasBackendUpdate && mounted) {
+        setState(() {
+          _availableUpdateVersion = latestVersion;
+          _availableUpdateMessage = updateMessage;
+          _availableApkUrl = apkDownloadUrl;
+          _availablePlayStoreUrl = playStoreUrl;
+          _availableForceUpdate = forceUpdate;
+        });
+        await JhatpatNotificationService.instance.showAppUpdateNotification(
+          latestVersion: latestVersion,
+          message: updateMessage,
+        );
+      } else if (mounted && _availableUpdateVersion != null) {
+        setState(() {
+          _availableUpdateVersion = null;
+        });
       }
 
-      // 2) Fallback / Backend Version Control check against /api/app/version
+      // 1) Try native Google Play In-App Update (Immediate / Flexible)
+      if (!hasBackendUpdate || userInitiated) {
+        try {
+          final info = await InAppUpdate.checkForUpdate();
+          if (info.updateAvailability == UpdateAvailability.updateAvailable) {
+            if (forceUpdate && info.immediateUpdateAllowed) {
+              await InAppUpdate.performImmediateUpdate();
+              return;
+            } else if (info.flexibleUpdateAllowed) {
+              final result = await InAppUpdate.startFlexibleUpdate();
+              if (result == AppUpdateResult.success) {
+                await InAppUpdate.completeFlexibleUpdate();
+                return;
+              }
+            }
+          }
+        } catch (_) {
+          // Sideloaded APK or non-Play install: gracefully fall back to backend version popup + OTA APK
+        }
+      }
+
+      // 2) Backend / GitHub Release Version Control popup with Later or Update Now
       if (!mounted) return;
-      if (isVersionOlder(kCurrentAppVersion, latestVersion) &&
+      if (hasBackendUpdate &&
           !_updateDialogOpen &&
-          (forceUpdate || !_dismissedOptionalUpdate)) {
-        _showUpdateAvailableDialog(
+          (userInitiated || forceUpdate || _dismissedUpdateVersion != latestVersion)) {
+        await _showUpdateAvailableDialog(
           latestVersion: latestVersion,
           forceUpdate: forceUpdate,
           playStoreUrl: playStoreUrl,
+          apkDownloadUrl: apkDownloadUrl,
           updateMessage: updateMessage,
+        );
+      } else if (userInitiated && !hasBackendUpdate && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('JhatpatCompare v$kCurrentAppVersion is already up to date!')),
         );
       }
     } finally {
@@ -1138,6 +1479,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     required String latestVersion,
     required bool forceUpdate,
     required String playStoreUrl,
+    required String apkDownloadUrl,
     required String updateMessage,
   }) async {
     if (!mounted || _updateDialogOpen) return;
@@ -1164,7 +1506,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                 const SizedBox(width: 10),
                 const Expanded(
                   child: Text(
-                    'New Update Available',
+                    'App Update Available',
                     style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
                   ),
                 ),
@@ -1195,55 +1537,40 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                   updateMessage,
                   style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.45),
                 ),
-                if (forceUpdate) ...[
-                  const SizedBox(height: 10),
-                  const Text(
-                    'This update is required to continue using JhatpatCompare.',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFFB45309),
-                    ),
+                const SizedBox(height: 10),
+                Text(
+                  forceUpdate
+                      ? 'This update is required to continue using JhatpatCompare.'
+                      : 'Choose "Update Now" to install right away, or tap "Later" to update whenever you want.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: forceUpdate ? const Color(0xFFB45309) : const Color(0xFF047857),
                   ),
-                ],
+                ),
               ],
             ),
             actions: [
               if (!forceUpdate)
                 TextButton(
                   onPressed: () {
-                    _dismissedOptionalUpdate = true;
+                    setState(() => _dismissedUpdateVersion = latestVersion);
                     Navigator.of(ctx).pop();
                   },
                   child: const Text('Later'),
                 ),
               FilledButton.icon(
                 onPressed: () async {
-                  bool handledByPlay = false;
-                  try {
-                    final info = await InAppUpdate.checkForUpdate();
-                    if (info.updateAvailability == UpdateAvailability.updateAvailable) {
-                      if (forceUpdate && info.immediateUpdateAllowed) {
-                        await InAppUpdate.performImmediateUpdate();
-                        handledByPlay = true;
-                      } else if (info.flexibleUpdateAllowed) {
-                        final res = await InAppUpdate.startFlexibleUpdate();
-                        if (res == AppUpdateResult.success) {
-                          await InAppUpdate.completeFlexibleUpdate();
-                          handledByPlay = true;
-                        }
-                      }
-                    }
-                  } catch (_) {}
-                  if (!handledByPlay) {
-                    final uri = Uri.tryParse(playStoreUrl);
-                    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
-                      await launchUrl(uri, mode: LaunchMode.externalApplication);
-                    }
-                  }
                   if (!forceUpdate && ctx.mounted) {
                     Navigator.of(ctx).pop();
                   }
+                  await JhatpatOtaUpdater.runUpdateFlow(
+                    context,
+                    latestVersion: latestVersion,
+                    forceUpdate: forceUpdate,
+                    playStoreUrl: playStoreUrl,
+                    apkUrl: apkDownloadUrl,
+                  );
                 },
                 style: FilledButton.styleFrom(
                   backgroundColor: const Color(0xFF059669),
@@ -1399,6 +1726,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     try {
       final res = await http.post(
         Uri.parse('$kBaseUrl/api/wallet/ad-share-reward'),
+        headers: {
+          if (_authToken != null && _authToken!.isNotEmpty)
+            'Authorization': 'Bearer $_authToken',
+        },
         body: {'device_id': _deviceId},
       );
       if (res.statusCode == 200) {
@@ -1459,6 +1790,37 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onToggleWishlist: _toggleWishlistItem,
         onTrackSaving: _trackSavingAndLearnStore,
         onRewardClaimed: () => _refreshWallet(),
+        availableUpdateVersion: _availableUpdateVersion,
+        availableUpdateMessage: _availableUpdateMessage,
+        dismissedUpdateBanner: _dismissedBannerForSession,
+        onUpdateNow: () {
+          if (_availableUpdateVersion != null) {
+            _showUpdateAvailableDialog(
+              latestVersion: _availableUpdateVersion!,
+              forceUpdate: _availableForceUpdate,
+              playStoreUrl: _availablePlayStoreUrl,
+              apkDownloadUrl: _availableApkUrl,
+              updateMessage: _availableUpdateMessage,
+            );
+          } else {
+            _checkForAppUpdates(userInitiated: true);
+          }
+        },
+        onDismissUpdateBanner: () => setState(() => _dismissedBannerForSession = true),
+        onAddItemToBasket: (query) {
+          final clean = query.trim();
+          if (clean.isEmpty) return;
+          final next = _basketItems.map((e) => Map<String, dynamic>.from(e)).toList();
+          final idx = next.indexWhere((e) => (e['query'] ?? '').toString().toLowerCase() == clean.toLowerCase());
+          if (idx >= 0) {
+            next[idx]['qty'] = ((next[idx]['qty'] ?? 1) as num).toInt() + 1;
+          } else {
+            next.add({'query': clean, 'qty': 1});
+          }
+          setState(() {
+            _basketItems = next;
+          });
+        },
         onSendItemsToBasket: (items) {
           setState(() {
             _basketItems = items;
@@ -1500,6 +1862,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onLogout: _logoutCloudAuth,
         onPreferredStoreChanged: (s) => _setPreferredStore(s),
         onOpenAdmin: _openAdminScreen,
+        availableUpdateVersion: _availableUpdateVersion,
+        onCheckForUpdates: () => _checkForAppUpdates(userInitiated: true),
       ),
     ];
 
@@ -1641,7 +2005,8 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
     final platform = (item['platform'] ?? 'Store').toString();
     final prodTitle = (item['product_name'] ?? 'Product').toString();
     final packSize = (item['pack_size'] ?? '1 Pack').toString();
-    final sellingPrice = (item['selling_price'] ?? 0).toString();
+    final sellingNum = ((item['selling_price'] ?? 0) as num).round();
+    final sellingPrice = sellingNum > 0 ? sellingNum.toString() : (item['selling_price'] ?? 0).toString();
     final mrp = (item['mrp'] ?? 0).toString();
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
@@ -2005,18 +2370,23 @@ class InAppCheckoutScreen extends StatefulWidget {
 }
 
 class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
-  late final WebViewController _controller;
+  WebViewController? _controller;
   int _progress = 0;
+  bool _hasValidUrl = false;
 
   void _highlightExactProductMatch() {
+    final ctrl = _controller;
+    if (ctrl == null) return;
     final targetPrice = (widget.matchedPrice ?? '').trim();
     final targetPack = (widget.packSize ?? '').trim().toLowerCase();
     if (targetPrice.isEmpty && targetPack.isEmpty) return;
+    final priceLit = jsonEncode('₹$targetPrice');
+    final packLit = jsonEncode(targetPack);
     final js = '''
       (function() {
         try {
-          var priceToken = "₹$targetPrice";
-          var packToken = "$targetPack";
+          var priceToken = $priceLit;
+          var packToken = $packLit;
           var cards = document.querySelectorAll('a, div[role="button"], article, li');
           for (var i = 0; i < cards.length; i++) {
             var txt = (cards[i].innerText || "").toLowerCase();
@@ -2030,37 +2400,41 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
         } catch (e) {}
       })();
     ''';
-    _controller.runJavaScript(js);
+    ctrl.runJavaScript(js);
   }
 
   @override
   void initState() {
     super.initState();
-    _controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(Colors.white)
-      ..setNavigationDelegate(
-        NavigationDelegate(
-          onProgress: (p) {
-            if (mounted) setState(() => _progress = p);
-          },
-          onPageFinished: (_) {
-            _highlightExactProductMatch();
-          },
-          onNavigationRequest: (NavigationRequest req) {
-            final uri = Uri.tryParse(req.url);
-            if (uri != null && uri.scheme != 'http' && uri.scheme != 'https') {
-              launchUrl(uri, mode: LaunchMode.externalApplication);
-              return NavigationDecision.prevent;
-            }
-            return NavigationDecision.navigate;
-          },
-        ),
-      )
-      ..loadRequest(
-        Uri.parse(widget.url),
-        headers: kLiveNoCacheHeaders,
-      );
+    final initialUri = Uri.tryParse(widget.url.trim());
+    _hasValidUrl = initialUri != null && (initialUri.scheme == 'http' || initialUri.scheme == 'https');
+    if (_hasValidUrl && initialUri != null) {
+      _controller = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(Colors.white)
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onProgress: (p) {
+              if (mounted) setState(() => _progress = p);
+            },
+            onPageFinished: (_) {
+              _highlightExactProductMatch();
+            },
+            onNavigationRequest: (NavigationRequest req) {
+              final uri = Uri.tryParse(req.url);
+              if (uri != null && uri.scheme != 'http' && uri.scheme != 'https') {
+                launchUrl(uri, mode: LaunchMode.externalApplication);
+                return NavigationDecision.prevent;
+              }
+              return NavigationDecision.navigate;
+            },
+          ),
+        )
+        ..loadRequest(
+          initialUri,
+          headers: kLiveNoCacheHeaders,
+        );
+    }
   }
 
   @override
@@ -2079,27 +2453,30 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           IconButton(
             tooltip: 'Back',
             onPressed: () async {
-              if (await _controller.canGoBack()) {
-                await _controller.goBack();
+              final ctrl = _controller;
+              if (ctrl != null && await ctrl.canGoBack()) {
+                await ctrl.goBack();
               }
             },
             icon: const Icon(Icons.arrow_back_ios_new, size: 18),
           ),
           IconButton(
             tooltip: 'Reload',
-            onPressed: () => _controller.reload(),
+            onPressed: () => _controller?.reload(),
             icon: const Icon(Icons.refresh, size: 20),
           ),
           IconButton(
             tooltip: 'Open in Store App',
             onPressed: () {
               final uri = Uri.tryParse(widget.url);
-              if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+              if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+                launchUrl(uri, mode: LaunchMode.externalApplication);
+              }
             },
             icon: const Icon(Icons.open_in_new, size: 20),
           ),
         ],
-        bottom: _progress < 100
+        bottom: _hasValidUrl && _progress < 100
             ? PreferredSize(
                 preferredSize: const Size.fromHeight(3),
                 child: LinearProgressIndicator(
@@ -2110,7 +2487,18 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
               )
             : null,
       ),
-      body: WebViewWidget(controller: _controller),
+      body: _hasValidUrl && _controller != null
+          ? WebViewWidget(controller: _controller!)
+          : const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Store link unavailable for this item. Please go back and try another store.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 14, color: Color(0xFF475569)),
+                ),
+              ),
+            ),
       bottomNavigationBar: hasMatchedInfo
           ? SafeArea(
               child: Container(
@@ -2196,6 +2584,12 @@ class CompareHomeTab extends StatefulWidget {
   final ValueChanged<Map<String, dynamic>> onToggleWishlist;
   final void Function(num savingAmount, String storeName) onTrackSaving;
   final VoidCallback onRewardClaimed;
+  final String? availableUpdateVersion;
+  final String availableUpdateMessage;
+  final bool dismissedUpdateBanner;
+  final VoidCallback onUpdateNow;
+  final VoidCallback onDismissUpdateBanner;
+  final ValueChanged<String> onAddItemToBasket;
   final ValueChanged<List<Map<String, dynamic>>> onSendItemsToBasket;
 
   const CompareHomeTab({
@@ -2219,15 +2613,19 @@ class CompareHomeTab extends StatefulWidget {
     required this.onToggleWishlist,
     required this.onTrackSaving,
     required this.onRewardClaimed,
+    this.availableUpdateVersion,
+    this.availableUpdateMessage = '',
+    this.dismissedUpdateBanner = false,
+    required this.onUpdateNow,
+    required this.onDismissUpdateBanner,
+    required this.onAddItemToBasket,
     required this.onSendItemsToBasket,
   });
 
   void onAddToBasket(String query) {
     final clean = query.trim();
     if (clean.isEmpty) return;
-    onSendItemsToBasket([
-      {'query': clean, 'qty': 1},
-    ]);
+    onAddItemToBasket(clean);
   }
 
   @override
@@ -2782,7 +3180,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       try {
         final rev = await liveApiGet(
           '/api/location/reverse',
-          query: {'lat': pos.latitude.toString(), 'lon': pos.longitude.toString()},
+          query: {'lat': pos.latitude.toString(), 'lng': pos.longitude.toString()},
           timeout: const Duration(seconds: 8),
         );
         if (rev.statusCode == 200) {
@@ -3183,6 +3581,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       _searchCtrl.text = q;
                       _runCompare(overrideQuery: q);
                     },
+                    onTriggerUpdate: widget.onUpdateNow,
                   ),
                 ),
               );
@@ -3201,11 +3600,12 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               color: widget.authUser != null ? const Color(0xFF059669) : const Color(0xFF0F172A),
             ),
           ),
-          IconButton(
-            tooltip: 'Admin Panel',
-            onPressed: widget.onOpenAdmin,
-            icon: const Icon(Icons.admin_panel_settings_outlined, color: Color(0xFF0F172A)),
-          ),
+          if (kAppMode == 'admin')
+            IconButton(
+              tooltip: 'Admin Panel',
+              onPressed: widget.onOpenAdmin,
+              icon: const Icon(Icons.admin_panel_settings_outlined, color: Color(0xFF0F172A)),
+            ),
         ],
       ),
       body: RefreshIndicator(
@@ -3218,6 +3618,76 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         child: ListView(
           padding: const EdgeInsets.all(14),
           children: [
+            if (widget.availableUpdateVersion != null && !widget.dismissedUpdateBanner) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFF0A1E3D), Color(0xFF1E3A8A)],
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFF7C948), width: 1.3),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.system_update_rounded, color: Color(0xFFF7C948), size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.isHindi
+                                ? 'नया ऐप अपडेट उपलब्ध है (v${widget.availableUpdateVersion})'
+                                : 'New App Update Available (v${widget.availableUpdateVersion})',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (widget.availableUpdateMessage.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.availableUpdateMessage,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: widget.onDismissUpdateBanner,
+                          style: TextButton.styleFrom(foregroundColor: const Color(0xFFCBD5E1)),
+                          child: Text(widget.isHindi ? 'बाद में (Later)' : 'Later'),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          onPressed: widget.onUpdateNow,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFFF7C948),
+                            foregroundColor: const Color(0xFF0A1E3D),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                          child: Text(
+                            widget.isHindi ? 'अभी अपडेट करें' : 'Update Now',
+                            style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
             // Compact Location + Preferred Store Personalization Strip
             Row(
               children: [
@@ -4268,7 +4738,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       return ActionChip(
                         avatar: const Icon(Icons.local_offer_outlined, size: 15, color: Color(0xFF047857)),
                         label: Text(
-                          '${c['platform']}: $code (${c['discount_label'] ?? ''})',
+                          '${c['platform']}: $code (${c['title'] ?? c['discount_label'] ?? ''})',
                           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
                         ),
                         backgroundColor: const Color(0xFFECFDF5),
@@ -4910,6 +5380,8 @@ class ReferralWalletTab extends StatefulWidget {
   final VoidCallback onLogout;
   final ValueChanged<String> onPreferredStoreChanged;
   final VoidCallback onOpenAdmin;
+  final String? availableUpdateVersion;
+  final VoidCallback onCheckForUpdates;
 
   const ReferralWalletTab({
     super.key,
@@ -4927,6 +5399,8 @@ class ReferralWalletTab extends StatefulWidget {
     required this.onLogout,
     required this.onPreferredStoreChanged,
     required this.onOpenAdmin,
+    this.availableUpdateVersion,
+    required this.onCheckForUpdates,
   });
 
   @override
@@ -5411,6 +5885,64 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                 );
               }),
             ],
+            const SizedBox(height: 22),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: widget.availableUpdateVersion != null
+                      ? const Color(0xFFF59E0B)
+                      : const Color(0xFFE2E8F0),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    widget.availableUpdateVersion != null
+                        ? Icons.system_update_rounded
+                        : Icons.verified_outlined,
+                    color: widget.availableUpdateVersion != null
+                        ? const Color(0xFFD97706)
+                        : const Color(0xFF059669),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.availableUpdateVersion != null
+                              ? 'Update Available: v${widget.availableUpdateVersion}'
+                              : 'App Version: v$kCurrentAppVersion',
+                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                        ),
+                        Text(
+                          widget.availableUpdateVersion != null
+                              ? 'Tap "Update Now" to install the latest release'
+                              : 'Auto-checks GitHub Releases & Play Store',
+                          style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton(
+                    onPressed: widget.onCheckForUpdates,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: widget.availableUpdateVersion != null
+                          ? const Color(0xFFD97706)
+                          : const Color(0xFF059669),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    ),
+                    child: Text(
+                      widget.availableUpdateVersion != null ? 'Update Now' : 'Check Update',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -5466,6 +5998,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   // App Version Control controllers
   final TextEditingController _latestVersionCtrl = TextEditingController(text: '2.0.0');
   final TextEditingController _playStoreUrlCtrl = TextEditingController(text: kDefaultPlayStoreUrl);
+  final TextEditingController _apkDownloadUrlCtrl = TextEditingController(text: kDefaultClientApkUrl);
   final TextEditingController _updateMsgCtrl = TextEditingController();
 
   // Add Voucher controllers
@@ -5506,6 +6039,8 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   bool _showAdBeforeShare = true;
   bool _requireRefOrder = true;
   bool _forceUpdate = false;
+  bool _autoSyncGithub = true;
+  bool _notifyUsersOnVersionSave = true;
   String _newVoucherProvider = 'manual';
 
   @override
@@ -5545,6 +6080,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _minRefOrdersCtrl.dispose();
     _latestVersionCtrl.dispose();
     _playStoreUrlCtrl.dispose();
+    _apkDownloadUrlCtrl.dispose();
     _updateMsgCtrl.dispose();
     _vBrandCtrl.dispose();
     _vTitleCtrl.dispose();
@@ -5761,7 +6297,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _minRefOrdersCtrl.text = (cfg['min_referred_orders'] ?? 1).toString();
           _latestVersionCtrl.text = (cfg['latest_app_version'] ?? kCurrentAppVersion).toString();
           _forceUpdate = cfg['force_update'] == true;
+          _autoSyncGithub = (cfg['auto_sync_github_releases'] ?? true) == true;
           _playStoreUrlCtrl.text = (cfg['play_store_url'] ?? kDefaultPlayStoreUrl).toString();
+          _apkDownloadUrlCtrl.text = (cfg['apk_download_url'] ?? kDefaultClientApkUrl).toString();
           _updateMsgCtrl.text = (cfg['update_message'] ?? '').toString();
           _errorMsg = null;
         });
@@ -6345,6 +6883,16 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         _buildField(_latestVersionCtrl, 'Latest App Version (e.g. 2.1.0)'),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Auto-Sync GitHub Releases',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: const Text('Automatically detect new APKs pushed to GitHub', style: TextStyle(fontSize: 12)),
+          value: _autoSyncGithub,
+          onChanged: (v) => setState(() => _autoSyncGithub = v),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
           title: Text(
             'Force Update: ${_forceUpdate ? 'ON' : 'OFF'}',
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
@@ -6353,7 +6901,18 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           value: _forceUpdate,
           onChanged: (v) => setState(() => _forceUpdate = v),
         ),
-        _buildField(_playStoreUrlCtrl, 'Google Play Store / APK URL'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Send Update Notification to Users',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: const Text('Notify users when version is saved', style: TextStyle(fontSize: 12)),
+          value: _notifyUsersOnVersionSave,
+          onChanged: (v) => setState(() => _notifyUsersOnVersionSave = v),
+        ),
+        _buildField(_playStoreUrlCtrl, 'Google Play Store URL'),
+        _buildField(_apkDownloadUrlCtrl, 'Direct APK Download URL (GitHub Release)'),
         _buildField(_updateMsgCtrl, 'Update Popup Message'),
         FilledButton(
           onPressed: _busy
@@ -6363,10 +6922,14 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                     {
                       'latest_app_version': _latestVersionCtrl.text.trim(),
                       'force_update': _forceUpdate,
+                      'auto_sync_github_releases': _autoSyncGithub,
+                      'notify_users': _notifyUsersOnVersionSave,
+                      'force_notify': _notifyUsersOnVersionSave,
                       'play_store_url': _playStoreUrlCtrl.text.trim(),
+                      'apk_download_url': _apkDownloadUrlCtrl.text.trim(),
                       'update_message': _updateMsgCtrl.text.trim(),
                     },
-                    'App Version Control saved live!',
+                    'App Version Control saved & notification pushed!',
                   ),
           style: FilledButton.styleFrom(
             backgroundColor: const Color(0xFF059669),
@@ -6722,19 +7285,29 @@ class JhatpatNotificationService {
 
   final FlutterLocalNotificationsPlugin _local = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
+  VoidCallback? _onUpdateNotificationTap;
 
   Future<void> init({
     required String baseUrl,
     required String deviceId,
     String pincode = '482001',
+    VoidCallback? onUpdateNotificationTap,
   }) async {
+    _onUpdateNotificationTap = onUpdateNotificationTap;
     if (_initialized) return;
     _initialized = true;
 
     try {
       const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
       const initSettings = InitializationSettings(android: androidSettings);
-      await _local.initialize(initSettings);
+      await _local.initialize(
+        initSettings,
+        onDidReceiveNotificationResponse: (NotificationResponse resp) {
+          if (resp.payload == '__APP_UPDATE__') {
+            _onUpdateNotificationTap?.call();
+          }
+        },
+      );
       final androidPlugin =
           _local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       await androidPlugin?.requestNotificationsPermission();
@@ -6768,10 +7341,30 @@ class JhatpatNotificationService {
       }
 
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        final msgType = (message.data['type'] ?? '').toString();
         final title = message.notification?.title ?? 'JhatpatCompare Deal Alert ⚡';
         final body = message.notification?.body ?? 'Fresh price drop available near you!';
-        showLocalAlert(title: title, body: body);
+        if (msgType == 'app_update' || message.data['deep_link_query'] == '__APP_UPDATE__') {
+          showLocalAlert(title: title, body: body, payload: '__APP_UPDATE__');
+          _onUpdateNotificationTap?.call();
+        } else {
+          showLocalAlert(title: title, body: body);
+        }
       });
+
+      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+        if (message.data['type'] == 'app_update' || message.data['deep_link_query'] == '__APP_UPDATE__') {
+          _onUpdateNotificationTap?.call();
+        }
+      });
+
+      final initialMsg = await messaging.getInitialMessage();
+      if (initialMsg != null &&
+          (initialMsg.data['type'] == 'app_update' || initialMsg.data['deep_link_query'] == '__APP_UPDATE__')) {
+        Future.delayed(const Duration(milliseconds: 500), () {
+          _onUpdateNotificationTap?.call();
+        });
+      }
     } catch (_) {
       // Gracefully ignore when google-services.json is not yet configured
     }
@@ -6797,24 +7390,50 @@ class JhatpatNotificationService {
       if (seenId != latestId) {
         await prefs.setString('jhatpat_last_seen_notif_id', latestId);
         if (seenId.isNotEmpty) {
-          await showLocalAlert(
-            title: (latest['title'] ?? 'JhatpatCompare Deal Alert ⚡').toString(),
-            body: (latest['body'] ?? 'Tap to compare today\'s lowest prices!').toString(),
-          );
+          final isUpdate = (latest['deep_link_query'] ?? latest['search_query'] ?? '').toString() == '__APP_UPDATE__';
+          if (isUpdate) {
+            _onUpdateNotificationTap?.call();
+          } else {
+            await showLocalAlert(
+              title: (latest['title'] ?? 'JhatpatCompare Deal Alert ⚡').toString(),
+              body: (latest['message'] ?? latest['body'] ?? 'Tap to compare today\'s lowest prices!').toString(),
+            );
+          }
         }
       }
+    } catch (_) {}
+  }
+
+  Future<void> showAppUpdateNotification({
+    required String latestVersion,
+    required String message,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final lastNotified = prefs.getString('jhatpat_notified_app_version') ?? '';
+      if (lastNotified == latestVersion) return;
+      await prefs.setString('jhatpat_notified_app_version', latestVersion);
+      final bodyText = message.trim().isNotEmpty
+          ? '$message Tap to Update Now or choose Later.'
+          : 'New version v$latestVersion is available! Tap to Update Now or choose Later.';
+      await showLocalAlert(
+        title: '🚀 JhatpatCompare Update v$latestVersion Available',
+        body: bodyText,
+        payload: '__APP_UPDATE__',
+      );
     } catch (_) {}
   }
 
   Future<void> showLocalAlert({
     required String title,
     required String body,
+    String? payload,
   }) async {
     try {
       const androidDetails = AndroidNotificationDetails(
         'jhatpat_deals_channel',
         'JhatpatCompare Deal Alerts',
-        channelDescription: 'Live price drops and daily deal broadcasts',
+        channelDescription: 'Live price drops, app updates, and daily deal broadcasts',
         importance: Importance.high,
         priority: Priority.high,
       );
@@ -6824,6 +7443,7 @@ class JhatpatNotificationService {
         title,
         body,
         details,
+        payload: payload,
       );
     } catch (_) {}
   }
@@ -7024,12 +7644,14 @@ class DealsNotificationsScreen extends StatefulWidget {
   final String baseUrl;
   final bool isHindi;
   final ValueChanged<String> onSearchDeal;
+  final VoidCallback? onTriggerUpdate;
 
   const DealsNotificationsScreen({
     super.key,
     required this.baseUrl,
     required this.isHindi,
     required this.onSearchDeal,
+    this.onTriggerUpdate,
   });
 
   @override
@@ -7095,11 +7717,21 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                   itemBuilder: (_, idx) {
                     final n = _items[idx];
                     final title = (n['title'] ?? 'Hot Deal').toString();
-                    final body = (n['body'] ?? '').toString();
-                    final searchQ = (n['search_query'] ?? '').toString().trim();
-                    final dealUrl = (n['deal_url'] ?? '').toString().trim();
+                    final body = (n['message'] ?? n['body'] ?? '').toString();
+                    final searchQ = (n['deep_link_query'] ?? n['search_query'] ?? '').toString().trim();
+                    final dealUrl = (n['deep_link_url'] ?? n['deal_url'] ?? '').toString().trim();
                     void handleNotificationTap() {
-                      if (searchQ.isNotEmpty) {
+                      if (searchQ == '__APP_UPDATE__') {
+                        Navigator.of(context).pop();
+                        if (widget.onTriggerUpdate != null) {
+                          widget.onTriggerUpdate!();
+                        } else if (dealUrl.startsWith('http')) {
+                          final uri = Uri.tryParse(dealUrl);
+                          if (uri != null) {
+                            launchUrl(uri, mode: LaunchMode.externalApplication);
+                          }
+                        }
+                      } else if (searchQ.isNotEmpty) {
                         Navigator.of(context).pop();
                         widget.onSearchDeal(searchQ);
                       } else if (dealUrl.startsWith('http')) {
@@ -7108,7 +7740,6 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                           launchUrl(uri, mode: LaunchMode.externalApplication);
                         }
                       } else {
-                        // Extract product keyword from title if search_query wasn't set
                         Navigator.of(context).pop();
                         widget.onSearchDeal(title);
                       }
@@ -7173,9 +7804,11 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                       backgroundColor: const Color(0xFF059669),
                                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                     ),
-                                    icon: const Icon(Icons.search, size: 16),
+                                    icon: Icon(searchQ == '__APP_UPDATE__' ? Icons.system_update_rounded : Icons.search, size: 16),
                                     label: Text(
-                                      widget.isHindi ? 'डील तुलना करें' : 'Compare Deal',
+                                      searchQ == '__APP_UPDATE__'
+                                          ? (widget.isHindi ? 'अभी अपडेट करें' : 'Update App')
+                                          : (widget.isHindi ? 'डील तुलना करें' : 'Compare Deal'),
                                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                     ),
                                   ),
@@ -7236,6 +7869,8 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
   bool _claiming = false;
   bool _claimedToday = false;
   num _rewardAmount = 0;
+  String _rewardType = 'coins';
+  String _couponCode = '';
   String _message = '';
 
   @override
@@ -7260,6 +7895,22 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
     };
   }
 
+  void _applyRewardPayload(dynamic rawReward, Map<String, dynamic> rootData) {
+    if (rawReward is Map) {
+      final r = Map<String, dynamic>.from(rawReward);
+      _rewardType = (r['reward_type'] ?? 'coins').toString();
+      _rewardAmount = ((r['reward_value'] ?? 0) as num);
+      _couponCode = (r['coupon_code'] ?? '').toString();
+      _message = (r['reward_title'] ?? '').toString();
+    } else if (rawReward is num) {
+      _rewardAmount = rawReward;
+      _message = (rootData['message'] ?? '').toString();
+    } else {
+      _rewardAmount = ((rootData['reward_amount'] ?? 0) as num);
+      _message = (rootData['message'] ?? '').toString();
+    }
+  }
+
   Future<void> _checkStatus() async {
     if (widget.deviceId.isEmpty) return;
     setState(() => _loading = true);
@@ -7271,7 +7922,7 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
           _claimedToday = data['claimed_today'] == true;
-          _rewardAmount = (data['today_reward'] ?? data['reward_amount'] ?? 0) as num;
+          _applyRewardPayload(data['today_reward'], data);
         });
       }
     } catch (_) {
@@ -7295,8 +7946,7 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
           _claimedToday = true;
-          _rewardAmount = (data['reward_amount'] ?? 0) as num;
-          _message = (data['message'] ?? '').toString();
+          _applyRewardPayload(data['reward'], data);
         });
         widget.onRewardClaimed();
       }
@@ -7309,6 +7959,11 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
   @override
   Widget build(BuildContext context) {
     if (_loading) return const SizedBox.shrink();
+    final String claimedTitle = _rewardType == 'coupon' && _couponCode.isNotEmpty
+        ? 'Unlocked Code: $_couponCode'
+        : (widget.isHindi
+            ? 'आज का बोनस ₹${_rewardAmount.round()} मिला!'
+            : 'Won ₹${_rewardAmount.round()} Today!');
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -7343,12 +7998,10 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
               children: [
                 Text(
                   _claimedToday
-                      ? (widget.isHindi
-                          ? 'आज का बोनस ₹$_rewardAmount मिला!'
-                          : 'Won ₹$_rewardAmount Today!')
+                      ? claimedTitle
                       : (widget.isHindi
-                          ? 'डेली स्क्रैच कार्ड — ₹1 से ₹10 जीतें!'
-                          : 'Daily Scratch Card — Win ₹1 to ₹10!'),
+                          ? 'डेली स्क्रैच कार्ड — ₹1 से ₹100 जीतें!'
+                          : 'Daily Scratch Card — Win Coins & Coupons!'),
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
@@ -7367,7 +8020,17 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
               ],
             ),
           ),
-          if (!_claimedToday)
+          if (_claimedToday && _couponCode.isNotEmpty)
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: _couponCode));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Copied coupon code: $_couponCode')),
+                );
+              },
+              child: const Text('Copy', style: TextStyle(fontWeight: FontWeight.w800)),
+            )
+          else if (!_claimedToday)
             FilledButton(
               onPressed: _claiming ? null : _claim,
               style: FilledButton.styleFrom(
@@ -7557,8 +8220,8 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
   @override
   Widget build(BuildContext context) {
     final stores = (_comparison?['stores'] as List<dynamic>? ?? []);
-    final bestStore = _comparison?['best_store'] as Map<String, dynamic>?;
-    final maxSavings = ((_comparison?['max_savings'] ?? 0) as num).round();
+    final bestStore = (_comparison?['best_store'] ?? _comparison?['cheapest_store']) as Map<String, dynamic>?;
+    final maxSavings = ((_comparison?['max_savings'] ?? bestStore?['savings_vs_highest'] ?? 0) as num).round();
 
     return Scaffold(
       appBar: AppBar(
@@ -7941,8 +8604,9 @@ class _CloudAuthScreenState extends State<CloudAuthScreen> {
               headers: {'Content-Type': 'application/json'},
               body: jsonEncode({
                 'full_name': _nameCtrl.text.trim(),
-                'email': _emailCtrl.text.trim(),
+                'google_email': _emailCtrl.text.trim(),
                 'mobile_number': _mobileCtrl.text.trim(),
+                'password': _passCtrl.text,
                 'device_id': widget.deviceId,
                 'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
               }),
@@ -8067,21 +8731,19 @@ class _CloudAuthScreenState extends State<CloudAuthScreen> {
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                   ),
                 ),
-                if (_mode != 'google') ...[
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _passCtrl,
-                    obscureText: _obscure,
-                    decoration: InputDecoration(
-                      labelText: widget.isHindi ? 'पासवर्ड (कम से कम 6 अक्षर)' : 'Password (min 6 chars)',
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      suffixIcon: IconButton(
-                        onPressed: () => setState(() => _obscure = !_obscure),
-                        icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
-                      ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _passCtrl,
+                  obscureText: _obscure,
+                  decoration: InputDecoration(
+                    labelText: widget.isHindi ? 'पासवर्ड (कम से कम 6 अक्षर)' : 'Password (min 6 chars)',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    suffixIcon: IconButton(
+                      onPressed: () => setState(() => _obscure = !_obscure),
+                      icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
                     ),
                   ),
-                ],
+                ),
                 if (_error != null) ...[
                   const SizedBox(height: 12),
                   Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12, fontWeight: FontWeight.w600)),
@@ -8197,9 +8859,9 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
         },
         body: jsonEncode({
           'title': _titleCtrl.text.trim(),
-          'body': _bodyCtrl.text.trim(),
-          'search_query': _queryCtrl.text.trim(),
-          'deal_url': _urlCtrl.text.trim(),
+          'message': _bodyCtrl.text.trim(),
+          'deep_link_query': _queryCtrl.text.trim(),
+          'deep_link_url': _urlCtrl.text.trim(),
         }),
       );
       if (res.statusCode == 200) {
@@ -8269,7 +8931,7 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
                 children: [
                   Text((n['title'] ?? '').toString(), style: const TextStyle(fontWeight: FontWeight.w700)),
                   const SizedBox(height: 2),
-                  Text((n['body'] ?? '').toString(), style: const TextStyle(fontSize: 12, color: Color(0xFF475569))),
+                  Text((n['message'] ?? n['body'] ?? '').toString(), style: const TextStyle(fontSize: 12, color: Color(0xFF475569))),
                 ],
               ),
             )),
@@ -8349,7 +9011,7 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
       if (_search.trim().isEmpty) return true;
       final q = _search.trim().toLowerCase();
       final u = raw as Map<String, dynamic>;
-      return '${u['full_name'] ?? ''} ${u['mobile_number'] ?? ''} ${u['email'] ?? ''} ${u['preferred_store'] ?? ''}'
+      return '${u['full_name'] ?? ''} ${u['mobile_number'] ?? ''} ${u['google_email'] ?? u['email'] ?? ''} ${u['preferred_store'] ?? ''}'
           .toLowerCase()
           .contains(q);
     }).toList();
@@ -8395,7 +9057,7 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
             final u = raw as Map<String, dynamic>;
             final name = (u['full_name'] ?? 'Guest User').toString();
             final mobile = (u['mobile_number'] ?? 'N/A').toString();
-            final email = (u['email'] ?? '').toString();
+            final email = (u['google_email'] ?? u['email'] ?? '').toString();
             final pref = (u['preferred_store'] ?? 'Auto').toString();
             return Container(
               margin: const EdgeInsets.only(bottom: 8),

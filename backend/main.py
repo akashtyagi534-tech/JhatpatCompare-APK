@@ -11,7 +11,7 @@ import socket
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
-from urllib.parse import quote, quote_plus, urlparse
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 
 import json
 import httpx
@@ -141,13 +141,23 @@ class AppConfig(Base):
     require_referred_friend_order = Column(Boolean, default=True)
     min_referred_orders = Column(Integer, default=1)
 
-    # Android App Version Control & Force Update Settings
+    # Android App Version Control, Auto-Sync & Force Update Settings
     latest_app_version = Column(String(24), default="2.0.0")
     force_update = Column(Boolean, default=False)
     play_store_url = Column(
         String(400),
         default="https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare",
     )
+    apk_download_url = Column(
+        String(500),
+        default="https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatCompare-Client-arm64.apk",
+    )
+    admin_apk_download_url = Column(
+        String(500),
+        default="https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatAdmin-Panel-arm64.apk",
+    )
+    auto_sync_github_releases = Column(Boolean, default=True)
+    last_announced_app_version = Column(String(24), default="2.0.0")
     update_message = Column(
         String(300),
         default="A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
@@ -300,6 +310,16 @@ class CartPriceAlert(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class VoucherOrder(Base):
+    __tablename__ = "voucher_orders"
+    order_id = Column(String(80), primary_key=True, index=True)
+    voucher_id = Column(Integer, index=True, nullable=False)
+    amount_paise = Column(Integer, nullable=False)
+    status = Column(String(24), default="created")
+    payment_id = Column(String(80), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -309,10 +329,20 @@ security = HTTPBasic(auto_error=False)
 
 @app.middleware("http")
 async def scoped_public_cors(request: Request, call_next):
+    if request.method == "OPTIONS" and (request.url.path.startswith("/api/") or request.url.path == "/health"):
+        return PlainTextResponse(
+            "",
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, Cache-Control, Pragma",
+            },
+        )
     response = await call_next(request)
     if request.url.path.startswith("/api/") or request.url.path == "/health":
         response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Cache-Control, Pragma"
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -351,6 +381,16 @@ def ensure_schema_migrations() -> None:
                 "play_store_url",
                 "ALTER TABLE app_config ADD COLUMN play_store_url VARCHAR(400) DEFAULT 'https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare'",
             ),
+            (
+                "apk_download_url",
+                "ALTER TABLE app_config ADD COLUMN apk_download_url VARCHAR(500) DEFAULT 'https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatCompare-Client-arm64.apk'",
+            ),
+            (
+                "admin_apk_download_url",
+                "ALTER TABLE app_config ADD COLUMN admin_apk_download_url VARCHAR(500) DEFAULT 'https://github.com/akashtyagi534-tech/JhatpatCompare-APK/releases/latest/download/JhatpatAdmin-Panel-arm64.apk'",
+            ),
+            ("auto_sync_github_releases", "ALTER TABLE app_config ADD COLUMN auto_sync_github_releases BOOLEAN DEFAULT TRUE"),
+            ("last_announced_app_version", "ALTER TABLE app_config ADD COLUMN last_announced_app_version VARCHAR(24) DEFAULT '2.0.0'"),
             (
                 "update_message",
                 "ALTER TABLE app_config ADD COLUMN update_message VARCHAR(300) DEFAULT 'A new version of JhatpatCompare is available with faster live price comparisons and improved deals.'",
@@ -2361,6 +2401,36 @@ def build_store_search_url(store: MarketplaceStore, exact_variant_query: str, pi
     return f"{store.base_search_url}{quote_plus(clean_variant)}{sep}pincode={pincode}"
 
 
+def build_single_product_direct_page_url(
+    platform: str,
+    title: str,
+    pack_size: str,
+    selling_price: float,
+    mrp: float,
+    image_url: str,
+    delivery_time: str,
+    brand_color: str,
+    pincode: str,
+    target_url: str,
+) -> str:
+    base = os.getenv("PUBLIC_BASE_URL", "https://jhatpatcompare-apk-production.up.railway.app").strip().rstrip("/")
+    params = urlencode(
+        {
+            "platform": platform[:60],
+            "title": title[:140],
+            "pack_size": pack_size[:40],
+            "price": round(float(selling_price or 0), 2),
+            "mrp": round(float(mrp or 0), 2),
+            "image": image_url if is_safe_http_url(image_url) else "",
+            "eta": delivery_time[:40],
+            "color": brand_color[:16],
+            "pincode": pincode[:10],
+            "target": target_url,
+        }
+    )
+    return f"{base}/api/direct-buy?{params}"
+
+
 def title_matches_query_meaningfully(title: str, query: str) -> bool:
     title_low = normalize_query_text(title)
     stop = {"the", "and", "for", "with", "pack", "pcs"}
@@ -2809,20 +2879,310 @@ def get_ads_config():
 
 
 DEFAULT_PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.jhatpatcompare.jhatpat_compare"
+DEFAULT_GITHUB_REPO = os.getenv("GITHUB_REPO", "akashtyagi534-tech/JhatpatCompare-APK").strip()
+DEFAULT_CLIENT_APK_URL = (
+    f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download/JhatpatCompare-Client-arm64.apk"
+)
+DEFAULT_ADMIN_APK_URL = (
+    f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download/JhatpatAdmin-Panel-arm64.apk"
+)
+_GITHUB_RELEASE_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
+_LAST_VERSION_SYNC_AT: float = 0.0
+
+
+def parse_semver_tuple(raw: str) -> tuple[int, int, int]:
+    cleaned = (raw or "").strip().lstrip("vV").split("+", 1)[0].split("-", 1)[0]
+    parts = cleaned.split(".")
+    nums: list[int] = []
+    for i in range(3):
+        try:
+            nums.append(int(re.sub(r"\D", "", parts[i]) or "0") if i < len(parts) else 0)
+        except Exception:
+            nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+async def fetch_latest_github_release_info(force: bool = False) -> Optional[dict[str, Any]]:
+    now = time.time()
+    if not force and _GITHUB_RELEASE_CACHE["data"] is not None and (now - _GITHUB_RELEASE_CACHE["fetched_at"]) < 300:
+        return _GITHUB_RELEASE_CACHE["data"]
+    url = f"https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "JhatpatCompare/2.0"}
+    gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
+    if gh_tok:
+        headers["Authorization"] = f"Bearer {gh_tok}"
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                _GITHUB_RELEASE_CACHE["fetched_at"] = now
+                return _GITHUB_RELEASE_CACHE["data"]
+            payload = resp.json()
+            tag = str(payload.get("tag_name") or "").strip().lstrip("vV")
+            if not tag or not re.match(r"^\d+\.\d+\.\d+", tag):
+                _GITHUB_RELEASE_CACHE["fetched_at"] = now
+                return _GITHUB_RELEASE_CACHE["data"]
+            clean_ver = ".".join(str(x) for x in parse_semver_tuple(tag))
+            client_apk = ""
+            admin_apk = ""
+            for asset in payload.get("assets") or []:
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "")
+                dl = str(asset.get("browser_download_url") or "").strip()
+                if not is_safe_http_url(dl):
+                    continue
+                if "admin" in name.lower() and name.lower().endswith(".apk"):
+                    admin_apk = dl
+                elif name.lower().endswith(".apk") and not client_apk:
+                    client_apk = dl
+            raw_notes = str(payload.get("body") or "").strip()
+            clean_notes = re.sub(r"\s+", " ", raw_notes)[:280]
+            parsed = {
+                "version": clean_ver,
+                "client_apk_url": client_apk or DEFAULT_CLIENT_APK_URL,
+                "admin_apk_url": admin_apk or DEFAULT_ADMIN_APK_URL,
+                "release_notes": clean_notes,
+            }
+            _GITHUB_RELEASE_CACHE["data"] = parsed
+            _GITHUB_RELEASE_CACHE["fetched_at"] = now
+            return parsed
+    except Exception:
+        _GITHUB_RELEASE_CACHE["fetched_at"] = now
+        return _GITHUB_RELEASE_CACHE["data"]
+
+
+async def announce_app_update_if_new(
+    db,
+    cfg: AppConfig,
+    version: str,
+    message: str,
+    apk_url: str,
+    force_push: bool = False,
+) -> bool:
+    clean_ver = version.strip()
+    if not clean_ver:
+        return False
+    if not force_push:
+        res = db.execute(
+            text(
+                "UPDATE app_config SET last_announced_app_version = :ver "
+                "WHERE id = :cid AND (last_announced_app_version IS NULL OR last_announced_app_version != :ver)"
+            ),
+            {"ver": clean_ver, "cid": cfg.id},
+        )
+        if not res.rowcount:
+            return False
+    else:
+        cfg.last_announced_app_version = clean_ver
+
+    notif_title = f"🚀 App Update Ready: JhatpatCompare v{clean_ver}"
+    notif_msg = (
+        f"{message.strip()} Tap to update now or choose Later."
+        if message.strip()
+        else f"Version v{clean_ver} is now live! Tap to update now or choose Later."
+    )
+    notif = DealNotification(
+        title=notif_title[:140],
+        message=notif_msg[:450],
+        deep_link_query="__APP_UPDATE__",
+        deep_link_url=apk_url[:500] if is_safe_http_url(apk_url) else "",
+        category="all",
+    )
+    db.add(notif)
+    db.commit()
+    db.refresh(notif)
+
+    tokens = [
+        r.fcm_token
+        for r in db.query(DevicePushToken).order_by(DevicePushToken.updated_at.desc()).limit(500).all()
+    ]
+    await send_app_update_fcm_push(
+        tokens=tokens,
+        version=clean_ver,
+        title=notif_title,
+        body=notif_msg,
+        apk_url=apk_url,
+    )
+    return True
+
+
+async def send_app_update_fcm_push(
+    tokens: list[str],
+    version: str,
+    title: str,
+    body: str,
+    apk_url: str,
+) -> int:
+    sent = 0
+    access_token, project_id = await asyncio.to_thread(_get_fcm_v1_access_token_and_project)
+    if access_token and project_id:
+        v1_url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+        targets = [{"token": t} for t in tokens[:200]] if tokens else [{"topic": "jhatpat_deals"}]
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            for tgt in targets:
+                v1_payload = {
+                    "message": {
+                        **tgt,
+                        "notification": {"title": title, "body": body},
+                        "data": {
+                            "type": "app_update",
+                            "latest_app_version": version,
+                            "apk_download_url": apk_url,
+                            "deep_link_query": "__APP_UPDATE__",
+                            "deep_link_url": apk_url,
+                            "click_action": "FLUTTER_NOTIFICATION_CLICK",
+                        },
+                        "android": {
+                            "priority": "HIGH",
+                            "notification": {
+                                "channel_id": "jhatpat_deals_channel",
+                                "sound": "default",
+                                "click_action": "FLUTTER_NOTIFICATION_CLICK",
+                            },
+                        },
+                    }
+                }
+                try:
+                    resp = await client.post(
+                        v1_url,
+                        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                        json=v1_payload,
+                    )
+                    if resp.status_code in (200, 201):
+                        sent += 1
+                except Exception:
+                    pass
+
+    fcm_server_key = os.getenv("FCM_SERVER_KEY", "").strip()
+    if sent == 0 and fcm_server_key:
+        legacy_payload: dict[str, Any] = {
+            "priority": "high",
+            "notification": {
+                "title": title,
+                "body": body,
+                "sound": "default",
+                "android_channel_id": "jhatpat_deals_channel",
+            },
+            "data": {
+                "type": "app_update",
+                "latest_app_version": version,
+                "apk_download_url": apk_url,
+                "deep_link_query": "__APP_UPDATE__",
+                "deep_link_url": apk_url,
+                "click_action": "FLUTTER_NOTIFICATION_CLICK",
+            },
+        }
+        if tokens:
+            legacy_payload["registration_ids"] = tokens[:500]
+        else:
+            legacy_payload["to"] = "/topics/jhatpat_deals"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    "https://fcm.googleapis.com/fcm/send",
+                    headers={"Authorization": f"key={fcm_server_key}", "Content-Type": "application/json"},
+                    json=legacy_payload,
+                )
+                if resp.status_code == 200:
+                    sent = len(tokens) if tokens else 1
+        except Exception:
+            pass
+    return sent
 
 
 @app.get("/api/app/version")
-def get_app_version():
+async def get_app_version(app_mode: str = "client"):
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
+        auto_sync = True if cfg.auto_sync_github_releases is None else bool(cfg.auto_sync_github_releases)
+        if auto_sync:
+            gh = await fetch_latest_github_release_info(force=False)
+            if gh and parse_semver_tuple(gh["version"]) > parse_semver_tuple(cfg.latest_app_version or "2.0.0"):
+                cfg.latest_app_version = gh["version"]
+                cfg.apk_download_url = gh["client_apk_url"]
+                cfg.admin_apk_download_url = gh["admin_apk_url"]
+                if gh.get("release_notes"):
+                    cfg.update_message = gh["release_notes"][:300]
+                db.commit()
+                await announce_app_update_if_new(
+                    db,
+                    cfg,
+                    cfg.latest_app_version,
+                    cfg.update_message or "",
+                    cfg.apk_download_url or DEFAULT_CLIENT_APK_URL,
+                )
+
+        latest_ver = (cfg.latest_app_version or "2.0.0").strip()
+        client_apk = (getattr(cfg, "apk_download_url", None) or DEFAULT_CLIENT_APK_URL).strip()
+        admin_apk = (getattr(cfg, "admin_apk_download_url", None) or DEFAULT_ADMIN_APK_URL).strip()
+        active_apk = admin_apk if app_mode.strip().lower() == "admin" else client_apk
         return {
-            "latest_app_version": (cfg.latest_app_version or "2.0.0").strip(),
+            "latest_app_version": latest_ver,
             "force_update": bool(cfg.force_update),
             "play_store_url": (cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip(),
+            "apk_download_url": active_apk,
+            "client_apk_download_url": client_apk,
+            "admin_apk_download_url": admin_apk,
+            "auto_sync_github_releases": auto_sync,
             "update_message": (cfg.update_message or "").strip()
             or "A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
         }
+    finally:
+        db.close()
+
+
+@app.post("/api/app/version/sync")
+async def sync_app_version_from_github():
+    global _LAST_VERSION_SYNC_AT
+    now = time.time()
+    if (now - _LAST_VERSION_SYNC_AT) < 30:
+        return {"status": "throttled", "message": "Version sync checked recently."}
+    _LAST_VERSION_SYNC_AT = now
+    gh = await fetch_latest_github_release_info(force=True)
+    if not gh:
+        return {"status": "no_release", "message": "No GitHub Release found yet."}
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        announced = False
+        if parse_semver_tuple(gh["version"]) >= parse_semver_tuple(cfg.latest_app_version or "2.0.0"):
+            cfg.latest_app_version = gh["version"]
+            cfg.apk_download_url = gh["client_apk_url"]
+            cfg.admin_apk_download_url = gh["admin_apk_url"]
+            if gh.get("release_notes"):
+                cfg.update_message = gh["release_notes"][:300]
+            db.commit()
+            announced = await announce_app_update_if_new(
+                db,
+                cfg,
+                cfg.latest_app_version,
+                cfg.update_message or "",
+                cfg.apk_download_url or DEFAULT_CLIENT_APK_URL,
+            )
+        return {
+            "status": "synced",
+            "latest_app_version": cfg.latest_app_version,
+            "apk_download_url": cfg.apk_download_url,
+            "announced": announced,
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/app/download")
+async def redirect_latest_apk(app_mode: str = "client"):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        client_apk = (getattr(cfg, "apk_download_url", None) or DEFAULT_CLIENT_APK_URL).strip()
+        admin_apk = (getattr(cfg, "admin_apk_download_url", None) or DEFAULT_ADMIN_APK_URL).strip()
+        target = admin_apk if app_mode.strip().lower() == "admin" else client_apk
+        if not is_safe_http_url(target):
+            target = DEFAULT_CLIENT_APK_URL
+        return RedirectResponse(url=target, status_code=302)
     finally:
         db.close()
 
@@ -3496,7 +3856,7 @@ async def compare_smart_basket(request: Request):
             name = entry.strip()[:120]
             qty = 1
         elif isinstance(entry, dict):
-            name = str(entry.get("name") or "").strip()[:120]
+            name = str(entry.get("name") or entry.get("query") or "").strip()[:120]
             try:
                 qty = max(1, min(20, int(entry.get("qty") or 1)))
             except Exception:
@@ -3565,7 +3925,7 @@ async def compare_smart_basket(request: Request):
                         continue
                     matched_any = True
                     base_rate = matched_seed["rates"][plat_name]
-                    _, selling = calculate_display_prices(base_rate, cfg, bucket["store"].platform_markup)
+                    _, selling = apply_price_markup(base_rate, cfg, bucket["store"].store_markup)
                     line_total = round(selling * item["qty"], 2)
                     bucket["items"].append({
                         "name": item["name"],
@@ -3588,6 +3948,10 @@ async def compare_smart_basket(request: Request):
                 continue
             s = bucket["store"]
             direct_url = build_store_search_url(s, primary_term, clean_pin)
+            aff_url = wrap_cuelinks_affiliate_url(direct_url, cfg)
+            items_subtotal = round(bucket["total_price"], 2)
+            delivery_fee = 0.0
+            grand_total = round(items_subtotal + delivery_fee, 2)
             ranked.append({
                 "platform": s.name,
                 "category": s.category,
@@ -3595,26 +3959,38 @@ async def compare_smart_basket(request: Request):
                 "delivery_time": s.eta_label,
                 "matched_count": bucket["matched_count"],
                 "total_items": len(cleaned_items),
-                "total_price": bucket["total_price"],
+                "total_requested": len(cleaned_items),
+                "total_price": grand_total,
+                "items_subtotal": items_subtotal,
+                "delivery_fee": delivery_fee,
+                "grand_total": grand_total,
                 "savings_vs_highest": 0.0,
+                "extra_vs_cheapest": 0.0,
                 "is_cheapest": False,
-                "affiliate_url": wrap_cuelinks_url(direct_url, cfg),
+                "affiliate_url": aff_url,
+                "checkout_url": aff_url,
                 "items": bucket["items"],
             })
 
         ranked.sort(key=lambda x: (-x["matched_count"], x["total_price"]))
+        max_savings = 0.0
         if ranked:
             top_matched = ranked[0]["matched_count"]
             comparable = [r for r in ranked if r["matched_count"] == top_matched]
             highest = max(r["total_price"] for r in comparable)
+            lowest = ranked[0]["total_price"]
+            max_savings = round(max(0.0, highest - lowest), 2)
             ranked[0]["is_cheapest"] = True
             for r in comparable:
                 r["savings_vs_highest"] = round(max(0.0, highest - r["total_price"]), 2)
+                r["extra_vs_cheapest"] = round(max(0.0, r["total_price"] - lowest), 2)
 
         return {
             "pincode": clean_pin,
             "items_requested": len(cleaned_items),
             "cheapest_store": ranked[0] if ranked else None,
+            "best_store": ranked[0] if ranked else None,
+            "max_savings": max_savings,
             "stores": ranked,
             "unmatched_items": unmatched,
             "active_coupons": get_active_coupons_list(db, [r["platform"] for r in ranked]),
@@ -3657,10 +4033,11 @@ async def scan_grocery_list_or_cart(request: Request):
         "generationConfig": {"responseMimeType": "application/json"},
     }
 
+    vision_model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{vision_model}:generateContent",
                 headers={"x-goog-api-key": gemini_key, "Content-Type": "application/json"},
                 json=payload,
             )
@@ -3826,14 +4203,16 @@ DAILY_SCRATCH_REWARDS = [
 
 
 @app.get("/api/scratch-card/status")
-def scratch_card_status(device_id: str = ""):
+def scratch_card_status(request: Request, device_id: str = ""):
     claim_date = get_today_ist_date_str()
     clean_dev = device_id.strip()
-    if not DEVICE_ID_PATTERN.match(clean_dev):
-        return {"claimed_today": False, "claim_date": claim_date, "today_reward": None}
     db = SessionLocal()
     try:
-        row = db.query(ScratchClaim).filter(ScratchClaim.device_id == clean_dev, ScratchClaim.claim_date == claim_date).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_dev = authed.device_id if authed else clean_dev
+        if not DEVICE_ID_PATTERN.match(effective_dev) or (not authed and effective_dev.startswith("MOB_")):
+            return {"claimed_today": False, "claim_date": claim_date, "today_reward": None}
+        row = db.query(ScratchClaim).filter(ScratchClaim.device_id == effective_dev, ScratchClaim.claim_date == claim_date).first()
         return {
             "claimed_today": bool(row),
             "claim_date": claim_date,
@@ -3856,12 +4235,16 @@ def scratch_card_status(device_id: str = ""):
 async def claim_scratch_card(request: Request):
     body = await request.json()
     clean_dev = str(body.get("device_id") or "").strip()
-    if not DEVICE_ID_PATTERN.match(clean_dev):
-        raise HTTPException(status_code=400, detail="Valid device_id is required.")
     claim_date = get_today_ist_date_str()
     db = SessionLocal()
     try:
-        existing = db.query(ScratchClaim).filter(ScratchClaim.device_id == clean_dev, ScratchClaim.claim_date == claim_date).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_dev = authed.device_id if authed else clean_dev
+        if not DEVICE_ID_PATTERN.match(effective_dev):
+            raise HTTPException(status_code=400, detail="Valid device_id is required.")
+        if not authed and effective_dev.startswith("MOB_"):
+            raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
+        existing = db.query(ScratchClaim).filter(ScratchClaim.device_id == effective_dev, ScratchClaim.claim_date == claim_date).first()
         if existing:
             return {
                 "already_claimed": True,
@@ -3873,19 +4256,19 @@ async def claim_scratch_card(request: Request):
                     "coupon_code": existing.coupon_code,
                 },
             }
-        user = db.query(UserWallet).filter(UserWallet.device_id == clean_dev).first()
+        user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_dev).first()
         if not user:
-            my_code = "JHP" + clean_dev[-5:].upper()
+            my_code = "JHP" + effective_dev[-5:].upper()
             if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
                 my_code = "JHP" + secrets.token_hex(3).upper()
-            user = UserWallet(device_id=clean_dev, referral_code=my_code)
+            user = UserWallet(device_id=effective_dev, referral_code=my_code)
             db.add(user)
             db.flush()
 
         chosen = DAILY_SCRATCH_REWARDS[secrets.randbelow(len(DAILY_SCRATCH_REWARDS))]
         db.add(
             ScratchClaim(
-                device_id=clean_dev,
+                device_id=effective_dev,
                 claim_date=claim_date,
                 reward_type=chosen["reward_type"],
                 reward_value=chosen["reward_value"],
@@ -3905,20 +4288,25 @@ async def claim_scratch_card(request: Request):
 async def track_user_saving(request: Request):
     body = await request.json()
     clean_dev = str(body.get("device_id") or "").strip()
-    if not DEVICE_ID_PATTERN.match(clean_dev):
-        raise HTTPException(status_code=400, detail="Valid device_id is required.")
     try:
-        saved = max(0.0, min(25000.0, round(float(body.get("saved_amount") or 0), 2)))
+        raw_val = body.get("saved_amount") if body.get("saved_amount") is not None else body.get("saving_amount")
+        saved = max(0.0, min(25000.0, round(float(raw_val or 0), 2)))
     except Exception:
         saved = 0.0
     db = SessionLocal()
     try:
-        user = db.query(UserWallet).filter(UserWallet.device_id == clean_dev).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_dev = authed.device_id if authed else clean_dev
+        if not DEVICE_ID_PATTERN.match(effective_dev):
+            raise HTTPException(status_code=400, detail="Valid device_id is required.")
+        if not authed and effective_dev.startswith("MOB_"):
+            raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
+        user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_dev).first()
         if not user:
-            my_code = "JHP" + clean_dev[-5:].upper()
+            my_code = "JHP" + effective_dev[-5:].upper()
             if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
                 my_code = "JHP" + secrets.token_hex(3).upper()
-            user = UserWallet(device_id=clean_dev, referral_code=my_code)
+            user = UserWallet(device_id=effective_dev, referral_code=my_code)
             db.add(user)
             db.flush()
         user.total_money_saved = round((user.total_money_saved or 0.0) + saved, 2)
@@ -4032,6 +4420,16 @@ async def create_voucher_razorpay_order(voucher_id: int):
                 raise HTTPException(status_code=502, detail="Unable to create Razorpay order.")
             order_data = resp.json()
 
+        db.add(
+            VoucherOrder(
+                order_id=str(order_data["id"]),
+                voucher_id=v.id,
+                amount_paise=amount_paise,
+                status="created",
+            )
+        )
+        db.commit()
+
         return {
             "mode": "razorpay",
             "key_id": cfg.razorpay_key_id.strip(),
@@ -4066,12 +4464,30 @@ def verify_and_unlock_voucher(
             expected_sig = hmac.new(rzp_secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(expected_sig, razorpay_signature):
                 raise HTTPException(status_code=400, detail="Invalid Razorpay payment signature.")
+            v_order = (
+                db.query(VoucherOrder)
+                .filter(
+                    VoucherOrder.order_id == razorpay_order_id.strip(),
+                    VoucherOrder.voucher_id == voucher_id,
+                    VoucherOrder.status == "created",
+                )
+                .first()
+            )
+            if not v_order:
+                raise HTTPException(status_code=400, detail="Razorpay order does not match this voucher or was already used.")
+            v_order.status = "paid"
+            v_order.payment_id = razorpay_payment_id.strip()[:80]
 
         v = db.query(Voucher).filter(Voucher.id == voucher_id, Voucher.is_sold == False).first()
         if not v:
             raise HTTPException(status_code=404, detail="Voucher already claimed or out of stock.")
 
-        v.is_sold = True
+        claimed = db.execute(
+            text("UPDATE vouchers SET is_sold = :sold WHERE id = :vid AND is_sold = :avail"),
+            {"sold": True, "vid": voucher_id, "avail": False},
+        )
+        if not claimed.rowcount:
+            raise HTTPException(status_code=409, detail="Voucher already claimed.")
         code = v.coupon_code
         db.commit()
         return {
@@ -4089,23 +4505,26 @@ def verify_and_unlock_voucher(
 # Zero-Login Auto-Wallet, Ad-Share Reward & UPI Withdrawals
 # ---------------------------------------------------------------------------
 @app.post("/api/wallet/register")
-def register_wallet(device_id: str = Form(...), apply_ref_code: Optional[str] = Form(None)):
+def register_wallet(request: Request, device_id: str = Form(...), apply_ref_code: Optional[str] = Form(None)):
     clean_device = device_id.strip()
-    if not DEVICE_ID_PATTERN.match(clean_device):
-        raise HTTPException(status_code=400, detail="Invalid device_id.")
-
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
-        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_device = authed.device_id if authed else clean_device
+        if not DEVICE_ID_PATTERN.match(effective_device):
+            raise HTTPException(status_code=400, detail="Invalid device_id.")
+        if not authed and effective_device.startswith("MOB_"):
+            raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
+        user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_device).first()
         referral_message = None
         referral_error = None
 
         if not user:
-            my_code = "JHP" + clean_device[-5:].upper()
+            my_code = "JHP" + effective_device[-5:].upper()
             if db.query(UserWallet).filter(UserWallet.referral_code == my_code).first():
                 my_code = "JHP" + secrets.token_hex(3).upper()
-            user = UserWallet(device_id=clean_device, referral_code=my_code)
+            user = UserWallet(device_id=effective_device, referral_code=my_code)
             db.add(user)
             db.flush()
 
@@ -4130,7 +4549,7 @@ def register_wallet(device_id: str = Form(...), apply_ref_code: Optional[str] = 
 
         withdrawals = (
             db.query(WithdrawalRequest)
-            .filter(WithdrawalRequest.device_id == clean_device)
+            .filter(WithdrawalRequest.device_id == user.device_id)
             .order_by(WithdrawalRequest.id.desc())
             .all()
         )
@@ -4171,15 +4590,18 @@ def register_wallet(device_id: str = Form(...), apply_ref_code: Optional[str] = 
 
 
 @app.post("/api/wallet/ad-share-reward")
-def credit_ad_share_reward(device_id: str = Form(...)):
+def credit_ad_share_reward(request: Request, device_id: str = Form(...)):
     clean_device = device_id.strip()
-    if not DEVICE_ID_PATTERN.match(clean_device):
-        raise HTTPException(status_code=400, detail="Invalid device_id.")
-
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
-        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_device = authed.device_id if authed else clean_device
+        if not DEVICE_ID_PATTERN.match(effective_device):
+            raise HTTPException(status_code=400, detail="Invalid device_id.")
+        if not authed and effective_device.startswith("MOB_"):
+            raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
+        user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_device).first()
         if not user:
             raise HTTPException(status_code=404, detail="Wallet not initialized.")
 
@@ -4208,18 +4630,22 @@ def credit_ad_share_reward(device_id: str = Form(...)):
 
 
 @app.post("/api/wallet/withdraw")
-def request_withdrawal(device_id: str = Form(...), upi_id: str = Form(...)):
+def request_withdrawal(request: Request, device_id: str = Form(...), upi_id: str = Form(...)):
     clean_device = device_id.strip()
     clean_upi = upi_id.strip()
-    if not DEVICE_ID_PATTERN.match(clean_device):
-        raise HTTPException(status_code=400, detail="Invalid device_id.")
     if not UPI_PATTERN.match(clean_upi):
         raise HTTPException(status_code=400, detail="Please enter a valid UPI ID (e.g. yourname@okaxis).")
 
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
-        user = db.query(UserWallet).filter(UserWallet.device_id == clean_device).first()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_device = authed.device_id if authed else clean_device
+        if not DEVICE_ID_PATTERN.match(effective_device):
+            raise HTTPException(status_code=400, detail="Invalid device_id.")
+        if not authed and effective_device.startswith("MOB_"):
+            raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
+        user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_device).first()
         if not user or user.balance < cfg.min_withdrawal_amount:
             raise HTTPException(
                 status_code=400,
@@ -4233,7 +4659,7 @@ def request_withdrawal(device_id: str = Form(...), upi_id: str = Form(...)):
 
         payout = round(user.balance, 2)
         user.balance = 0.0
-        db.add(WithdrawalRequest(device_id=clean_device, upi_id=clean_upi, amount=payout, status="Pending"))
+        db.add(WithdrawalRequest(device_id=user.device_id, upi_id=clean_upi, amount=payout, status="Pending"))
         db.commit()
         return {
             "status": "success",
@@ -4561,6 +4987,26 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
         <thead><tr><th>ID</th><th>Device ID</th><th>UPI ID</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>{withdrawal_rows}</tbody>
       </table>
+    </div>
+
+    <div class="card">
+      <h2>4. App Version Control, Auto-Update &amp; Leads Export</h2>
+      <form method="post" action="/admin/save-app-version">
+        <div class="grid">
+          <div><label>Latest App Version (e.g. 2.0.35)</label><input type="text" name="latest_app_version" value="{html.escape((cfg.latest_app_version or '2.0.0').strip())}" /></div>
+          <div><label>Google Play Store URL</label><input type="url" name="play_store_url" value="{html.escape((cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip())}" /></div>
+          <div><label>Client APK Download URL (GitHub Release)</label><input type="url" name="apk_download_url" value="{html.escape((getattr(cfg, 'apk_download_url', None) or DEFAULT_CLIENT_APK_URL).strip())}" /></div>
+          <div><label>Admin APK Download URL</label><input type="url" name="admin_apk_download_url" value="{html.escape((getattr(cfg, 'admin_apk_download_url', None) or DEFAULT_ADMIN_APK_URL).strip())}" /></div>
+          <div><label>Update Message</label><input type="text" name="update_message" value="{html.escape((cfg.update_message or '').strip())}" /></div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="auto_sync_github_releases" {'checked' if (True if getattr(cfg, 'auto_sync_github_releases', None) is None else cfg.auto_sync_github_releases) else ''} /> Auto-Sync Latest GitHub Releases</label>
+          <label><input type="checkbox" name="force_update" {'checked' if cfg.force_update else ''} /> Force Update (Disable Later Button)</label>
+          <label><input type="checkbox" name="notify_users" checked /> Send App Update Notification to Users</label>
+        </div>
+        <button type="submit">Save App Version &amp; Push Update Alert</button>
+        <a href="/api/admin/users/export.csv" style="margin-left:12px;display:inline-block;background:#0f172a;color:#fff;padding:10px 16px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:600">Download Users &amp; Leads CSV</a>
+      </form>
     </div>
   </div>
 </body>
@@ -4900,6 +5346,9 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "latest_app_version": (cfg.latest_app_version or "2.0.0").strip(),
                 "force_update": bool(cfg.force_update),
                 "play_store_url": (cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip(),
+                "apk_download_url": (getattr(cfg, "apk_download_url", None) or DEFAULT_CLIENT_APK_URL).strip(),
+                "admin_apk_download_url": (getattr(cfg, "admin_apk_download_url", None) or DEFAULT_ADMIN_APK_URL).strip(),
+                "auto_sync_github_releases": True if getattr(cfg, "auto_sync_github_releases", None) is None else bool(cfg.auto_sync_github_releases),
                 "update_message": (cfg.update_message or "").strip()
                 or "A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
                 "secrets": {
@@ -5175,10 +5624,30 @@ async def auth_login_py(request: Request):
 async def auth_google_py(request: Request):
     body = await request.json()
     full_name = str(body.get("full_name") or "").strip()[:80]
-    email = str(body.get("google_email") or "").strip().lower()[:120]
+    email = str(body.get("google_email") or body.get("email") or "").strip().lower()[:120]
+    id_token = str(body.get("id_token") or "").strip()
     mobile = normalize_indian_mobile(body.get("mobile_number"))
     password = str(body.get("password") or "")
     device_id = str(body.get("device_id") or "").strip()
+
+    verified_google_email = False
+    if id_token:
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                t_resp = await client.get(
+                    "https://oauth2.googleapis.com/tokeninfo",
+                    params={"id_token": id_token},
+                )
+                if t_resp.status_code == 200:
+                    t_data = t_resp.json()
+                    tok_email = str(t_data.get("email") or "").strip().lower()
+                    aud = str(t_data.get("aud") or "").strip()
+                    expected_aud = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+                    if tok_email and (not expected_aud or aud == expected_aud):
+                        email = tok_email
+                        verified_google_email = True
+        except Exception:
+            verified_google_email = False
 
     if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
         raise HTTPException(status_code=400, detail="Please provide a valid Google email address.")
@@ -5187,6 +5656,21 @@ async def auth_google_py(request: Request):
     try:
         existing_email = db.query(UserWallet).filter(UserWallet.google_email == email).first()
         if existing_email and existing_email.mobile_number:
+            if verified_google_email:
+                user = merge_guest_into_account_py(db, existing_email, device_id)
+                token = create_user_session_token_py(db, user.id)
+                return {
+                    "status": "authenticated",
+                    "needs_mobile_link": False,
+                    "token": token,
+                    "user": format_public_auth_user_py(user),
+                }
+            # Without verified Google OAuth id_token, require matching password (or matching mobile + existing password)
+            if not password or not existing_email.password_hash or not verify_admin_password_hash(password, existing_email.password_hash):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Please enter your account password to sign in with this Google email.",
+                )
             user = merge_guest_into_account_py(db, existing_email, device_id)
             token = create_user_session_token_py(db, user.id)
             return {
@@ -5204,14 +5688,25 @@ async def auth_google_py(request: Request):
                 "full_name": full_name or email.split("@")[0],
             }
 
+        if not verified_google_email and len(password) < 6:
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter a password (min 6 chars) to secure your account.",
+            )
+
         pw_hash = hash_admin_password(password) if len(password) >= 6 else ""
         by_mobile = db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first()
         if by_mobile:
+            if not verified_google_email and by_mobile.password_hash and not verify_admin_password_hash(password, by_mobile.password_hash):
+                raise HTTPException(
+                    status_code=401,
+                    detail="This mobile number is already registered. Enter its existing password to link your Google email.",
+                )
             by_mobile.google_email = email
             if not by_mobile.full_name:
                 by_mobile.full_name = full_name or email.split("@")[0]
             by_mobile.login_method = "google"
-            if pw_hash:
+            if pw_hash and not by_mobile.password_hash:
                 by_mobile.password_hash = pw_hash
             db.commit()
             user = merge_guest_into_account_py(db, by_mobile, device_id)
@@ -5543,6 +6038,44 @@ async def api_save_ads_settings(request: Request, _admin: str = Depends(verify_a
         db.close()
 
 
+@app.post("/admin/save-app-version")
+async def save_app_version_form(request: Request, _admin: str = Depends(verify_admin)):
+    form = await request.form()
+    latest_version = str(form.get("latest_app_version") or "2.0.0").strip()[:24]
+    play_url = str(form.get("play_store_url") or DEFAULT_PLAY_STORE_URL).strip()[:400]
+    apk_url = str(form.get("apk_download_url") or DEFAULT_CLIENT_APK_URL).strip()[:500]
+    admin_apk_url = str(form.get("admin_apk_download_url") or DEFAULT_ADMIN_APK_URL).strip()[:500]
+    update_msg = str(form.get("update_message") or "").strip()[:300]
+    notify_users = "notify_users" in form
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.latest_app_version = latest_version
+        cfg.force_update = "force_update" in form
+        cfg.auto_sync_github_releases = "auto_sync_github_releases" in form
+        if play_url and is_safe_http_url(play_url):
+            cfg.play_store_url = play_url
+        if apk_url and is_safe_http_url(apk_url):
+            cfg.apk_download_url = apk_url
+        if admin_apk_url and is_safe_http_url(admin_apk_url):
+            cfg.admin_apk_download_url = admin_apk_url
+        cfg.update_message = update_msg
+        db.commit()
+        if notify_users:
+            await announce_app_update_if_new(
+                db,
+                cfg,
+                cfg.latest_app_version,
+                cfg.update_message or "",
+                cfg.apk_download_url or DEFAULT_CLIENT_APK_URL,
+                force_push=True,
+            )
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
 @app.post("/api/admin/settings/app-version")
 async def api_save_app_version(request: Request, _admin: str = Depends(verify_admin)):
     body = await request.json()
@@ -5552,17 +6085,47 @@ async def api_save_app_version(request: Request, _admin: str = Depends(verify_ad
     play_url = str(body.get("play_store_url") or DEFAULT_PLAY_STORE_URL).strip()[:400]
     if play_url and not is_safe_http_url(play_url):
         raise HTTPException(status_code=400, detail="Play Store URL must start with http:// or https://.")
+    apk_url = str(body.get("apk_download_url") or DEFAULT_CLIENT_APK_URL).strip()[:500]
+    if apk_url and not is_safe_http_url(apk_url):
+        raise HTTPException(status_code=400, detail="APK Download URL must start with http:// or https://.")
+    admin_apk_url = str(body.get("admin_apk_download_url") or DEFAULT_ADMIN_APK_URL).strip()[:500]
+    if admin_apk_url and not is_safe_http_url(admin_apk_url):
+        raise HTTPException(status_code=400, detail="Admin APK Download URL must start with http:// or https://.")
     update_msg = str(body.get("update_message") or "").strip()[:300]
+    notify_users = bool(body.get("notify_users", True))
 
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
+        prev_version = (cfg.latest_app_version or "2.0.0").strip()
         cfg.latest_app_version = latest_version
         cfg.force_update = bool(body.get("force_update", False))
         cfg.play_store_url = play_url or DEFAULT_PLAY_STORE_URL
+        cfg.apk_download_url = apk_url or DEFAULT_CLIENT_APK_URL
+        cfg.admin_apk_download_url = admin_apk_url or DEFAULT_ADMIN_APK_URL
+        if "auto_sync_github_releases" in body:
+            cfg.auto_sync_github_releases = bool(body.get("auto_sync_github_releases"))
         cfg.update_message = update_msg
         db.commit()
-        return {"status": "ok", "message": "App Version Control settings saved live."}
+        announced = False
+        if notify_users and (latest_version != prev_version or body.get("force_notify") is True):
+            announced = await announce_app_update_if_new(
+                db,
+                cfg,
+                latest_version,
+                update_msg,
+                cfg.apk_download_url or DEFAULT_CLIENT_APK_URL,
+                force_push=bool(body.get("force_notify", False)),
+            )
+        return {
+            "status": "ok",
+            "announced": announced,
+            "message": (
+                f"App Version {latest_version} saved live & update notification pushed to users!"
+                if announced
+                else "App Version Control settings saved live."
+            ),
+        }
     finally:
         db.close()
 
@@ -5608,9 +6171,9 @@ async def api_update_withdrawal(req_id: int, request: Request, _admin: str = Dep
 async def api_broadcast_deal_notification(request: Request, _admin: str = Depends(verify_admin)):
     body = await request.json()
     title = str(body.get("title") or "").strip()[:120]
-    message = str(body.get("message") or "").strip()[:400]
-    deep_link_query = str(body.get("deep_link_query") or "").strip()[:120]
-    raw_url = str(body.get("deep_link_url") or "").strip()[:500]
+    message = str(body.get("message") or body.get("body") or "").strip()[:400]
+    deep_link_query = str(body.get("deep_link_query") or body.get("search_query") or "").strip()[:120]
+    raw_url = str(body.get("deep_link_url") or body.get("deal_url") or "").strip()[:500]
     deep_link_url = raw_url if (raw_url and is_safe_http_url(raw_url)) else ""
     cat = str(body.get("category") or "all").strip().lower()
     if cat not in ("all", "grocery", "food", "electronics", "fashion"):
@@ -5632,12 +6195,48 @@ async def api_broadcast_deal_notification(request: Request, _admin: str = Depend
         db.refresh(notif)
 
         fcm_sent = 0
+        tokens = [
+            r.fcm_token
+            for r in db.query(DevicePushToken).order_by(DevicePushToken.updated_at.desc()).limit(500).all()
+        ]
+        access_token, project_id = await asyncio.to_thread(_get_fcm_v1_access_token_and_project)
+        if access_token and project_id:
+            v1_url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+            targets = [{"token": t} for t in tokens[:200]] if tokens else [{"topic": "jhatpat_deals"}]
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                for tgt in targets:
+                    v1_payload = {
+                        "message": {
+                            **tgt,
+                            "notification": {"title": title, "body": message},
+                            "data": {
+                                "deep_link_query": deep_link_query,
+                                "deep_link_url": deep_link_url,
+                                "category": cat,
+                                "notification_id": str(notif.id),
+                            },
+                            "android": {
+                                "priority": "HIGH",
+                                "notification": {
+                                    "channel_id": "jhatpat_deals_channel",
+                                    "sound": "default",
+                                },
+                            },
+                        }
+                    }
+                    try:
+                        resp = await client.post(
+                            v1_url,
+                            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                            json=v1_payload,
+                        )
+                        if resp.status_code in (200, 201):
+                            fcm_sent += 1
+                    except Exception:
+                        pass
+
         fcm_key = os.getenv("FCM_SERVER_KEY", "").strip()
-        if fcm_key:
-            tokens = [
-                r.fcm_token
-                for r in db.query(DevicePushToken).order_by(DevicePushToken.updated_at.desc()).limit(500).all()
-            ]
+        if fcm_sent == 0 and fcm_key:
             fcm_payload: dict[str, Any] = {
                 "notification": {"title": title, "body": message},
                 "data": {
@@ -5865,7 +6464,7 @@ async def api_share_extract_get(
     device_id: str = "",
 ):
     info = await extract_shared_product_query_async(text)
-    comparison = await compare_prices(
+    comparison = await compare_products(
         request=request,
         q=info["extracted_query"],
         pincode=pincode,
@@ -5886,7 +6485,7 @@ async def api_share_extract_post(request: Request):
     pincode = str(body.get("pincode") or "482001").strip()
     device_id = str(body.get("device_id") or "").strip()
     info = await extract_shared_product_query_async(raw_text)
-    comparison = await compare_prices(
+    comparison = await compare_products(
         request=request,
         q=info["extracted_query"],
         pincode=pincode,
@@ -6103,9 +6702,20 @@ async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppCo
         alert.affiliate_url = live_aff_url
 
     if live_lowest > 0 and live_lowest <= float(alert.target_price):
+        now_utc = datetime.utcnow()
+        claimed = db.execute(
+            text(
+                "UPDATE cart_price_alerts SET is_triggered = :trig, is_active = :act, triggered_at = :tat "
+                "WHERE id = :aid AND is_triggered = :not_trig"
+            ),
+            {"trig": True, "act": False, "tat": now_utc, "aid": alert.id, "not_trig": False},
+        )
+        if not claimed.rowcount:
+            db.commit()
+            return False
         alert.is_triggered = True
         alert.is_active = False
-        alert.triggered_at = datetime.utcnow()
+        alert.triggered_at = now_utc
         notif_title = f"🔔 Target Price Hit! ₹{int(round(live_lowest))} on {best_plat_name}"
         notif_body = (
             f"{alert.alert_title} dropped to ₹{int(round(live_lowest))} "
@@ -6148,6 +6758,24 @@ async def run_cart_price_alerts_check_cycle() -> int:
         cfg = db.query(AppConfig).first()
         if not cfg:
             return 0
+        # Also sync latest GitHub release in background every 30-min cycle
+        auto_sync = True if getattr(cfg, "auto_sync_github_releases", None) is None else bool(cfg.auto_sync_github_releases)
+        if auto_sync:
+            gh = await fetch_latest_github_release_info(force=False)
+            if gh and parse_semver_tuple(gh["version"]) > parse_semver_tuple(cfg.latest_app_version or "2.0.0"):
+                cfg.latest_app_version = gh["version"]
+                cfg.apk_download_url = gh["client_apk_url"]
+                cfg.admin_apk_download_url = gh["admin_apk_url"]
+                if gh.get("release_notes"):
+                    cfg.update_message = gh["release_notes"][:300]
+                db.commit()
+                await announce_app_update_if_new(
+                    db,
+                    cfg,
+                    cfg.latest_app_version,
+                    cfg.update_message or "",
+                    cfg.apk_download_url or DEFAULT_CLIENT_APK_URL,
+                )
         active_alerts = (
             db.query(CartPriceAlert)
             .filter(CartPriceAlert.is_active == True, CartPriceAlert.is_triggered == False)
@@ -6275,13 +6903,20 @@ async def create_cart_price_alert(request: Request):
 
 
 @app.get("/api/alerts/cart")
-def list_cart_price_alerts(device_id: str = ""):
+def list_cart_price_alerts(request: Request, device_id: str = ""):
     db = SessionLocal()
     try:
-        q = db.query(CartPriceAlert)
-        if device_id and DEVICE_ID_PATTERN.match(device_id.strip()):
-            q = q.filter(CartPriceAlert.device_id == device_id.strip())
-        rows = q.order_by(CartPriceAlert.id.desc()).limit(30).all()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_dev = authed.device_id if authed else device_id.strip()
+        if not DEVICE_ID_PATTERN.match(effective_dev):
+            return {"check_interval_minutes": 30, "alerts": []}
+        rows = (
+            db.query(CartPriceAlert)
+            .filter(CartPriceAlert.device_id == effective_dev)
+            .order_by(CartPriceAlert.id.desc())
+            .limit(30)
+            .all()
+        )
         return {
             "check_interval_minutes": 30,
             "alerts": [format_cart_price_alert_row(r) for r in rows],
@@ -6291,20 +6926,29 @@ def list_cart_price_alerts(device_id: str = ""):
 
 
 @app.delete("/api/alerts/cart/{alert_id}")
-def delete_cart_price_alert(alert_id: int):
+def delete_cart_price_alert(alert_id: int, request: Request, device_id: str = ""):
     db = SessionLocal()
     try:
-        row = db.query(CartPriceAlert).filter(CartPriceAlert.id == alert_id).first()
-        if row:
-            db.delete(row)
-            db.commit()
+        authed = resolve_authenticated_user_py(request, db)
+        effective_dev = authed.device_id if authed else device_id.strip()
+        if not DEVICE_ID_PATTERN.match(effective_dev):
+            raise HTTPException(status_code=400, detail="Valid device_id or user session is required.")
+        row = (
+            db.query(CartPriceAlert)
+            .filter(CartPriceAlert.id == alert_id, CartPriceAlert.device_id == effective_dev)
+            .first()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Price alert not found.")
+        db.delete(row)
+        db.commit()
         return {"status": "deleted", "id": alert_id}
     finally:
         db.close()
 
 
 @app.post("/api/alerts/cart/check-now")
-async def force_check_cart_price_alerts():
+async def force_check_cart_price_alerts(_admin: str = Depends(verify_admin)):
     triggered = await run_cart_price_alerts_check_cycle()
     return {"status": "checked", "triggered_count": triggered}
 
@@ -6400,5 +7044,45 @@ def public_privacy_policy_page():
 @app.get("/api/privacy", response_class=HTMLResponse)
 def api_public_privacy_policy_page():
     return HTMLResponse(content=PRIVACY_POLICY_HTML)
+
+
+@app.get("/", response_class=HTMLResponse)
+def public_landing_page():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        ver = html.escape((cfg.latest_app_version or "2.0.0").strip()) if cfg else "2.0.0"
+        msg = html.escape((cfg.update_message or "Compare Blinkit, Zepto, Flipkart Minutes, BigBasket, Instamart, Amazon, Flipkart, Swiggy & Zomato live!").strip()) if cfg else ""
+        return HTMLResponse(
+            content=f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JhatpatCompare — India's Fastest Smart Price Comparison App</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+    body {{ background: #F4F7FA; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
+    .card {{ max-width: 480px; width: 100%; background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 12px 36px rgba(10,30,61,0.08); border: 1px solid #E2E8F0; text-align: center; }}
+    .badge {{ display: inline-block; background: #ECFDF5; color: #047857; border: 1px solid #6EE7B7; font-size: 12px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 14px; }}
+    h1 {{ font-size: 24px; font-weight: 900; color: #065F46; margin-bottom: 10px; }}
+    p {{ font-size: 14px; color: #475569; line-height: 1.55; margin-bottom: 20px; }}
+    .btn {{ display: block; width: 100%; background: #059669; color: #fff; text-decoration: none; padding: 14px 18px; border-radius: 14px; font-weight: 800; font-size: 15px; margin-bottom: 10px; }}
+    .btn-sec {{ display: block; width: 100%; background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1; text-decoration: none; padding: 12px 18px; border-radius: 14px; font-weight: 700; font-size: 13px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">⚡ Latest Release: v{ver} (64-bit Android)</span>
+    <h1>JhatpatCompare ⚡</h1>
+    <p>{msg}</p>
+    <a class="btn" href="/api/app/download">Download Latest Android APK (v{ver})</a>
+    <a class="btn-sec" href="/privacy">Privacy Policy</a>
+  </div>
+</body>
+</html>"""
+        )
+    finally:
+        db.close()
 
 

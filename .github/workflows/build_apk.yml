@@ -10,6 +10,17 @@ on:
         description: 'Railway Backend URL (overrides RAILWAY_API_URL repository variable)'
         required: false
         default: ''
+      app_version:
+        description: 'Optional semantic version override (default: 2.0.<run_number>)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Optional release notes shown to users in the update prompt'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 concurrency:
   group: apk-build
@@ -43,14 +54,22 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
-          mkdir -p /tmp/JhatpatSplashRes
+          mkdir -p /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
           if [ -d android/app/src/main/res/drawable ]; then cp -r android/app/src/main/res/drawable /tmp/JhatpatSplashRes/; fi
           if [ -d android/app/src/main/res/drawable-v21 ]; then cp -r android/app/src/main/res/drawable-v21 /tmp/JhatpatSplashRes/; fi
+          if [ -d android/app/src/main/res/xml ]; then cp -r android/app/src/main/res/xml /tmp/JhatpatSplashRes/; fi
+          if [ -d android/app/src/main/kotlin ]; then cp -r android/app/src/main/kotlin/* /tmp/JhatpatKotlin/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
-          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21 android/app/src/main/res/xml
           if [ -d /tmp/JhatpatSplashRes/drawable ]; then cp -rf /tmp/JhatpatSplashRes/drawable/* android/app/src/main/res/drawable/; fi
           if [ -d /tmp/JhatpatSplashRes/drawable-v21 ]; then cp -rf /tmp/JhatpatSplashRes/drawable-v21/* android/app/src/main/res/drawable-v21/; fi
+          if [ -d /tmp/JhatpatSplashRes/xml ]; then cp -rf /tmp/JhatpatSplashRes/xml/* android/app/src/main/res/xml/; fi
+          if [ -d /tmp/JhatpatKotlin ]; then
+            rm -rf android/app/src/main/java/com/jhatpatcompare/jhatpat_compare/MainActivity.java 2>/dev/null || true
+            mkdir -p android/app/src/main/kotlin
+            cp -rf /tmp/JhatpatKotlin/* android/app/src/main/kotlin/
+          fi
 
           # Prepare a proper RSA 2048-bit release signing keystore (never ship debug-signed APKs)
           STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
@@ -167,12 +186,12 @@ jobs:
                   if re.search(r'dependencies\s*\{', txt):
                       txt = re.sub(
                           r'(dependencies\s*\{)',
-                          '\\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                          '\\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n    implementation("androidx.core:core-ktx:1.13.1")',
                           txt,
                           count=1,
                       )
                   else:
-                      txt += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+                      txt += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n    implementation("androidx.core:core-ktx:1.13.1")\n}\n'
               open(kts_app, "w", encoding="utf-8").write(txt)
 
           elif os.path.exists(groovy_app):
@@ -241,12 +260,12 @@ jobs:
                   if re.search(r'dependencies\s*\{', txt):
                       txt = re.sub(
                           r'(dependencies\s*\{)',
-                          '\\1\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"',
+                          '\\1\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"',
                           txt,
                           count=1,
                       )
                   else:
-                      txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n'
+                      txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"\n}\n'
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
           # Disable lintVital tasks across all plugin subprojects
@@ -308,18 +327,33 @@ jobs:
         working-directory: ./flutter_app
         env:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
+          INPUT_VERSION: ${{ github.event.inputs.app_version }}
+          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
           VAR_URL: ${{ vars.RAILWAY_API_URL }}
           SECRET_URL: ${{ secrets.RAILWAY_API_URL }}
         run: |
           TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
 
-          echo "1/2 Building 64-bit arm64-v8a CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
-          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=client
+          BASE_VER="$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:\s*([0-9]+\.[0-9]+).*/\1/')"
+          BASE_VER="${BASE_VER:-2.0}"
+          AUTO_VERSION="${INPUT_VERSION:-${BASE_VER}.${GITHUB_RUN_NUMBER}}"
+          AUTO_BUILD_NUM="${GITHUB_RUN_NUMBER}"
+
+          echo "AUTO_VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
+          echo "TARGET_URL=${TARGET_URL}" >> "$GITHUB_ENV"
+
+          echo "1/2 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --target-platform android-arm64 \
+            --build-name="${AUTO_VERSION}" \
+            --build-number="${AUTO_BUILD_NUM}" \
+            --dart-define=API_BASE_URL="${TARGET_URL}" \
+            --dart-define=APP_VERSION="${AUTO_VERSION}" \
+            --dart-define=APP_MODE=client
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-          echo "2/2 Building 64-bit arm64-v8a SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          echo "2/2 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
           python3 - <<'PY'
           import os, re
           manifest = "android/app/src/main/AndroidManifest.xml"
@@ -328,13 +362,34 @@ jobs:
               m_txt = re.sub(r'android:label="[^"]*"', 'android:label="Jhatpat Admin"', m_txt, count=1)
               open(manifest, "w", encoding="utf-8").write(m_txt)
 
-          for g_file in ("android/app/build.gradle.kts", "android/app/build.gradle"):
-              if os.path.exists(g_file):
-                  g_txt = open(g_file, encoding="utf-8").read()
-                  g_txt = g_txt.replace("com.jhatpatcompare.jhatpat_compare", "com.jhatpatcompare.admin")
-                  open(g_file, "w", encoding="utf-8").write(g_txt)
+          # Only change applicationId (keep namespace intact so MainActivity.kt resolves cleanly)
+          kts_app = "android/app/build.gradle.kts"
+          groovy_app = "android/app/build.gradle"
+          if os.path.exists(kts_app):
+              g_txt = open(kts_app, encoding="utf-8").read()
+              g_txt = re.sub(
+                  r'(applicationId\s*=\s*)"[^"]+"',
+                  r'\1"com.jhatpatcompare.admin"',
+                  g_txt,
+                  count=1,
+              )
+              open(kts_app, "w", encoding="utf-8").write(g_txt)
+          elif os.path.exists(groovy_app):
+              g_txt = open(groovy_app, encoding="utf-8").read()
+              g_txt = re.sub(
+                  r'(applicationId\s+)(["\'])[^"\']+\2',
+                  r'\1"com.jhatpatcompare.admin"',
+                  g_txt,
+                  count=1,
+              )
+              open(groovy_app, "w", encoding="utf-8").write(g_txt)
           PY
-          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=admin
+          flutter build apk --release --target-platform android-arm64 \
+            --build-name="${AUTO_VERSION}" \
+            --build-number="${AUTO_BUILD_NUM}" \
+            --dart-define=API_BASE_URL="${TARGET_URL}" \
+            --dart-define=APP_VERSION="${AUTO_VERSION}" \
+            --dart-define=APP_MODE=admin
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
 
       - name: Upload 1. Client App 64-bit APK (JhatpatCompare-Client-arm64-APK)
@@ -350,4 +405,21 @@ jobs:
           name: JhatpatAdmin-Panel-arm64-APK
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
           retention-days: 30
+
+      - name: Publish GitHub Release & Trigger Auto-Update Notification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          TAG="v${AUTO_VERSION}"
+          COMMIT_MSG="$(git log -1 --pretty=%s | head -c 220)"
+          NOTES="${INPUT_NOTES:-JhatpatCompare ${TAG} — ${COMMIT_MSG}. Tap Update Now to install the latest release.}"
+          gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
+          gh release create "${TAG}" \
+            flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk \
+            flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk \
+            --title "JhatpatCompare ${TAG}" \
+            --notes "${NOTES}" \
+            --latest
+          curl -sS -X POST "${TARGET_URL}/api/app/version/sync" || true
 
