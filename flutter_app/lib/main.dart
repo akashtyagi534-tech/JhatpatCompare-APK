@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -49,6 +50,11 @@ const String kCurrentAppVersion = String.fromEnvironment(
 const String kAppMode = String.fromEnvironment(
   'APP_MODE',
   defaultValue: 'client',
+);
+
+const bool kPlayStoreBuild = bool.fromEnvironment(
+  'PLAY_STORE_BUILD',
+  defaultValue: false,
 );
 
 const String kDefaultPlayStoreUrl =
@@ -113,11 +119,13 @@ class AdMobStatusLogger {
       await MobileAds.instance
           .initialize()
           .timeout(const Duration(seconds: 4));
-      await MobileAds.instance.updateRequestConfiguration(
-        RequestConfiguration(
-          testDeviceIds: const <String>['EMULATOR', 'TEST_DEVICE_ID'],
-        ),
-      );
+      if (kDebugMode) {
+        await MobileAds.instance.updateRequestConfiguration(
+          RequestConfiguration(
+            testDeviceIds: const <String>['EMULATOR'],
+          ),
+        );
+      }
       _sdkInitialized = true;
       log('Google MobileAds SDK initialized & testDeviceIds registered.');
     } catch (e) {
@@ -1280,18 +1288,22 @@ class JhatpatOtaUpdater {
       }
     } catch (_) {}
 
-    // 2) Direct APK In-App Download & Native Android Package Installer
+    // 2) Direct APK In-App Download & Native Android Package Installer (sideloaded APKs only)
     final targetApkUrl = apkUrl.trim().isNotEmpty
         ? apkUrl.trim()
         : (kAppMode == 'admin' ? kDefaultAdminApkUrl : kDefaultClientApkUrl);
     if (!context.mounted) return;
-    if (Platform.isAndroid && (targetApkUrl.startsWith('http://') || targetApkUrl.startsWith('https://'))) {
+    if (!kPlayStoreBuild &&
+        Platform.isAndroid &&
+        (targetApkUrl.startsWith('http://') || targetApkUrl.startsWith('https://'))) {
       final ok = await _downloadAndInstallApk(context, targetApkUrl, latestVersion);
       if (ok) return;
     }
 
-    // 3) External browser fallback
-    final fallbackUrl = targetApkUrl.startsWith('http') ? targetApkUrl : playStoreUrl;
+    // 3) External browser fallback (Play Store listing for Store builds, direct APK otherwise)
+    final fallbackUrl = (!kPlayStoreBuild && targetApkUrl.startsWith('http'))
+        ? targetApkUrl
+        : playStoreUrl;
     final uri = Uri.tryParse(fallbackUrl);
     if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -1975,13 +1987,13 @@ class _SplashLightningPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final glowPaint = Paint()
-      ..color = const Color(0xFFBEF264).withOpacity(0.07)
+      ..color = const Color(0xFFBEF264).withValues(alpha: 0.07)
       ..style = PaintingStyle.fill;
 
     canvas.drawCircle(Offset(size.width * 0.5, size.height * 0.42), size.width * 0.42, glowPaint);
 
     final boltPaint = Paint()
-      ..color = const Color(0xFFD9F99D).withOpacity(0.09)
+      ..color = const Color(0xFFD9F99D).withValues(alpha: 0.09)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.2
       ..strokeJoin = StrokeJoin.round;
@@ -4938,7 +4950,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                       crossAxisCount: 2,
                       mainAxisSpacing: 10,
                       crossAxisSpacing: 10,
-                      mainAxisExtent: 238,
+                      mainAxisExtent: 254,
                     ),
                     itemCount: min(6, _trendingItems.length),
                     itemBuilder: (_, idx) {
@@ -5067,7 +5079,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                   ),
                   const SizedBox(height: 10),
                   SizedBox(
-                    height: 218,
+                    height: 238,
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
                       itemCount: min(10, _verifiedLootDeals.length),
@@ -5939,6 +5951,42 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     await _refreshWallet();
   }
 
+  Future<void> _deleteAccountAndData() async {
+    try {
+      await http
+          .post(
+            Uri.parse('$kBaseUrl/api/auth/delete-account'),
+            headers: {
+              'Content-Type': 'application/json',
+              if (_authToken != null && _authToken!.isNotEmpty)
+                'Authorization': 'Bearer $_authToken',
+            },
+            body: jsonEncode({'device_id': _deviceId}),
+          )
+          .timeout(const Duration(seconds: 12));
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('jhatpat_auth_token');
+    await prefs.remove('jhatpat_wishlist');
+    await prefs.remove('jhatpat_last_seen_notif_id');
+    await prefs.remove('jhatpat_preferred_store');
+    if (mounted) {
+      setState(() {
+        _authToken = null;
+        _authUser = null;
+        _wishlist = [];
+        _preferredStore = 'Auto';
+        _walletData = {};
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your account and associated data have been permanently deleted.'),
+        ),
+      );
+    }
+    await _refreshWallet();
+  }
+
   void _openAdminScreen() {
     Navigator.of(context).push(
       MaterialPageRoute(
@@ -6770,6 +6818,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                     _checkForAppUpdates(userInitiated: true);
                   },
                 ),
+                ListTile(
+                  leading: const Icon(Icons.privacy_tip_outlined, color: kNavyPrimary),
+                  title: Text(_isHindi ? 'प्राइवेसी पॉलिसी और नियम' : 'Privacy Policy & Terms', style: const TextStyle(fontWeight: FontWeight.w800)),
+                  onTap: () {
+                    Navigator.of(context).pop();
+                    final uri = Uri.tryParse('$kBaseUrl/privacy');
+                    if (uri != null) {
+                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                    }
+                  },
+                ),
                 if (kAppMode == 'admin') ...[
                   const Divider(),
                   ListTile(
@@ -6982,6 +7041,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onOpenPincodePicker: _openPincodePickerSheet,
         onOpenWishlist: _openWishlistSheet,
         unreadDealsCount: _unreadDealsCount,
+        onDeleteAccount: _deleteAccountAndData,
       ),
     ];
 
@@ -10993,13 +11053,13 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                widget.isHindi ? 'स्पेशल डील्स अनलॉक करें' : 'Unlock Special Deals',
+                                widget.isHindi ? 'फ्री प्राइस अलर्ट्स व सेविंग्स' : 'Free Price Alerts & Sync',
                                 style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w900),
                               ),
                               Text(
                                 widget.isHindi
-                                    ? 'एक्सक्लूसिव वाउचर, अलर्ट्स व अतिरिक्त बचत पाएं'
-                                    : 'Get exclusive vouchers, early access & extra savings.',
+                                    ? 'लाइव प्राइस ड्रॉप अलर्ट्स और क्लाउड वॉलेट अनलॉक करें'
+                                    : 'Get instant verified deal alerts, price drops & cashback.',
                                 maxLines: 2,
                                 style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 10.5, height: 1.3),
                               ),
@@ -11017,7 +11077,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                           ),
                           child: const Text(
-                            'Upgrade\nto Pro →',
+                            'Member\nPerks →',
                             textAlign: TextAlign.center,
                             style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w900, height: 1.15),
                           ),
@@ -11058,6 +11118,7 @@ class ReferralWalletTab extends StatefulWidget {
   final VoidCallback? onOpenPincodePicker;
   final VoidCallback? onOpenWishlist;
   final int unreadDealsCount;
+  final Future<void> Function()? onDeleteAccount;
 
   const ReferralWalletTab({
     super.key,
@@ -11083,6 +11144,7 @@ class ReferralWalletTab extends StatefulWidget {
     this.onOpenPincodePicker,
     this.onOpenWishlist,
     this.unreadDealsCount = 0,
+    this.onDeleteAccount,
   });
 
   @override
@@ -11100,6 +11162,90 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
     _upiCtrl.dispose();
     _friendCodeCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _openUpiPayoutSheet(double balance, double minLimit, bool canWithdraw) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.of(ctx).viewInsets.bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'UPI Payout Settings',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: kNavyPrimary),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Wallet Balance: ₹${balance.toStringAsFixed(2)} · Minimum withdrawal: ₹${minLimit.toStringAsFixed(0)}',
+              style: const TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _upiCtrl,
+              enabled: canWithdraw,
+              decoration: InputDecoration(
+                labelText: 'UPI ID (e.g. yourname@okaxis)',
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: canWithdraw && !_withdrawing
+                  ? () async {
+                      Navigator.of(ctx).pop();
+                      await _submitWithdraw();
+                    }
+                  : null,
+              style: FilledButton.styleFrom(backgroundColor: kEmeraldSave),
+              child: Text(
+                canWithdraw
+                    ? 'Request UPI Withdrawal Now'
+                    : 'Earn ₹${(minLimit - balance).clamp(0, minLimit).toStringAsFixed(0)} more to unlock UPI withdrawal',
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmDeleteAccount() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Account & All Data?'),
+        content: const Text(
+          'This will permanently delete your JhatpatCompare account, cloud wallet, wishlist, price alerts, and push notification token. This action cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+            child: const Text('Delete Permanently'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && widget.onDeleteAccount != null) {
+      await widget.onDeleteAccount!();
+    }
   }
 
   Future<void> _submitWithdraw() async {
@@ -11294,13 +11440,13 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'JhatpatCompare Pro',
+                          'Cloud Sync & Free Alerts',
                           style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w900),
                         ),
                         Text(
                           widget.isHindi
-                              ? 'एक्सक्लूसिव डील्स, अलर्ट्स व बचत पाएं'
-                              : 'Get exclusive deals, price alerts & more',
+                              ? 'क्लाउड वॉलेट, प्राइस अलर्ट्स व बचत पाएं'
+                              : 'Sync wallet, deals & price alerts free across devices',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 10.5),
@@ -11319,7 +11465,7 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                     ),
                     child: Text(
-                      widget.authUser == null ? 'Upgrade' : 'Pro Active',
+                      widget.authUser == null ? 'Sync Free' : 'Share & Earn',
                       style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900),
                     ),
                   ),
@@ -11452,11 +11598,7 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                     leading: const Icon(Icons.credit_card_outlined, color: kNavyPrimary),
                     title: Text(widget.isHindi ? 'पेमेंट व UPI सेटिंग्स' : 'Payment Methods (UPI)', style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
                     trailing: const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8)),
-                    onTap: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Scroll down to Withdraw Wallet Rewards to any UPI ID.')),
-                      );
-                    },
+                    onTap: () => _openUpiPayoutSheet(balance, minLimit, canWithdraw),
                   ),
                   const Divider(height: 1),
                   ListTile(
@@ -11834,6 +11976,45 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                       widget.availableUpdateVersion != null ? 'Update Now' : 'Check Update',
                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                     ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFFECACA)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.delete_forever_outlined, color: Color(0xFFDC2626)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.isHindi ? 'अकाउंट और डेटा हटाएं' : 'Delete Account & Data',
+                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: Color(0xFF991B1B)),
+                        ),
+                        const Text(
+                          'Permanently remove profile, alerts, wallet & FCM token',
+                          style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  OutlinedButton(
+                    onPressed: widget.onDeleteAccount == null ? null : _confirmDeleteAccount,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFDC2626),
+                      side: const BorderSide(color: Color(0xFFFCA5A5)),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    ),
+                    child: const Text('Delete', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
                   ),
                 ],
               ),

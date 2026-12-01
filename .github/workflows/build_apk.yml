@@ -485,7 +485,25 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-          echo "2/2 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          echo "2/3 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} GOOGLE PLAY STORE BUNDLE (JhatpatCompare-PlayStore-arm64.aab) without REQUEST_INSTALL_PACKAGES"
+          cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatClientManifestBackup.xml
+          python3 - <<'PY'
+          m_path = "android/app/src/main/AndroidManifest.xml"
+          txt = open(m_path, encoding="utf-8").read()
+          txt = txt.replace('    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n', '')
+          open(m_path, "w", encoding="utf-8").write(txt)
+          PY
+          flutter build appbundle --release --target-platform android-arm64 \
+            --build-name="${AUTO_VERSION}" \
+            --build-number="${AUTO_BUILD_NUM}" \
+            --dart-define=API_BASE_URL="${TARGET_URL}" \
+            --dart-define=APP_VERSION="${AUTO_VERSION}" \
+            --dart-define=APP_MODE=client \
+            --dart-define=PLAY_STORE_BUILD=true
+          cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab
+          cp /tmp/JhatpatClientManifestBackup.xml android/app/src/main/AndroidManifest.xml
+
+          echo "3/3 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
           python3 - <<'PY'
           import os, re
           manifest = "android/app/src/main/AndroidManifest.xml"
@@ -546,6 +564,13 @@ jobs:
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
           retention-days: 30
 
+      - name: Upload 3. Play Store Ready App Bundle (JhatpatCompare-PlayStore-arm64-AAB)
+        uses: actions/upload-artifact@v4
+        with:
+          name: JhatpatCompare-PlayStore-arm64-AAB
+          path: flutter_app/build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab
+          retention-days: 30
+
       - name: Publish GitHub Release & Trigger Auto-Update Notification
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -558,6 +583,7 @@ jobs:
           gh release create "${TAG}" \
             flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk \
             flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk \
+            flutter_app/build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab \
             --title "JhatpatCompare ${TAG}" \
             --notes "${NOTES}" \
             --latest

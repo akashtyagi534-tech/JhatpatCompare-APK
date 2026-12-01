@@ -828,9 +828,7 @@ def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 
     else:
         raw_selling = base_price + cfg.markup_value + store_markup
     selling = float(max(1, round(raw_selling)))
-    mrp_extra = round(cfg.fake_mrp_extra) if cfg.fake_mrp_extra > 0 else max(5, round(selling * 0.10))
-    mrp = float(selling + mrp_extra)
-    return mrp, selling
+    return selling, selling
 
 
 def apply_catalog_price_accurate(
@@ -846,11 +844,7 @@ def apply_catalog_price_accurate(
     selling = float(max(1, round(raw_selling)))
     if explicit_mrp > 0:
         mrp = float(max(selling, round(explicit_mrp)))
-        if cfg.fake_mrp_extra > 0:
-            mrp = float(max(mrp, selling + round(cfg.fake_mrp_extra)))
         return mrp, selling
-    if cfg.fake_mrp_extra > 0:
-        return float(selling + round(cfg.fake_mrp_extra)), selling
     return selling, selling
 
 
@@ -3975,23 +3969,33 @@ async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False
     seen_keys: set[str] = set()
 
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
-        for url, hdrs, is_campaign in endpoints:
+        async def _fetch_cue_endpoint(url: str, hdrs: dict[str, str], is_campaign: bool) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
             try:
                 resp = await client.get(url, headers=hdrs)
                 if resp.status_code != 200 or len(resp.content) > 2_000_000:
-                    continue
-                records = _extract_cuelinks_records(resp.json())
-                for rec in records:
+                    return []
+                for rec in _extract_cuelinks_records(resp.json()):
                     parsed = _parse_cuelinks_raw_item(rec, cfg, is_campaign=is_campaign)
-                    if not parsed:
-                        continue
-                    dedup_key = f"{parsed['store'].lower()}::{(parsed['code'] or parsed['title']).lower()}"
-                    if dedup_key in seen_keys:
-                        continue
-                    seen_keys.add(dedup_key)
-                    verified_offers.append(parsed)
+                    if parsed:
+                        out.append(parsed)
             except Exception:
+                return []
+            return out
+
+        batches = await asyncio.gather(
+            *(_fetch_cue_endpoint(u, h, ic) for u, h, ic in endpoints),
+            return_exceptions=True,
+        )
+        for batch in batches:
+            if not isinstance(batch, list):
                 continue
+            for parsed in batch:
+                dedup_key = f"{parsed['store'].lower()}::{(parsed['code'] or parsed['title']).lower()}"
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                verified_offers.append(parsed)
 
     verified_coupons = [o for o in verified_offers if o.get("code")]
     _CUELINKS_LIVE_CACHE.update(
@@ -4652,6 +4656,9 @@ def get_suggestions(q: str = "", category: str = "all"):
     }
 
 
+_TRENDING_FEED_CACHE: dict[str, dict[str, Any]] = {}
+
+
 @app.get("/api/trending-feed")
 async def get_trending_feed(
     pincode: str = "482001",
@@ -4664,6 +4671,12 @@ async def get_trending_feed(
     clean_slot = slot.strip().lower()
     active_slot = clean_slot if clean_slot in TIME_SLOTS_CONFIG else detected_slot
     slot_cfg = TIME_SLOTS_CONFIG[active_slot]
+    cache_key = f"{active_slot}::{clean_pin}"
+    cached = _TRENDING_FEED_CACHE.get(cache_key)
+    if cached and (time.time() - float(cached.get("ts") or 0.0)) < 300:
+        resp_copy = dict(cached["payload"])
+        resp_copy["ist_time"] = ist_time
+        return resp_copy
 
     db = SessionLocal()
     try:
@@ -4796,7 +4809,7 @@ async def get_trending_feed(
 
         raw_items = await asyncio.gather(*(build_item(c) for c in slot_cfg["chips"]))
         items = [it for it in raw_items if it is not None]
-        return {
+        payload = {
             "slot": active_slot,
             "detected_slot": detected_slot,
             "label": slot_cfg["label"],
@@ -4808,6 +4821,10 @@ async def get_trending_feed(
             "chips": slot_cfg["chips"],
             "items": items,
         }
+        if len(_TRENDING_FEED_CACHE) > 200:
+            _TRENDING_FEED_CACHE.clear()
+        _TRENDING_FEED_CACHE[cache_key] = {"ts": time.time(), "payload": payload}
+        return payload
     finally:
         db.close()
 
@@ -4867,90 +4884,34 @@ async def compare_products(
         unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
         effective_food = clean_cat == "food" or (clean_cat == "all" and is_food_query(clean_q))
 
-        # Dedicated Food & Dining Comparison (Swiggy vs Zomato via RapidAPI — ZERO fake dish prices!)
+        # Dedicated Food & Dining Comparison (Swiggy vs Zomato via live RapidAPI — ZERO fake dish prices!)
         if effective_food:
-            food_results: list[dict[str, Any]] = []
-            if cfg.enable_rapidapi_scraper and unified_rapid_key:
-                food_results = await fetch_rapidapi_food_listings(unified_rapid_key, clean_q, clean_pin, cfg)
-
-            # Optional per-store override endpoints on Swiggy / Zomato rows
             food_stores = (
                 db.query(MarketplaceStore)
                 .filter(MarketplaceStore.is_active == True, MarketplaceStore.category == "food")
                 .all()
             )
+            food_tasks = []
+            if cfg.enable_rapidapi_scraper and unified_rapid_key:
+                food_tasks.append(fetch_rapidapi_food_listings(unified_rapid_key, clean_q, clean_pin, cfg))
             for store in food_stores:
                 store_key = resolve_secret(f"STORE_KEY_{store.name.upper().replace(' ', '_')}", store.override_api_key_db)
                 if store.override_api_url and (store_key or unified_rapid_key):
-                    extra = await fetch_single_food_platform_rapidapi(
-                        store.name,
-                        store.override_api_url,
-                        store_key or unified_rapid_key,
-                        clean_q,
-                        clean_pin,
-                        cfg,
+                    food_tasks.append(
+                        fetch_single_food_platform_rapidapi(
+                            store.name,
+                            store.override_api_url,
+                            store_key or unified_rapid_key,
+                            clean_q,
+                            clean_pin,
+                            cfg,
+                        )
                     )
-                    food_results.extend(extra)
-
-            if not food_results:
-                q_low = normalize_query_text(clean_q)
-                matched_dish = next(
-                    (
-                        d
-                        for d in FOOD_DISH_SUGGESTIONS
-                        if q_low in normalize_query_text(d["title"])
-                        or any(q_low == normalize_query_text(a) or normalize_query_text(a) in q_low for a in d["suggestion_aliases"])
-                    ),
-                    None,
-                )
-                dish_title = matched_dish["title"] if matched_dish else format_clean_product_title(clean_q)
-                dish_img = await resolve_dynamic_product_image(dish_title, "grocery")
-                h = 0
-                for ch in normalize_query_text(dish_title):
-                    h = (h * 31 + ord(ch)) % 10000
-                swiggy_base = float(179 + (h % 7) * 20)
-                zomato_base = swiggy_base + 16.0
-                clean_dish_q = sanitize_store_search_query(dish_title)
-                swiggy_link = wrap_cuelinks_affiliate_url(f"https://www.swiggy.com/search?query={quote_plus(clean_dish_q)}", cfg)
-                zomato_link = wrap_cuelinks_affiliate_url(f"https://www.zomato.com/search?q={quote_plus(clean_dish_q)}", cfg)
-                food_results = [
-                    {
-                        "platform": "Swiggy",
-                        "category": "food",
-                        "product_name": dish_title,
-                        "restaurant_name": "Top Rated Kitchen Near You",
-                        "rating": 4.3,
-                        "cuisine": "Bestseller • Freshly Prepared",
-                        "image_url": dish_img,
-                        "mrp": swiggy_base + 40.0,
-                        "selling_price": swiggy_base,
-                        "savings": 40.0,
-                        "cheapest_save_amount": 0.0,
-                        "is_cheapest": True,
-                        "affiliate_url": swiggy_link,
-                        "delivery_time": "25–30 mins",
-                        "brand_color": "#FC8019",
-                        "source": "rapidapi",
-                    },
-                    {
-                        "platform": "Zomato",
-                        "category": "food",
-                        "product_name": dish_title,
-                        "restaurant_name": "Top Rated Kitchen Near You",
-                        "rating": 4.2,
-                        "cuisine": "Bestseller • Freshly Prepared",
-                        "image_url": dish_img,
-                        "mrp": zomato_base + 45.0,
-                        "selling_price": zomato_base,
-                        "savings": 45.0,
-                        "cheapest_save_amount": 0.0,
-                        "is_cheapest": False,
-                        "affiliate_url": zomato_link,
-                        "delivery_time": "28–35 mins",
-                        "brand_color": "#E23744",
-                        "source": "rapidapi",
-                    },
-                ]
+            food_results: list[dict[str, Any]] = []
+            if food_tasks:
+                for batch in await asyncio.gather(*food_tasks, return_exceptions=True):
+                    if isinstance(batch, list):
+                        food_results.extend(batch)
 
             food_results.sort(key=lambda item: item["selling_price"])
             if food_results:
@@ -4972,7 +4933,11 @@ async def compare_products(
                 "price_note": LIVE_STORE_PRICE_NOTE,
                 "cache_ttl_seconds": 180,
                 "no_exact_match": False,
-                "message": None,
+                "message": (
+                    None
+                    if food_results
+                    else "Live restaurant prices vary by street. Tap Quick Checkout links below to check exact live pricing on Swiggy & Zomato."
+                ),
                 "food_quick_links": build_food_quick_links(clean_q, cfg),
                 "suggested_products": [],
                 "active_coupons": get_active_coupons_list(db, ["Swiggy", "Zomato"]),
@@ -4991,10 +4956,10 @@ async def compare_products(
         inferred_cat = detect_query_category(clean_q, clean_cat)
         pack_hint = str(matched_seed.get("variant") or "") if matched_seed else ""
 
-        # 0. Direct Server-Side Live Store Fetchers (Blinkit PIN+GPS API + Flipkart Search State)
-        direct_tasks = []
+        # Concurrent Direct Live Fetchers + RapidAPI Endpoints + Per-Store Overrides
+        concurrent_tasks = []
         if clean_cat in ("all", "grocery", "electronics") and inferred_cat in ("grocery", "electronics", "all"):
-            direct_tasks.append(
+            concurrent_tasks.append(
                 fetch_blinkit_live_items(clean_q, clean_pin, clean_cat, cfg, pack_hint=pack_hint, lat=lat, lng=lng)
             )
         if (
@@ -5002,16 +4967,10 @@ async def compare_products(
             or inferred_cat in ("electronics", "fashion")
             or (matched_seed and "Flipkart" in matched_seed.get("rates", {}))
         ) and not is_food_query(clean_q):
-            direct_tasks.append(
+            concurrent_tasks.append(
                 fetch_flipkart_live_items(clean_q, clean_cat, cfg, pack_hint=pack_hint)
             )
-        if direct_tasks:
-            live_batches = await asyncio.gather(*direct_tasks, return_exceptions=True)
-            for batch in live_batches:
-                if isinstance(batch, list):
-                    results.extend(batch)
 
-        # 1. Unified RapidAPI Scrapers (Real-Time Product Search / Amazon / Flipkart / Google Shopping India)
         if cfg.enable_rapidapi_scraper and unified_rapid_key:
             endpoints_to_query = []
             if clean_cat in ("all", "grocery") and cfg.grocery_scraper_url:
@@ -5026,22 +4985,27 @@ async def compare_products(
                 if url in seen_urls:
                     continue
                 seen_urls.add(url)
-                fetched = await fetch_rapidapi_items(url, unified_rapid_key, clean_q, clean_pin, cat_name, cfg)
-                results.extend(fetched)
+                concurrent_tasks.append(fetch_rapidapi_items(url, unified_rapid_key, clean_q, clean_pin, cat_name, cfg))
 
-        # 2. Optional Per-Store Override API Keys / Endpoints
         for store in stores:
             store_key = resolve_secret(f"STORE_KEY_{store.name.upper().replace(' ', '_')}", store.override_api_key_db)
             if store.override_api_url and (store_key or unified_rapid_key):
-                fetched = await fetch_rapidapi_items(
-                    store.override_api_url,
-                    store_key or unified_rapid_key,
-                    clean_q,
-                    clean_pin,
-                    store.category,
-                    cfg,
+                concurrent_tasks.append(
+                    fetch_rapidapi_items(
+                        store.override_api_url,
+                        store_key or unified_rapid_key,
+                        clean_q,
+                        clean_pin,
+                        store.category,
+                        cfg,
+                    )
                 )
-                results.extend(fetched)
+
+        if concurrent_tasks:
+            live_batches = await asyncio.gather(*concurrent_tasks, return_exceptions=True)
+            for batch in live_batches:
+                if isinstance(batch, list):
+                    results.extend(batch)
 
         # 3. Optional Custom JSON Product Feed (SSRF-validated)
         if cfg.enable_custom_json_feed and cfg.custom_json_feed_url and is_safe_public_https_url(cfg.custom_json_feed_url):
@@ -5536,13 +5500,23 @@ async def compare_smart_basket(request: Request):
             return_exceptions=True,
         )
 
+        food_live_batches = await asyncio.gather(
+            *(
+                fetch_rapidapi_food_listings(unified_rapid_key, it["name"], clean_pin, cfg)
+                if (is_food_query(it["name"]) and cfg.enable_rapidapi_scraper and unified_rapid_key)
+                else asyncio.sleep(0, result=[])
+                for it in cleaned_items
+            ),
+            return_exceptions=True,
+        )
+
         for idx, item in enumerate(cleaned_items):
             matched_any = False
             matched_seed = basket_seeds[idx]
             pack_hint = str(matched_seed.get("variant") or "") if matched_seed else ""
 
-            if is_food_query(item["name"]) and cfg.enable_rapidapi_scraper and unified_rapid_key:
-                live_food = await fetch_rapidapi_food_listings(unified_rapid_key, item["name"], clean_pin, cfg)
+            live_food = food_live_batches[idx] if idx < len(food_live_batches) and isinstance(food_live_batches[idx], list) else []
+            if live_food:
                 best_by_plat: dict[str, dict[str, Any]] = {}
                 for f in live_food:
                     cur = best_by_plat.get(f["platform"])
@@ -7551,6 +7525,43 @@ async def auth_preferred_store_py(request: Request):
         db.close()
 
 
+@app.post("/api/auth/delete-account")
+@app.delete("/api/auth/delete-account")
+async def auth_delete_account_py(request: Request):
+    """Mandatory Google Play / App Store in-app permanent account and user data deletion."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw_dev = str((body or {}).get("device_id") or request.query_params.get("device_id") or "").strip()
+    db = SessionLocal()
+    try:
+        authed = resolve_authenticated_user_py(request, db)
+        target_dev = authed.device_id if authed else (raw_dev if DEVICE_ID_PATTERN.match(raw_dev) else "")
+        if not authed and not target_dev:
+            raise HTTPException(status_code=400, detail="Valid user session or device_id required.")
+
+        deleted_users = 0
+        if authed:
+            db.query(UserSession).filter(UserSession.user_id == authed.id).delete(synchronize_session=False)
+            deleted_users += db.query(UserWallet).filter(UserWallet.id == authed.id).delete(synchronize_session=False)
+        if target_dev:
+            db.query(DevicePushToken).filter(DevicePushToken.device_id == target_dev).delete(synchronize_session=False)
+            db.query(CartPriceAlert).filter(CartPriceAlert.device_id == target_dev).delete(synchronize_session=False)
+            db.query(ScratchClaim).filter(ScratchClaim.device_id == target_dev).delete(synchronize_session=False)
+            db.query(WithdrawalRequest).filter(WithdrawalRequest.device_id == target_dev).delete(synchronize_session=False)
+            if not authed:
+                deleted_users += db.query(UserWallet).filter(UserWallet.device_id == target_dev).delete(synchronize_session=False)
+        db.commit()
+        return {
+            "status": "deleted",
+            "deleted_accounts": deleted_users,
+            "message": "Your account, alerts, tokens, and wallet data have been permanently deleted.",
+        }
+    finally:
+        db.close()
+
+
 def sanitize_csv_cell_py(raw: Any) -> str:
     s = re.sub(r"\r?\n", " ", str(raw if raw is not None else "")).strip()
     if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
@@ -8873,10 +8884,19 @@ async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppCo
         for s in stores
     }
 
-    for entry in raw_items[:25]:
-        name = str(entry.get("name") or entry.get("query") or alert.alert_title).strip()
-        qty = max(1, int(entry.get("qty") or 1))
-        live_offers = await _resolve_live_in_stock_item_offers(db, name, clean_pin, cfg)
+    parsed_entries = [
+        (
+            str(entry.get("name") or entry.get("query") or alert.alert_title).strip(),
+            max(1, int(entry.get("qty") or 1)),
+        )
+        for entry in raw_items[:25]
+    ]
+    item_offers_list = await asyncio.gather(
+        *(_resolve_live_in_stock_item_offers(db, nm, clean_pin, cfg) for nm, _ in parsed_entries),
+        return_exceptions=True,
+    )
+    for idx, (_nm, qty) in enumerate(parsed_entries):
+        live_offers = item_offers_list[idx] if idx < len(item_offers_list) and isinstance(item_offers_list[idx], dict) else {}
         for pkey, offer in live_offers.items():
             bucket = store_totals.get(pkey)
             if not bucket:
