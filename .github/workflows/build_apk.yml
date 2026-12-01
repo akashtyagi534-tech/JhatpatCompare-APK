@@ -278,20 +278,74 @@ jobs:
                       txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"\n}\n'
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
-          # Disable lintVital tasks across all plugin subprojects & wire Google Services (Firebase FCM) for Client APK
+          # Disable lintVital tasks, inject rate-limit-free Google Cloud Maven mirrors & wire Google Services (Firebase FCM)
           kts_root = "android/build.gradle.kts"
           groovy_root = "android/build.gradle"
           if os.path.exists(kts_root):
-              with open(kts_root, "a", encoding="utf-8") as f:
-                  f.write('\nallprojects {\n    tasks.configureEach {\n        if (name.contains("lintVital", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n')
+              r_txt = open(kts_root, encoding="utf-8").read()
+              if "maven-central.storage-download.googleapis.com" not in r_txt:
+                  r_txt = re.sub(
+                      r'(allprojects\s*\{\s*repositories\s*\{)',
+                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
+                      r_txt,
+                      count=1,
+                  )
+              r_txt += '\nallprojects {\n    tasks.configureEach {\n        if (name.contains("lintVital", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n'
+              open(kts_root, "w", encoding="utf-8").write(r_txt)
           elif os.path.exists(groovy_root):
-              with open(groovy_root, "a", encoding="utf-8") as f:
-                  f.write('\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n')
+              r_txt = open(groovy_root, encoding="utf-8").read()
+              if "maven-central.storage-download.googleapis.com" not in r_txt:
+                  r_txt = re.sub(
+                      r'(allprojects\s*\{\s*repositories\s*\{)',
+                      '\\1\n        maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        google()',
+                      r_txt,
+                      count=1,
+                  )
+              r_txt += '\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n'
+              open(groovy_root, "w", encoding="utf-8").write(r_txt)
 
-          # Register Google Services Gradle plugin if google-services.json exists for Client APK
+          # Configure fast mirror & register Google Services Gradle plugin if google-services.json exists for Client APK
+          settings_kts = "android/settings.gradle.kts"
+          settings_groovy = "android/settings.gradle"
+          if os.path.exists(settings_kts):
+              s_txt = open(settings_kts, encoding="utf-8").read()
+              if "maven-central.storage-download.googleapis.com" not in s_txt and re.search(r'pluginManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
+                  s_txt = re.sub(
+                      r'(pluginManagement\s*\{[^}]*repositories\s*\{)',
+                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
+                      s_txt,
+                      count=1,
+                      flags=re.S,
+                  )
+              if "com.google.gms:google-services" not in s_txt and re.search(r'pluginManagement\s*\{', s_txt):
+                  s_txt = re.sub(
+                      r'(pluginManagement\s*\{)',
+                      '\\1\n    resolutionStrategy {\n        eachPlugin {\n            if (requested.id.id == "com.google.gms.google-services") {\n                useModule("com.google.gms:google-services:4.4.2")\n            }\n        }\n    }',
+                      s_txt,
+                      count=1,
+                  )
+              if re.search(r'dependencyResolutionManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
+                  s_txt = re.sub(
+                      r'(dependencyResolutionManagement\s*\{[^}]*repositories\s*\{)',
+                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
+                      s_txt,
+                      count=1,
+                      flags=re.S,
+                  )
+              open(settings_kts, "w", encoding="utf-8").write(s_txt)
+          elif os.path.exists(settings_groovy):
+              s_txt = open(settings_groovy, encoding="utf-8").read()
+              if "maven-central.storage-download.googleapis.com" not in s_txt and re.search(r'pluginManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
+                  s_txt = re.sub(
+                      r'(pluginManagement\s*\{[^}]*repositories\s*\{)',
+                      '\\1\n        maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        google()',
+                      s_txt,
+                      count=1,
+                      flags=re.S,
+                  )
+              open(settings_groovy, "w", encoding="utf-8").write(s_txt)
+
           if os.path.exists("android/app/google-services.json"):
-              settings_kts = "android/settings.gradle.kts"
-              settings_groovy = "android/settings.gradle"
               if os.path.exists(settings_kts):
                   s_txt = open(settings_kts, encoding="utf-8").read()
                   if "com.google.gms.google-services" not in s_txt and re.search(r'plugins\s*\{', s_txt):
@@ -389,6 +443,10 @@ jobs:
                   out_path = os.path.join(res_dir, rel)
                   os.makedirs(os.path.dirname(out_path), exist_ok=True)
                   img.resize((sz, sz), Image.Resampling.LANCZOS).save(out_path, "PNG")
+              banner_path = "assets/images/splash_banner.png"
+              if os.path.exists(banner_path):
+                  b_img = Image.open(banner_path).convert("RGBA")
+                  b_img.save(banner_path, "PNG")
           except Exception:
               if shutil.which("convert"):
                   for rel, sz in targets:

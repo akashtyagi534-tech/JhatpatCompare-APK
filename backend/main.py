@@ -272,6 +272,8 @@ class PromoCoupon(Base):
     title = Column(String(160), nullable=False)
     description = Column(String(280), default="")
     min_order = Column(Integer, default=0)
+    end_date = Column(String(40), default="")
+    affiliate_url = Column(String(500), default="")
     brand_color = Column(String(20), default="#059669")
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -435,6 +437,18 @@ def ensure_schema_migrations() -> None:
         ]
         for col_name, ddl in user_migrations:
             if col_name not in user_cols:
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(ddl))
+                except Exception:
+                    pass
+        coupon_cols = {c["name"] for c in inspect(engine).get_columns("promo_coupons")}
+        coupon_migrations = [
+            ("end_date", "ALTER TABLE promo_coupons ADD COLUMN end_date VARCHAR(40) DEFAULT ''"),
+            ("affiliate_url", "ALTER TABLE promo_coupons ADD COLUMN affiliate_url VARCHAR(500) DEFAULT ''"),
+        ]
+        for col_name, ddl in coupon_migrations:
+            if col_name not in coupon_cols:
                 try:
                     with engine.begin() as conn:
                         conn.execute(text(ddl))
@@ -613,105 +627,17 @@ def init_db() -> None:
                         )
                     )
 
-        if db.query(Voucher).count() == 0:
-            db.add_all(
-                [
-                    Voucher(
-                        brand="Blinkit",
-                        title="₹100 Instant Grocery Voucher",
-                        provider="manual",
-                        actual_value=100,
-                        provider_cost=92,
-                        selling_price=94,
-                        coupon_code="BLK-9928-X82A",
-                    ),
-                    Voucher(
-                        brand="Zepto",
-                        title="₹250 Zepto Cash Gift Card",
-                        provider="manual",
-                        actual_value=250,
-                        provider_cost=232,
-                        selling_price=235,
-                        coupon_code="ZPT-7712-M10P",
-                    ),
-                    Voucher(
-                        brand="Swiggy",
-                        title="₹250 Swiggy Food & Instamart e-Gift",
-                        provider="manual",
-                        actual_value=250,
-                        provider_cost=230,
-                        selling_price=235,
-                        coupon_code="SWG-4821-F90C",
-                    ),
-                    Voucher(
-                        brand="Zomato",
-                        title="₹250 Zomato Dining & Delivery Gift Card",
-                        provider="manual",
-                        actual_value=250,
-                        provider_cost=232,
-                        selling_price=236,
-                        coupon_code="ZMT-6394-D12K",
-                    ),
-                    Voucher(
-                        brand="Amazon",
-                        title="₹500 Amazon Pay e-Gift Card",
-                        provider="woohoo",
-                        actual_value=500,
-                        provider_cost=485,
-                        selling_price=489,
-                        coupon_code="AMZ-5521-K90L",
-                    ),
-                    Voucher(
-                        brand="Myntra",
-                        title="₹500 Myntra Fashion Gift Card",
-                        provider="gyftr",
-                        actual_value=500,
-                        provider_cost=462,
-                        selling_price=468,
-                        coupon_code="MYN-8314-Q27V",
-                    ),
-                    Voucher(
-                        brand="Flipkart",
-                        title="₹250 Flipkart e-Gift Voucher",
-                        provider="xoxoday",
-                        actual_value=250,
-                        provider_cost=238,
-                        selling_price=242,
-                        coupon_code="FLK-6190-W44N",
-                    ),
-                    Voucher(
-                        brand="BigBasket",
-                        title="₹500 BigBasket Pantry Pass",
-                        provider="manual",
-                        actual_value=500,
-                        provider_cost=465,
-                        selling_price=470,
-                        coupon_code="BBK-4410-Q92R",
-                    ),
-                ]
-            )
-        else:
-            for v_brand, v_title, v_cost, v_sell, v_code in (
-                ("Swiggy", "₹250 Swiggy Food & Instamart e-Gift", 230, 235, "SWG-4821-F90C"),
-                ("Zomato", "₹250 Zomato Dining & Delivery Gift Card", 232, 236, "ZMT-6394-D12K"),
-            ):
-                if not db.query(Voucher).filter(Voucher.brand == v_brand).first():
-                    db.add(
-                        Voucher(
-                            brand=v_brand,
-                            title=v_title,
-                            provider="manual",
-                            actual_value=250,
-                            provider_cost=v_cost,
-                            selling_price=v_sell,
-                            coupon_code=v_code,
-                        )
-                    )
-
-        # Purge legacy placeholder/fake promo coupons & fake flash deal seeds so only verified live offers appear
+        # Purge ALL legacy hardcoded fake vouchers, fake promo codes (BLINKUPI50 etc.),
+        # legacy coupon scratch claims, and placeholder flash deals cleanly on startup
         try:
+            db.query(Voucher).filter(
+                Voucher.coupon_code.in_(list(LEGACY_FAKE_VOUCHER_CODES))
+            ).delete(synchronize_session=False)
             db.query(PromoCoupon).filter(
                 PromoCoupon.code.in_(list(SEEDED_FAKE_COUPON_CODES))
+            ).delete(synchronize_session=False)
+            db.query(ScratchClaim).filter(
+                ScratchClaim.coupon_code != ""
             ).delete(synchronize_session=False)
             db.query(DealNotification).filter(
                 DealNotification.title == "⚡ Flash Deal: Aashirvaad Atta 5kg"
@@ -3669,24 +3595,30 @@ def health_check():
     return {"status": "ok", "app": "JhatpatCompare", "repo": "akashtyagi534-tech/JhatpatCompare-APK"}
 
 
-TARGET_DEAL_STORES = ("Amazon", "Flipkart", "Myntra", "Meesho", "BigBasket", "Blinkit", "Zepto")
+TARGET_DEAL_STORES = ("Amazon", "Flipkart", "Myntra", "Ajio", "Meesho", "BigBasket", "Blinkit", "Zepto", "Swiggy", "Zomato")
 TARGET_DEAL_STORE_BRAND_COLORS = {
     "Amazon": "#EA580C",
     "Flipkart": "#1D4ED8",
     "Myntra": "#DB2777",
+    "Ajio": "#0F172A",
     "Meesho": "#9333EA",
     "BigBasket": "#65A30D",
     "Blinkit": "#F8CB46",
     "Zepto": "#7C3AED",
+    "Swiggy": "#FC8019",
+    "Zomato": "#E23744",
 }
 TARGET_DEAL_STORE_URLS = {
     "Amazon": "https://www.amazon.in",
     "Flipkart": "https://www.flipkart.com",
     "Myntra": "https://www.myntra.com",
+    "Ajio": "https://www.ajio.com",
     "Meesho": "https://www.meesho.com",
     "BigBasket": "https://www.bigbasket.com",
     "Blinkit": "https://blinkit.com",
     "Zepto": "https://www.zeptonow.com",
+    "Swiggy": "https://www.swiggy.com",
+    "Zomato": "https://www.zomato.com",
 }
 SEEDED_FAKE_COUPON_CODES = {
     "BLINKUPI50",
@@ -3699,6 +3631,16 @@ SEEDED_FAKE_COUPON_CODES = {
     "AMZPAY5",
     "SUPERCOIN10",
 }
+LEGACY_FAKE_VOUCHER_CODES = {
+    "BLK-9928-X82A",
+    "ZPT-7712-M10P",
+    "SWG-4821-F90C",
+    "ZMT-6394-D12K",
+    "AMZ-5521-K90L",
+    "MYN-8314-Q27V",
+    "FLK-6190-W44N",
+    "BBK-4410-Q92R",
+}
 _CUELINKS_LIVE_CACHE: dict[str, Any] = {"ts": 0.0, "offers": [], "coupons": []}
 _VERIFIED_LIVE_DEALS_CACHE: dict[str, dict[str, Any]] = {}
 _NOTIFIED_DEAL_KEYS: dict[str, float] = {}
@@ -3710,6 +3652,13 @@ _LIVE_DEAL_SCAN_QUERIES = [
     ("boAt Airdopes", "electronics", ""),
     ("Nike Running Shoes", "fashion", ""),
 ]
+
+
+def _normalize_db_coupon_code(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if not s or s.startswith("__NOCODE__"):
+        return ""
+    return s
 
 
 def _match_store_token(s: str) -> str:
@@ -3726,10 +3675,16 @@ def _match_store_token(s: str) -> str:
         return "Flipkart"
     if any(k in low for k in ("myntra", "myntra.com")):
         return "Myntra"
+    if any(k in low for k in ("ajio", "ajio.com")):
+        return "Ajio"
     if any(k in low for k in ("meesho", "meesho.com")):
         return "Meesho"
     if any(k in low for k in ("amazon.in", "amazon", "amzn")):
         return "Amazon"
+    if any(k in low for k in ("swiggy", "swiggy.com")):
+        return "Swiggy"
+    if any(k in low for k in ("zomato", "zomato.com")):
+        return "Zomato"
     return ""
 
 
@@ -3800,7 +3755,7 @@ def validate_verified_live_deal(item: dict[str, Any]) -> Optional[dict[str, Any]
         return None
 
     store = _canonical_target_deal_store(raw_store, raw_url, title)
-    if not store:
+    if not store or store in ("Swiggy", "Zomato"):
         return None
 
     # Reject out-of-stock / Notify Me items strictly
@@ -3900,7 +3855,11 @@ def validate_verified_live_coupon(offer: dict[str, Any]) -> Optional[dict[str, A
     if not store:
         return None
 
-    cat = "grocery" if store in ("BigBasket", "Blinkit", "Zepto") else "shopping"
+    cat = (
+        "grocery"
+        if store in ("BigBasket", "Blinkit", "Zepto")
+        else ("food" if store in ("Swiggy", "Zomato") else "shopping")
+    )
     raw_min = offer.get("min_order") or offer.get("minimum_order") or 0
     try:
         min_order = max(0, int(float(raw_min or 0)))
@@ -4001,7 +3960,7 @@ async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False
         return ([], [])
 
     now_ts = time.time()
-    if not force_refresh and (now_ts - float(_CUELINKS_LIVE_CACHE.get("ts") or 0.0)) < 600:
+    if not force_refresh and (now_ts - float(_CUELINKS_LIVE_CACHE.get("ts") or 0.0)) < 1800:
         return (
             [dict(x) for x in _CUELINKS_LIVE_CACHE.get("offers", [])],
             [dict(x) for x in _CUELINKS_LIVE_CACHE.get("coupons", [])],
@@ -4175,10 +4134,10 @@ async def get_verified_live_deals_and_coupons(
     cuelinks_offers, cuelinks_coupons = await fetch_cuelinks_live_offers(cfg, force_refresh=force_refresh)
     live_drops = await fetch_verified_live_price_drops(db, cfg, pincode=pincode, lat=lat, lng=lng, force_refresh=force_refresh)
 
-    db_coupons = get_active_coupons_list(db)
+    db_offers = get_active_coupons_list(db)
     merged_coupons: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
-    for c in cuelinks_coupons + db_coupons:
+    for c in cuelinks_coupons + db_offers:
         code = str(c.get("code") or "").strip().upper()
         if not code or code in seen_codes:
             continue
@@ -4187,7 +4146,7 @@ async def get_verified_live_deals_and_coupons(
 
     deals: list[dict[str, Any]] = []
     seen_deal_ids: set[str] = set()
-    for d in live_drops + cuelinks_offers:
+    for d in live_drops + cuelinks_offers + db_offers:
         did = str(d.get("deal_id") or "")
         if not did or did in seen_deal_ids:
             continue
@@ -4208,6 +4167,7 @@ async def get_verified_live_deals_and_coupons(
     return {
         "deals": deals[:safe_limit],
         "coupons": merged_coupons[:safe_limit],
+        "price_drops": [d for d in deals if d.get("deal_type") == "price_drop"][:safe_limit],
         "stores_covered": list(TARGET_DEAL_STORES),
         "cuelinks_configured": cuelinks_configured,
         "verified_only": True,
@@ -4216,41 +4176,47 @@ async def get_verified_live_deals_and_coupons(
 
 
 def get_active_coupons_list(db, platforms: Optional[list[str]] = None) -> list[dict[str, Any]]:
-    rows = db.query(PromoCoupon).filter(PromoCoupon.is_active == True).order_by(PromoCoupon.id.asc()).all()
+    rows = db.query(PromoCoupon).filter(PromoCoupon.is_active == True).order_by(PromoCoupon.id.desc()).all()
     cfg = db.query(AppConfig).first()
     verified: list[dict[str, Any]] = []
-    seen_codes: set[str] = set()
+    seen_keys: set[str] = set()
 
     for c in rows:
-        code_up = (c.code or "").strip().upper()
-        if not code_up or code_up in SEEDED_FAKE_COUPON_CODES or code_up in seen_codes:
+        code_clean = _normalize_db_coupon_code(c.code)
+        if code_clean in SEEDED_FAKE_COUPON_CODES:
             continue
-        store_norm = _canonical_target_deal_store(c.platform, "", c.title)
+        store_norm = _canonical_target_deal_store(c.platform, c.affiliate_url or "", c.title)
         if not store_norm:
             continue
-        raw_url = TARGET_DEAL_STORE_URLS.get(store_norm, "")
+        raw_url = (c.affiliate_url or "").strip() if is_safe_http_url((c.affiliate_url or "").strip()) else TARGET_DEAL_STORE_URLS.get(store_norm, "")
         valid = validate_verified_live_coupon(
             {
                 "id": c.id,
                 "platform": store_norm,
-                "code": code_up,
+                "code": code_clean,
                 "title": c.title,
                 "description": c.description,
                 "min_order": c.min_order,
+                "end_date": c.end_date or "",
                 "url": raw_url,
-                "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg) if cfg and raw_url else raw_url,
-                "source": "verified_db",
+                "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg) if cfg and raw_url and "linksredirect.com" not in raw_url else raw_url,
+                "source": "verified_admin",
             }
         )
         if valid:
-            seen_codes.add(code_up)
-            verified.append(valid)
+            dedup_key = f"{store_norm.lower()}::{(code_clean or c.title).lower()}"
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                verified.append(valid)
 
-    for c in _CUELINKS_LIVE_CACHE.get("coupons", []):
+    for c in _CUELINKS_LIVE_CACHE.get("offers", []):
         code_up = str(c.get("code") or "").strip().upper()
-        if not code_up or code_up in SEEDED_FAKE_COUPON_CODES or code_up in seen_codes:
+        if code_up and code_up in SEEDED_FAKE_COUPON_CODES:
             continue
-        seen_codes.add(code_up)
+        dedup_key = f"{str(c.get('store') or '').lower()}::{(code_up or c.get('title') or '').lower()}"
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
         verified.append(dict(c))
 
     if platforms:
@@ -5945,19 +5911,20 @@ def scratch_card_status(request: Request, device_id: str = ""):
         if not DEVICE_ID_PATTERN.match(effective_dev) or (not authed and effective_dev.startswith("MOB_")):
             return {"claimed_today": False, "claim_date": claim_date, "today_reward": None}
         row = db.query(ScratchClaim).filter(ScratchClaim.device_id == effective_dev, ScratchClaim.claim_date == claim_date).first()
+        today_reward = None
+        if row:
+            r_val = float(row.reward_value or 3.0)
+            is_legacy_coupon = bool((row.coupon_code or "").strip()) or row.reward_type == "coupon"
+            today_reward = {
+                "reward_type": "coins",
+                "reward_value": 5.0 if is_legacy_coupon else r_val,
+                "reward_title": "₹5 Daily Wallet Bonus Credited!" if is_legacy_coupon else row.reward_title,
+                "coupon_code": "",
+            }
         return {
             "claimed_today": bool(row),
             "claim_date": claim_date,
-            "today_reward": (
-                {
-                    "reward_type": row.reward_type,
-                    "reward_value": row.reward_value,
-                    "reward_title": row.reward_title,
-                    "coupon_code": row.coupon_code,
-                }
-                if row
-                else None
-            ),
+            "today_reward": today_reward,
         }
     finally:
         db.close()
@@ -5978,14 +5945,16 @@ async def claim_scratch_card(request: Request):
             raise HTTPException(status_code=401, detail="Please sign in to access your cloud wallet.")
         existing = db.query(ScratchClaim).filter(ScratchClaim.device_id == effective_dev, ScratchClaim.claim_date == claim_date).first()
         if existing:
+            r_val = float(existing.reward_value or 3.0)
+            is_legacy_coupon = bool((existing.coupon_code or "").strip()) or existing.reward_type == "coupon"
             return {
                 "already_claimed": True,
                 "claim_date": claim_date,
                 "reward": {
-                    "reward_type": existing.reward_type,
-                    "reward_value": existing.reward_value,
-                    "reward_title": existing.reward_title,
-                    "coupon_code": existing.coupon_code,
+                    "reward_type": "coins",
+                    "reward_value": 5.0 if is_legacy_coupon else r_val,
+                    "reward_title": "₹5 Daily Wallet Bonus Credited!" if is_legacy_coupon else existing.reward_title,
+                    "coupon_code": "",
                 },
             }
         user = authed or db.query(UserWallet).filter(UserWallet.device_id == effective_dev).first()
@@ -6412,8 +6381,27 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
         cfg = db.query(AppConfig).first()
         stores = db.query(MarketplaceStore).order_by(MarketplaceStore.id.asc()).all()
         vouchers = db.query(Voucher).order_by(Voucher.id.desc()).all()
+        coupons = db.query(PromoCoupon).order_by(PromoCoupon.id.desc()).all()
         users = db.query(UserWallet).order_by(UserWallet.balance.desc(), UserWallet.id.desc()).limit(50).all()
         withdrawals = db.query(WithdrawalRequest).order_by(WithdrawalRequest.id.desc()).all()
+
+        coupon_rows = "".join(
+            f"""
+            <tr>
+              <td><strong>{html.escape(c.platform)}</strong></td>
+              <td>{html.escape(c.title)}</td>
+              <td><code>{html.escape(_normalize_db_coupon_code(c.code) or '(Direct Offer)')}</code></td>
+              <td class="mono">{html.escape((c.end_date or '') or 'Ongoing')}</td>
+              <td><span class="st {'ok' if c.is_active else 'sold'}">{'ACTIVE' if c.is_active else 'INACTIVE'}</span></td>
+              <td>
+                <form method="post" action="/admin/delete-coupon/{c.id}" style="display:inline">
+                  <button type="submit" class="btn-sm btn-red">Delete</button>
+                </form>
+              </td>
+            </tr>
+            """
+            for c in coupons
+        ) or '<tr><td colspan="6" class="empty">No manual verified coupons/deals added yet. Live Cuelinks offers fetch automatically.</td></tr>'
 
         def key_status(env_name: str, db_val: str) -> str:
             if os.getenv(env_name, "").strip():
@@ -6688,6 +6676,42 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
       <table>
         <thead><tr><th>Brand</th><th>Title</th><th>Provider</th><th>MRP</th><th>Cost</th><th>Selling</th><th>Secret Code</th><th>Status</th></tr></thead>
         <tbody>{voucher_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>2B. Verified Daily Coupons &amp; Festival Deals Manager (Real Store Offers + FCM Push)</h2>
+      <form method="post" action="/admin/add-coupon">
+        <div class="grid">
+          <div>
+            <label>Store Name</label>
+            <select name="platform">
+              <option value="Amazon">Amazon</option>
+              <option value="Flipkart">Flipkart</option>
+              <option value="Myntra">Myntra</option>
+              <option value="Ajio">Ajio</option>
+              <option value="Meesho">Meesho</option>
+              <option value="BigBasket">BigBasket</option>
+              <option value="Blinkit">Blinkit</option>
+              <option value="Zepto">Zepto</option>
+              <option value="Swiggy">Swiggy</option>
+              <option value="Zomato">Zomato</option>
+            </select>
+          </div>
+          <div><label>Offer Title</label><input type="text" name="title" placeholder="e.g. Flat 20% Off HDFC Cards" required /></div>
+          <div><label>Real Coupon Code (Leave blank if direct offer)</label><input type="text" name="code" placeholder="Optional verified code" /></div>
+          <div><label>Expiry Date (YYYY-MM-DD)</label><input type="text" name="end_date" placeholder="e.g. 2026-12-31" /></div>
+          <div><label>Affiliate / Store Offer Link</label><input type="url" name="affiliate_url" placeholder="https://..." required /></div>
+          <div><label>Description</label><input type="text" name="description" placeholder="Offer terms / min order" /></div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="send_push" checked /> Send Verified FCM Push Notification to Users Now</label>
+        </div>
+        <button type="submit">Add Verified Coupon / Deal</button>
+      </form>
+      <table>
+        <thead><tr><th>Store</th><th>Offer Title</th><th>Code</th><th>Expiry Date</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>{coupon_rows}</tbody>
       </table>
     </div>
 
@@ -7039,6 +7063,7 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
         cfg = db.query(AppConfig).first()
         stores = db.query(MarketplaceStore).order_by(MarketplaceStore.id.asc()).all()
         vouchers = db.query(Voucher).order_by(Voucher.id.desc()).all()
+        coupons = db.query(PromoCoupon).order_by(PromoCoupon.id.desc()).all()
         users = db.query(UserWallet).order_by(UserWallet.balance.desc(), UserWallet.id.desc()).limit(50).all()
         withdrawals = db.query(WithdrawalRequest).order_by(WithdrawalRequest.id.desc()).all()
 
@@ -7137,6 +7162,7 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 }
                 for v in vouchers
             ],
+            "coupons": [_serialize_admin_coupon(c) for c in coupons],
             "users": [
                 {
                     "id": u.id,
@@ -7922,6 +7948,239 @@ async def api_update_withdrawal(req_id: int, request: Request, _admin: str = Dep
                 user.balance = round(user.balance + w.amount, 2)
         db.commit()
         return {"status": "ok", "withdrawal_status": w.status}
+    finally:
+        db.close()
+
+
+def _serialize_admin_coupon(c: PromoCoupon) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "platform": c.platform,
+        "code": _normalize_db_coupon_code(c.code),
+        "title": c.title,
+        "description": c.description or "",
+        "min_order": c.min_order or 0,
+        "end_date": c.end_date or "",
+        "affiliate_url": c.affiliate_url or "",
+        "is_active": bool(c.is_active),
+        "created_at": c.created_at.isoformat() if c.created_at else "",
+    }
+
+
+def _build_promo_coupon_storage_code(raw_code: Any) -> str:
+    clean = str(raw_code or "").strip().upper()[:40]
+    if clean:
+        return clean
+    return f"__NOCODE__{secrets.token_hex(6)}"
+
+
+@app.post("/admin/add-coupon")
+async def admin_add_verified_coupon(
+    platform: str = Form(...),
+    title: str = Form(...),
+    code: str = Form(""),
+    end_date: str = Form(""),
+    affiliate_url: str = Form(...),
+    description: str = Form(""),
+    send_push: Optional[str] = Form(None),
+    _admin: str = Depends(verify_admin),
+):
+    clean_store = _canonical_target_deal_store(platform, affiliate_url, title) or platform.strip()[:60]
+    clean_title = title.strip()[:160]
+    clean_url = affiliate_url.strip()[:500]
+    if not clean_title or not is_safe_http_url(clean_url):
+        raise HTTPException(status_code=400, detail="Valid offer title and http/https affiliate URL are required.")
+    clean_code = code.strip().upper()[:40]
+    if clean_code in SEEDED_FAKE_COUPON_CODES:
+        raise HTTPException(status_code=400, detail="Placeholder coupon codes are not allowed.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first() or AppConfig()
+        row = PromoCoupon(
+            platform=clean_store,
+            code=_build_promo_coupon_storage_code(clean_code),
+            title=clean_title,
+            description=description.strip()[:280],
+            end_date=end_date.strip()[:40],
+            affiliate_url=clean_url,
+            brand_color=TARGET_DEAL_STORE_BRAND_COLORS.get(clean_store, "#059669"),
+            is_active=True,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+
+        if send_push is not None:
+            notif_title = f"🏷️ Verified {clean_store} Offer" + (f": {clean_code}" if clean_code else " Live!")
+            notif_body = clean_title + (f" · {description.strip()}" if description.strip() else "")
+            aff_link = wrap_cuelinks_affiliate_url(clean_url, cfg) if "linksredirect.com" not in clean_url else clean_url
+            db.add(
+                DealNotification(
+                    title=notif_title[:140],
+                    message=notif_body[:450],
+                    deep_link_query=clean_store if not clean_code else f"{clean_store} {clean_code}",
+                    deep_link_url=aff_link[:500],
+                    category="grocery" if clean_store in ("BigBasket", "Blinkit", "Zepto") else "shopping",
+                )
+            )
+            db.commit()
+            await send_fcm_topic_verified_deal_push(
+                title=notif_title[:120],
+                body=notif_body[:350],
+                data_payload={
+                    "type": "verified_deal",
+                    "store": clean_store,
+                    "deep_link_url": aff_link,
+                    "coupon_code": clean_code,
+                    "deep_link_query": "",
+                },
+                tag=f"admin_coupon_{row.id}",
+                cfg=cfg,
+            )
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.post("/admin/delete-coupon/{coupon_id}")
+def admin_delete_verified_coupon_form(coupon_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        db.query(PromoCoupon).filter(PromoCoupon.id == coupon_id).delete(synchronize_session=False)
+        db.commit()
+        return RedirectResponse(url="/admin", status_code=303)
+    finally:
+        db.close()
+
+
+@app.get("/api/admin/coupons")
+def api_admin_list_coupons(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        rows = db.query(PromoCoupon).order_by(PromoCoupon.id.desc()).all()
+        return {"coupons": [_serialize_admin_coupon(r) for r in rows]}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/coupons")
+async def api_admin_create_coupon(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    raw_store = str(body.get("platform") or body.get("store") or "").strip()
+    clean_title = str(body.get("title") or "").strip()[:160]
+    clean_url = str(body.get("affiliate_url") or body.get("url") or "").strip()[:500]
+    clean_code = str(body.get("code") or body.get("coupon_code") or "").strip().upper()[:40]
+    clean_desc = str(body.get("description") or "").strip()[:280]
+    clean_end = str(body.get("end_date") or "").strip()[:40]
+    min_order = max(0, int(float(body.get("min_order") or 0)))
+    send_push = bool(body.get("send_push", True))
+
+    clean_store = _canonical_target_deal_store(raw_store, clean_url, clean_title) or raw_store[:60]
+    if not clean_store or not clean_title or not is_safe_http_url(clean_url):
+        raise HTTPException(status_code=400, detail="Valid store, title, and public http/https affiliate_url are required.")
+    if clean_code and clean_code in SEEDED_FAKE_COUPON_CODES:
+        raise HTTPException(status_code=400, detail="Placeholder coupon codes are forbidden.")
+    if not _is_offer_date_active("", clean_end):
+        raise HTTPException(status_code=400, detail="Expiry date has already passed.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first() or AppConfig()
+        row = PromoCoupon(
+            platform=clean_store,
+            code=_build_promo_coupon_storage_code(clean_code),
+            title=clean_title,
+            description=clean_desc,
+            min_order=min_order,
+            end_date=clean_end,
+            affiliate_url=clean_url,
+            brand_color=TARGET_DEAL_STORE_BRAND_COLORS.get(clean_store, "#059669"),
+            is_active=True,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+
+        fcm_ok = False
+        if send_push:
+            notif_title = f"🏷️ Verified {clean_store} Deal" + (f": Code {clean_code}" if clean_code else " Live!")
+            notif_body = clean_title + (f" · {clean_desc}" if clean_desc else "")
+            aff_link = wrap_cuelinks_affiliate_url(clean_url, cfg) if "linksredirect.com" not in clean_url else clean_url
+            db.add(
+                DealNotification(
+                    title=notif_title[:140],
+                    message=notif_body[:450],
+                    deep_link_query=clean_store if not clean_code else f"{clean_store} {clean_code}",
+                    deep_link_url=aff_link[:500],
+                    category="grocery" if clean_store in ("BigBasket", "Blinkit", "Zepto") else "shopping",
+                )
+            )
+            db.commit()
+            fcm_ok = await send_fcm_topic_verified_deal_push(
+                title=notif_title[:120],
+                body=notif_body[:350],
+                data_payload={
+                    "type": "verified_deal",
+                    "store": clean_store,
+                    "deep_link_url": aff_link,
+                    "coupon_code": clean_code,
+                    "deep_link_query": "",
+                },
+                tag=f"admin_coupon_{row.id}",
+                cfg=cfg,
+            )
+
+        return {"status": "ok", "coupon": _serialize_admin_coupon(row), "fcm_pushed": fcm_ok}
+    finally:
+        db.close()
+
+
+@app.put("/api/admin/coupons/{coupon_id}")
+async def api_admin_update_coupon(coupon_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        row = db.query(PromoCoupon).filter(PromoCoupon.id == coupon_id).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Coupon/deal not found.")
+        if "platform" in body or "store" in body:
+            raw_store = str(body.get("platform") or body.get("store") or row.platform).strip()
+            row.platform = _canonical_target_deal_store(raw_store, row.affiliate_url or "", row.title) or raw_store[:60]
+        if "title" in body and str(body.get("title") or "").strip():
+            row.title = str(body.get("title")).strip()[:160]
+        if "description" in body:
+            row.description = str(body.get("description") or "").strip()[:280]
+        if "end_date" in body:
+            row.end_date = str(body.get("end_date") or "").strip()[:40]
+        if "affiliate_url" in body or "url" in body:
+            clean_url = str(body.get("affiliate_url") or body.get("url") or "").strip()[:500]
+            if not is_safe_http_url(clean_url):
+                raise HTTPException(status_code=400, detail="Valid http/https affiliate_url is required.")
+            row.affiliate_url = clean_url
+        if "code" in body or "coupon_code" in body:
+            clean_code = str(body.get("code") or body.get("coupon_code") or "").strip().upper()[:40]
+            if clean_code in SEEDED_FAKE_COUPON_CODES:
+                raise HTTPException(status_code=400, detail="Placeholder coupon codes are forbidden.")
+            row.code = _build_promo_coupon_storage_code(clean_code)
+        if "is_active" in body:
+            row.is_active = bool(body.get("is_active"))
+        db.commit()
+        db.refresh(row)
+        return {"status": "ok", "coupon": _serialize_admin_coupon(row)}
+    finally:
+        db.close()
+
+
+@app.delete("/api/admin/coupons/{coupon_id}")
+def api_admin_delete_coupon(coupon_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        deleted = db.query(PromoCoupon).filter(PromoCoupon.id == coupon_id).delete(synchronize_session=False)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Coupon/deal not found.")
+        db.commit()
+        return {"status": "ok", "deleted_id": coupon_id}
     finally:
         db.close()
 

@@ -1794,137 +1794,173 @@ class _JhatpatSplashScreenState extends State<JhatpatSplashScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Container(
-        width: double.infinity,
-        height: double.infinity,
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Color(0xFF061226),
-              Color(0xFF0A1E3D),
-              Color(0xFF102D5A),
-            ],
-          ),
-        ),
+      backgroundColor: const Color(0xFF061226),
+      body: SizedBox.expand(
         child: Stack(
+          fit: StackFit.expand,
           children: [
+            // Full-bleed premium backdrop banner behind centered splash content
+            Positioned.fill(
+              child: Image.asset(
+                'assets/images/splash_banner.png',
+                fit: BoxFit.cover,
+                alignment: Alignment.center,
+              ),
+            ),
+            // Smooth navy brand gradient overlay so centered logo & typography pop clearly
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      const Color(0xFF061226).withValues(alpha: 0.78),
+                      const Color(0xFF0A1E3D).withValues(alpha: 0.84),
+                      const Color(0xFF061226).withValues(alpha: 0.92),
+                    ],
+                  ),
+                ),
+              ),
+            ),
             // Subtle glowing lightning background accent patterns
             Positioned.fill(
               child: CustomPaint(painter: _SplashLightningPainter()),
             ),
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
-                child: Column(
-                  children: [
-                    const Spacer(flex: 3),
-                    FadeTransition(
-                      opacity: _fadeAnim,
-                      child: ScaleTransition(
-                        scale: _scaleAnim,
-                        child: Container(
-                          width: 146,
-                          height: 146,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(32),
-                            boxShadow: [
-                              BoxShadow(
-                                color: const Color(0xFF84FF2E).withOpacity(0.28),
-                                blurRadius: 38,
-                                spreadRadius: 4,
+            Positioned.fill(
+              child: SafeArea(
+                child: SizedBox.expand(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        const SizedBox(height: 12),
+                        Expanded(
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                FadeTransition(
+                                  opacity: _fadeAnim,
+                                  child: ScaleTransition(
+                                    scale: _scaleAnim,
+                                    child: Container(
+                                      width: 138,
+                                      height: 138,
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(32),
+                                        border: Border.all(
+                                          color: kGoldAccent.withValues(alpha: 0.45),
+                                          width: 1.5,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: const Color(0xFF84FF2E).withValues(alpha: 0.28),
+                                            blurRadius: 36,
+                                            spreadRadius: 4,
+                                          ),
+                                          BoxShadow(
+                                            color: Colors.black.withValues(alpha: 0.45),
+                                            blurRadius: 24,
+                                            offset: const Offset(0, 12),
+                                          ),
+                                        ],
+                                      ),
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(31),
+                                        child: Image.asset(
+                                          'assets/logo.png',
+                                          fit: BoxFit.cover,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 24),
+                                FadeTransition(
+                                  opacity: _fadeAnim,
+                                  child: SlideTransition(
+                                    position: _slideAnim,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                      children: [
+                                        ShaderMask(
+                                          shaderCallback: (bounds) => const LinearGradient(
+                                            colors: [
+                                              Color(0xFFFFFFFF),
+                                              Color(0xFFFFF3B0),
+                                              Color(0xFFFACC15),
+                                            ],
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                          ).createShader(bounds),
+                                          child: const Text(
+                                            'JhatpatCompare',
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              fontSize: 30,
+                                              fontWeight: FontWeight.w900,
+                                              letterSpacing: 0.8,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 10),
+                                        const Text(
+                                          'Compare Prices & Save Big!',
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFFFEF08A),
+                                            letterSpacing: 0.3,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        FadeTransition(
+                          opacity: _fadeAnim,
+                          child: const Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 24,
+                                height: 24,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.6,
+                                  valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFFDE047)),
+                                  backgroundColor: Color(0x33FFFFFF),
+                                ),
                               ),
-                              BoxShadow(
-                                color: Colors.black.withOpacity(0.35),
-                                blurRadius: 24,
-                                offset: const Offset(0, 12),
+                              SizedBox(height: 12),
+                              Text(
+                                '100% Live Real-Time Rates ⚡',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFFA7F3D0),
+                                  letterSpacing: 0.4,
+                                ),
                               ),
                             ],
                           ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(32),
-                            child: Image.asset(
-                              'assets/logo.png',
-                              fit: BoxFit.cover,
-                            ),
-                          ),
                         ),
-                      ),
+                      ],
                     ),
-                    const SizedBox(height: 28),
-                    FadeTransition(
-                      opacity: _fadeAnim,
-                      child: SlideTransition(
-                        position: _slideAnim,
-                        child: Column(
-                          children: [
-                            ShaderMask(
-                              shaderCallback: (bounds) => const LinearGradient(
-                                colors: [
-                                  Color(0xFFFFFFFF),
-                                  Color(0xFFFFF3B0),
-                                  Color(0xFFFACC15),
-                                ],
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                              ).createShader(bounds),
-                              child: const Text(
-                                'JHATPAT COMPARE',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 27,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 1.8,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            const Text(
-                              "India's Fastest Smart Compare App ⚡",
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFFFEF08A),
-                                letterSpacing: 0.3,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const Spacer(flex: 3),
-                    FadeTransition(
-                      opacity: _fadeAnim,
-                      child: const Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 24,
-                            height: 24,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.6,
-                              valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFFDE047)),
-                              backgroundColor: Color(0x33FFFFFF),
-                            ),
-                          ),
-                          SizedBox(height: 14),
-                          Text(
-                            'Designed with Speed 🚀',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFFA7F3D0),
-                              letterSpacing: 0.4,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -4139,6 +4175,8 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   String _activeSlot = 'auto';
   List<dynamic> _trendingItems = [];
   List<dynamic> _spotlightResults = [];
+  List<Map<String, dynamic>> _verifiedLootDeals = [];
+  List<Map<String, dynamic>> _verifiedLiveOffers = [];
   String _spotlightImage = '';
 
   static const List<Map<String, dynamic>> _homeCategories = [
@@ -4198,7 +4236,39 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   }
 
   Future<void> _loadDashboard() async {
-    await Future.wait([_fetchTrending(), _fetchSpotlight()]);
+    await Future.wait([_fetchTrending(), _fetchSpotlight(), _fetchVerifiedHomeDeals()]);
+  }
+
+  Future<void> _fetchVerifiedHomeDeals() async {
+    try {
+      final res = await liveApiGet(
+        '/api/deals/live',
+        query: {
+          'pincode': widget.pincode,
+          'limit': '24',
+          ...DeviceLocationState.queryParamsFor(widget.pincode),
+        },
+        timeout: const Duration(seconds: 12),
+      );
+      if (res.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final rawDeals = (decoded['deals'] as List<dynamic>? ?? [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where(_VoucherStoreTabState.isVerifiedLiveOfferCard)
+            .toList();
+        final drops = rawDeals
+            .where((d) => (d['deal_type'] ?? '').toString() == 'price_drop')
+            .toList();
+        final offers = rawDeals
+            .where((d) => (d['deal_type'] ?? '').toString() != 'price_drop')
+            .toList();
+        setState(() {
+          _verifiedLootDeals = drops;
+          _verifiedLiveOffers = offers;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _fetchTrending() async {
@@ -4978,6 +5048,219 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                   isHindi: widget.isHindi,
                   onRewardClaimed: widget.onRewardClaimed,
                 ),
+
+                if (_verifiedLootDeals.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Row(
+                    children: [
+                      const Icon(Icons.local_fire_department_rounded, color: Color(0xFFDC2626), size: 20),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          widget.isHindi
+                              ? 'आज की असली कीमत गिरावट / लूट डील्स'
+                              : "Today's Real Price Drops / Loot Deals",
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 218,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: min(10, _verifiedLootDeals.length),
+                      separatorBuilder: (_, __) => const SizedBox(width: 10),
+                      itemBuilder: (_, idx) {
+                        final d = _verifiedLootDeals[idx];
+                        final store = (d['store'] ?? 'Store').toString();
+                        final title = (d['title'] ?? '').toString();
+                        final sell = (d['selling_price'] as num?)?.toDouble() ?? 0.0;
+                        final mrp = (d['mrp'] as num?)?.toDouble() ?? 0.0;
+                        final pct = (d['discount_pct'] as num?)?.toDouble() ?? 0.0;
+                        final affUrl = (d['affiliate_url'] ?? '').toString().trim();
+                        final img = (d['image_url'] ?? '').toString().trim();
+                        return Container(
+                          width: 175,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xFFD1FAE5)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  buildJhatpatStoreBadge(
+                                    store,
+                                    parseHexColor((d['brand_color'] ?? '#059669').toString()),
+                                    size: 24,
+                                  ),
+                                  const Spacer(),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: kGoldAccent,
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      '${pct.toStringAsFixed(0)}% OFF',
+                                      style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              if (img.startsWith('http'))
+                                Center(
+                                  child: buildJhatpatProductThumb(img, kEmeraldSave, 48, category: (d['category'] ?? 'grocery').toString()),
+                                ),
+                              const SizedBox(height: 6),
+                              Text(
+                                title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: kNavyPrimary, height: 1.2),
+                              ),
+                              const Spacer(),
+                              Row(
+                                children: [
+                                  Text(
+                                    '₹${sell.toStringAsFixed(0)}',
+                                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kEmeraldSave),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    '₹${mrp.toStringAsFixed(0)}',
+                                    style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8), decoration: TextDecoration.lineThrough),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton(
+                                  onPressed: () {
+                                    final uri = Uri.tryParse(affUrl);
+                                    if (uri != null) {
+                                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                                    }
+                                  },
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: kNavyPrimary,
+                                    padding: const EdgeInsets.symmetric(vertical: 6),
+                                    minimumSize: const Size(0, 30),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                  ),
+                                  child: Text(
+                                    'Buy on $store →',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+
+                if (_verifiedLiveOffers.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      const Icon(Icons.verified_rounded, color: kEmeraldSave, size: 18),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          widget.isHindi
+                              ? 'लाइव वेरिफाइड कूपन्स और स्टोर ऑफ़र'
+                              : 'Live Verified Coupons & Store Offers',
+                          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ..._verifiedLiveOffers.take(5).map((offer) {
+                    final store = (offer['store'] ?? offer['platform'] ?? 'Store').toString();
+                    final title = (offer['title'] ?? '').toString();
+                    final desc = (offer['description'] ?? '').toString();
+                    final code = (offer['code'] ?? offer['coupon_code'] ?? '').toString().trim();
+                    final exp = (offer['end_date'] ?? '').toString().trim();
+                    final affUrl = (offer['affiliate_url'] ?? '').toString().trim();
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(11),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Row(
+                        children: [
+                          buildJhatpatStoreBadge(
+                            store,
+                            parseHexColor((offer['brand_color'] ?? '#059669').toString()),
+                            size: 36,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: kNavyPrimary),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  exp.isNotEmpty ? '$store · Valid till $exp' : (desc.isNotEmpty ? '$store · $desc' : store),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 10.5, color: Color(0xFF475569)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: () {
+                              if (code.isNotEmpty) {
+                                Clipboard.setData(ClipboardData(text: code));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('Copied code: $code · Opening $store...')),
+                                );
+                              }
+                              final uri = Uri.tryParse(affUrl);
+                              if (uri != null) {
+                                launchUrl(uri, mode: LaunchMode.externalApplication);
+                              }
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: code.isNotEmpty ? kEmeraldSave : kNavyPrimary,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              minimumSize: const Size(0, 32),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            ),
+                            child: Text(
+                              code.isNotEmpty ? 'Copy Code & Shop' : 'Activate Offer →',
+                              style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w900),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
               ],
             ),
           ),
@@ -9524,7 +9807,9 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       ),
                       const SizedBox(height: 8),
                       ..._activeCoupons.map((c) {
-                        final code = (c['code'] ?? '').toString();
+                        final code = (c['code'] ?? '').toString().trim();
+                        final store = (c['platform'] ?? c['store'] ?? 'Store').toString();
+                        final affUrl = (c['affiliate_url'] ?? '').toString().trim();
                         return Container(
                           margin: const EdgeInsets.only(bottom: 6),
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -9537,25 +9822,38 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  '${c['platform']}: $code · ${c['title'] ?? c['discount_label'] ?? ''}',
+                                  code.isNotEmpty
+                                      ? '$store: $code · ${c['title'] ?? ''}'
+                                      : '$store: ${c['title'] ?? ''}',
                                   style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: kNavyPrimary),
                                 ),
                               ),
                               FilledButton(
                                 onPressed: () {
-                                  Clipboard.setData(ClipboardData(text: code));
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text('Copied coupon code: $code')),
-                                  );
+                                  if (code.isNotEmpty) {
+                                    Clipboard.setData(ClipboardData(text: code));
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text('Copied code: $code · Opening $store')),
+                                    );
+                                  }
+                                  if (affUrl.startsWith('http')) {
+                                    final uri = Uri.tryParse(affUrl);
+                                    if (uri != null) {
+                                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                                    }
+                                  }
                                 },
                                 style: FilledButton.styleFrom(
-                                  backgroundColor: kNavyPrimary,
+                                  backgroundColor: code.isNotEmpty ? kEmeraldSave : kNavyPrimary,
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                   minimumSize: const Size(0, 28),
                                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
                                 ),
-                                child: const Text('COPY CODE', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900)),
+                                child: Text(
+                                  code.isNotEmpty ? 'Copy Code & Shop' : 'Activate Offer →',
+                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w900),
+                                ),
                               ),
                             ],
                           ),
@@ -10007,7 +10305,18 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
       return false;
     }
     final store = (d['store'] ?? d['platform'] ?? '').toString().toLowerCase();
-    const allowed = ['amazon', 'flipkart', 'myntra', 'meesho', 'bigbasket', 'blinkit', 'zepto'];
+    const allowed = [
+      'amazon',
+      'flipkart',
+      'myntra',
+      'ajio',
+      'meesho',
+      'bigbasket',
+      'blinkit',
+      'zepto',
+      'swiggy',
+      'zomato',
+    ];
     if (!allowed.any((s) => store.contains(s))) return false;
     if ((d['deal_type'] ?? '').toString() == 'price_drop') {
       final sell = (d['selling_price'] as num?)?.toDouble() ?? 0.0;
@@ -10413,8 +10722,8 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                       Expanded(
                         child: Text(
                           widget.isHindi
-                              ? 'वेरिफाइड लाइव डील्स और कूपन्स (7 स्टोर्स)'
-                              : 'Verified Live Deals & Coupons (7 Stores)',
+                              ? 'आज की असली कीमत गिरावट व वेरिफाइड ऑफ़र'
+                              : "Today's Real Price Drops & Verified Offers",
                           style: const TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w900,
@@ -10437,11 +10746,17 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                               store.contains('zepto') ||
                               store.contains('bigbasket');
                         }
+                        if (_selectedVoucherFilter == 'Food') {
+                          return cat == 'food' ||
+                              store.contains('swiggy') ||
+                              store.contains('zomato');
+                        }
                         if (_selectedVoucherFilter == 'Shopping') {
-                          return cat != 'grocery' ||
+                          return (cat != 'grocery' && cat != 'food') ||
                               store.contains('amazon') ||
                               store.contains('flipkart') ||
                               store.contains('myntra') ||
+                              store.contains('ajio') ||
                               store.contains('meesho');
                         }
                         return false;
@@ -10585,20 +10900,27 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                                   runSpacing: 6,
                                   children: [
                                     if (code.isNotEmpty)
-                                      OutlinedButton.icon(
+                                      FilledButton.icon(
                                         onPressed: () {
                                           Clipboard.setData(ClipboardData(text: code));
                                           ScaffoldMessenger.of(context).showSnackBar(
-                                            SnackBar(content: Text('Copied coupon code: $code')),
+                                            SnackBar(content: Text('Copied code $code · Opening $store...')),
                                           );
+                                          if (affUrl.startsWith('http')) {
+                                            final uri = Uri.tryParse(affUrl);
+                                            if (uri != null) {
+                                              launchUrl(uri, mode: LaunchMode.externalApplication);
+                                            }
+                                          }
                                         },
-                                        style: OutlinedButton.styleFrom(
-                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: kEmeraldSave,
+                                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
                                           minimumSize: const Size(0, 30),
                                         ),
                                         icon: const Icon(Icons.copy_rounded, size: 14),
                                         label: Text(
-                                          code,
+                                          'Copy Code & Shop ($code)',
                                           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900),
                                         ),
                                       ),
@@ -10614,7 +10936,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                                           style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
                                         ),
                                       ),
-                                    if (affUrl.startsWith('http'))
+                                    if (affUrl.startsWith('http') && code.isEmpty)
                                       FilledButton(
                                         onPressed: () {
                                           final uri = Uri.tryParse(affUrl);
@@ -10627,9 +10949,9 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                                           minimumSize: const Size(0, 30),
                                         ),
-                                        child: const Text(
-                                          'Grab Deal →',
-                                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                                        child: Text(
+                                          dealType == 'price_drop' ? 'Grab Deal →' : 'Activate Offer →',
+                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
                                         ),
                                       ),
                                   ],
@@ -13637,16 +13959,26 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                         runSpacing: 6,
                                         children: [
                                           if (couponCode.isNotEmpty)
-                                            OutlinedButton.icon(
+                                            FilledButton.icon(
                                               onPressed: () {
                                                 Clipboard.setData(ClipboardData(text: couponCode));
                                                 ScaffoldMessenger.of(context).showSnackBar(
-                                                  SnackBar(content: Text('Copied coupon code: $couponCode')),
+                                                  SnackBar(content: Text('Copied code $couponCode · Opening store...')),
                                                 );
+                                                if (dealUrl.startsWith('http')) {
+                                                  final uri = Uri.tryParse(dealUrl);
+                                                  if (uri != null) {
+                                                    launchUrl(uri, mode: LaunchMode.externalApplication);
+                                                  }
+                                                }
                                               },
+                                              style: FilledButton.styleFrom(
+                                                backgroundColor: kEmeraldSave,
+                                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                              ),
                                               icon: const Icon(Icons.copy_rounded, size: 14),
                                               label: Text(
-                                                couponCode,
+                                                'Copy Code & Shop ($couponCode)',
                                                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
                                               ),
                                             ),
@@ -13661,7 +13993,7 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                                 }
                                               },
                                               style: FilledButton.styleFrom(
-                                                backgroundColor: const Color(0xFF059669),
+                                                backgroundColor: kNavyPrimary,
                                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                               ),
                                               icon: Icon(searchQ == '__APP_UPDATE__' ? Icons.system_update_rounded : Icons.search, size: 16),
@@ -13672,7 +14004,7 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                               ),
                                             ),
-                                          if (dealUrl.startsWith('http'))
+                                          if (dealUrl.startsWith('http') && couponCode.isEmpty)
                                             OutlinedButton.icon(
                                               onPressed: () {
                                                 final uri = Uri.tryParse(dealUrl);
@@ -13682,7 +14014,7 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                                               },
                                               icon: const Icon(Icons.open_in_new, size: 15),
                                               label: Text(
-                                                widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
+                                                widget.isHindi ? 'ऑफ़र एक्टिवेट करें →' : 'Activate Offer →',
                                                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                               ),
                                             ),
@@ -13820,11 +14152,9 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
   @override
   Widget build(BuildContext context) {
     if (_loading) return const SizedBox.shrink();
-    final String claimedTitle = _rewardType == 'coupon' && _couponCode.isNotEmpty
-        ? 'Unlocked Code: $_couponCode'
-        : (widget.isHindi
-            ? 'आज का बोनस ₹${_rewardAmount.round()} मिला!'
-            : 'Won ₹${_rewardAmount.round()} Today!');
+    final String claimedTitle = widget.isHindi
+        ? 'आज का बोनस ₹${_rewardAmount.round()} वॉलेट में जुड़ा!'
+        : 'Won ₹${_rewardAmount.round()} Wallet Cashback Today!';
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -13861,8 +14191,8 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
                   _claimedToday
                       ? claimedTitle
                       : (widget.isHindi
-                          ? 'डेली स्क्रैच कार्ड — ₹1 से ₹100 जीतें!'
-                          : 'Daily Scratch Card — Win Coins & Coupons!'),
+                          ? 'डेली स्क्रैच कार्ड — वॉलेट कैशबैक जीतें!'
+                          : 'Daily Scratch Card — Win Wallet Cashback!'),
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
@@ -13872,7 +14202,7 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
                 const SizedBox(height: 2),
                 Text(
                   _claimedToday
-                      ? (_message.isNotEmpty
+                      ? (_rewardType == 'coins' && _message.isNotEmpty
                           ? _message
                           : (widget.isHindi ? 'कल फिर नया स्क्रैच कार्ड खुलेगा' : 'Come back tomorrow for your next reward'))
                       : (widget.isHindi ? 'वॉलेट में तुरंत कैशबैक जोड़ें' : 'Tap to scratch & credit your wallet'),
@@ -13881,17 +14211,7 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
               ],
             ),
           ),
-          if (_claimedToday && _couponCode.isNotEmpty)
-            TextButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: _couponCode));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Copied coupon code: $_couponCode')),
-                );
-              },
-              child: const Text('Copy', style: TextStyle(fontWeight: FontWeight.w800)),
-            )
-          else if (!_claimedToday)
+          if (!_claimedToday)
             FilledButton(
               onPressed: _claiming ? null : _claim,
               style: FilledButton.styleFrom(
@@ -14865,9 +15185,22 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
   final TextEditingController _bodyCtrl = TextEditingController();
   final TextEditingController _queryCtrl = TextEditingController();
   final TextEditingController _urlCtrl = TextEditingController();
+
+  // Verified Daily Coupon / Festival Deal Admin CRUD controllers
+  final TextEditingController _offerTitleCtrl = TextEditingController();
+  final TextEditingController _offerCodeCtrl = TextEditingController();
+  final TextEditingController _offerExpiryCtrl = TextEditingController();
+  final TextEditingController _offerUrlCtrl = TextEditingController();
+  final TextEditingController _offerDescCtrl = TextEditingController();
+  String _offerStore = 'Amazon';
+  int? _editingCouponId;
+  bool _sendOfferPush = true;
+  bool _savingCoupon = false;
+
   bool _sending = false;
   bool _syncingDeals = false;
   List<Map<String, dynamic>> _list = [];
+  List<Map<String, dynamic>> _coupons = [];
 
   Future<void> _syncAndPushVerifiedDeals() async {
     setState(() => _syncingDeals = true);
@@ -14904,12 +15237,27 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
     _bodyCtrl.dispose();
     _queryCtrl.dispose();
     _urlCtrl.dispose();
+    _offerTitleCtrl.dispose();
+    _offerCodeCtrl.dispose();
+    _offerExpiryCtrl.dispose();
+    _offerUrlCtrl.dispose();
+    _offerDescCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
     try {
-      final res = await http.get(Uri.parse('${widget.baseUrl}/api/notifications'));
+      final results = await Future.wait([
+        http.get(Uri.parse('${widget.baseUrl}/api/notifications')).catchError((_) => http.Response('{}', 500)),
+        http
+            .get(
+              Uri.parse('${widget.baseUrl}/api/admin/coupons'),
+              headers: {'Authorization': widget.authHeader},
+            )
+            .catchError((_) => http.Response('{}', 500)),
+      ]);
+      final res = results[0];
+      final cRes = results[1];
       if (res.statusCode == 200 && mounted) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
@@ -14917,6 +15265,84 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
               .map((e) => Map<String, dynamic>.from(e as Map))
               .toList();
         });
+      }
+      if (cRes.statusCode == 200 && mounted) {
+        final cDecoded = jsonDecode(cRes.body) as Map<String, dynamic>;
+        setState(() {
+          _coupons = (cDecoded['coupons'] as List<dynamic>? ?? [])
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveVerifiedCoupon() async {
+    if (_offerTitleCtrl.text.trim().isEmpty || _offerUrlCtrl.text.trim().isEmpty) {
+      widget.onMessage('Enter Offer Title and Affiliate Link first.');
+      return;
+    }
+    setState(() => _savingCoupon = true);
+    try {
+      final payload = {
+        'platform': _offerStore,
+        'title': _offerTitleCtrl.text.trim(),
+        'code': _offerCodeCtrl.text.trim().toUpperCase(),
+        'end_date': _offerExpiryCtrl.text.trim(),
+        'affiliate_url': _offerUrlCtrl.text.trim(),
+        'description': _offerDescCtrl.text.trim(),
+        'send_push': _sendOfferPush,
+      };
+      final res = _editingCouponId == null
+          ? await http.post(
+              Uri.parse('${widget.baseUrl}/api/admin/coupons'),
+              headers: {
+                'Authorization': widget.authHeader,
+                'Content-Type': 'application/json',
+              },
+              body: jsonEncode(payload),
+            )
+          : await http.put(
+              Uri.parse('${widget.baseUrl}/api/admin/coupons/$_editingCouponId'),
+              headers: {
+                'Authorization': widget.authHeader,
+                'Content-Type': 'application/json',
+              },
+              body: jsonEncode(payload),
+            );
+      if (res.statusCode == 200) {
+        widget.onMessage(
+          _editingCouponId == null
+              ? 'Verified coupon/deal published to Postgres & FCM!'
+              : 'Verified coupon/deal updated!',
+        );
+        _editingCouponId = null;
+        _offerTitleCtrl.clear();
+        _offerCodeCtrl.clear();
+        _offerExpiryCtrl.clear();
+        _offerUrlCtrl.clear();
+        _offerDescCtrl.clear();
+        await _load();
+      } else {
+        widget.onMessage('Save failed (${res.statusCode}). Check URL & dates.');
+      }
+    } catch (_) {
+      widget.onMessage('Network error saving verified deal.');
+    } finally {
+      if (mounted) setState(() => _savingCoupon = false);
+    }
+  }
+
+  Future<void> _deleteVerifiedCoupon(int id) async {
+    try {
+      final res = await http.delete(
+        Uri.parse('${widget.baseUrl}/api/admin/coupons/$id'),
+        headers: {'Authorization': widget.authHeader},
+      );
+      if (res.statusCode == 200) {
+        widget.onMessage('Verified coupon/deal deleted.');
+        await _load();
       }
     } catch (_) {}
   }
@@ -14998,6 +15424,188 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
           icon: const Icon(Icons.verified_rounded),
           label: Text(_syncingDeals ? 'Scanning Live Stores...' : 'Sync & Push Verified Live Deals Now'),
         ),
+        const Divider(height: 28),
+        Text(
+          _editingCouponId == null
+              ? 'Post Verified Daily Coupon / Festival Deal'
+              : 'Edit Verified Deal #$_editingCouponId',
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          value: _offerStore,
+          decoration: InputDecoration(
+            labelText: 'Store Name',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+          items: const [
+            'Amazon',
+            'Flipkart',
+            'Myntra',
+            'Ajio',
+            'Meesho',
+            'BigBasket',
+            'Blinkit',
+            'Zepto',
+            'Swiggy',
+            'Zomato',
+          ].map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
+          onChanged: (v) {
+            if (v != null) setState(() => _offerStore = v);
+          },
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _offerTitleCtrl,
+          decoration: InputDecoration(
+            labelText: 'Offer Title (e.g. Flat 20% Off Bank Cards)',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _offerCodeCtrl,
+          decoration: InputDecoration(
+            labelText: 'Real Coupon Code (Optional - leave blank for direct deal)',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _offerExpiryCtrl,
+          decoration: InputDecoration(
+            labelText: 'Expiry Date (YYYY-MM-DD, optional)',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _offerUrlCtrl,
+          decoration: InputDecoration(
+            labelText: 'Affiliate / Store Offer Link (https://...)',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _offerDescCtrl,
+          decoration: InputDecoration(
+            labelText: 'Description / Terms (optional)',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Send Verified FCM Push Notification Now', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+          value: _sendOfferPush,
+          onChanged: (v) => setState(() => _sendOfferPush = v),
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: _savingCoupon ? null : _saveVerifiedCoupon,
+                style: FilledButton.styleFrom(backgroundColor: kNavyPrimary),
+                icon: const Icon(Icons.add_task_rounded),
+                label: Text(_savingCoupon
+                    ? 'Saving...'
+                    : (_editingCouponId == null ? 'Publish Verified Offer' : 'Save Changes')),
+              ),
+            ),
+            if (_editingCouponId != null) ...[
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: () {
+                  setState(() {
+                    _editingCouponId = null;
+                    _offerTitleCtrl.clear();
+                    _offerCodeCtrl.clear();
+                    _offerExpiryCtrl.clear();
+                    _offerUrlCtrl.clear();
+                    _offerDescCtrl.clear();
+                  });
+                },
+                child: const Text('Cancel'),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text('Saved Verified Coupons & Deals (${_coupons.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        ..._coupons.map((c) {
+          final cid = (c['id'] as num).toInt();
+          final store = (c['platform'] ?? '').toString();
+          final code = (c['code'] ?? '').toString();
+          final exp = (c['end_date'] ?? '').toString();
+          return Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFFD1FAE5)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '$store · ${c['title'] ?? ''}',
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        'Code: ${code.isEmpty ? '(Direct Offer)' : code} · Exp: ${exp.isEmpty ? 'Ongoing' : exp}',
+                        style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Edit',
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  onPressed: () {
+                    setState(() {
+                      _editingCouponId = cid;
+                      _offerStore = [
+                        'Amazon',
+                        'Flipkart',
+                        'Myntra',
+                        'Ajio',
+                        'Meesho',
+                        'BigBasket',
+                        'Blinkit',
+                        'Zepto',
+                        'Swiggy',
+                        'Zomato',
+                      ].contains(store)
+                          ? store
+                          : 'Amazon';
+                      _offerTitleCtrl.text = (c['title'] ?? '').toString();
+                      _offerCodeCtrl.text = code;
+                      _offerExpiryCtrl.text = exp;
+                      _offerUrlCtrl.text = (c['affiliate_url'] ?? '').toString();
+                      _offerDescCtrl.text = (c['description'] ?? '').toString();
+                    });
+                  },
+                ),
+                IconButton(
+                  tooltip: 'Delete',
+                  icon: const Icon(Icons.delete_outline, color: Color(0xFFDC2626), size: 18),
+                  onPressed: () => _deleteVerifiedCoupon(cid),
+                ),
+              ],
+            ),
+          );
+        }),
         const SizedBox(height: 18),
         Text('Recent Broadcasts (${_list.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
         const SizedBox(height: 8),
