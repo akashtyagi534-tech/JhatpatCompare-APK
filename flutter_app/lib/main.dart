@@ -5551,6 +5551,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   String _availableApkUrl = '';
   String _availablePlayStoreUrl = kDefaultPlayStoreUrl;
   bool _availableForceUpdate = false;
+  bool _maintenanceMode = false;
+  String _maintenanceImageUrl = '';
+  bool _refreshingMaintenance = false;
   Timer? _updatePollTimer;
 
   @override
@@ -5929,11 +5932,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       _refreshAppConfig(),
       _refreshAdsConfig(),
       _fetchUnreadDealsCount(),
+      _checkForAppUpdates(),
     ]);
     _syncBannerAd();
     _loadInterstitialAd();
     await _refreshWallet();
-    await _checkForAppUpdates();
   }
 
   Future<void> _restoreAuthSession(String token) async {
@@ -6161,13 +6164,56 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     );
   }
 
+  void _applyMaintenanceState(bool enabled, String imageUrl) {
+    final locked = kAppMode != 'admin' && enabled;
+    final cleanUrl = imageUrl.trim();
+    if (!mounted) return;
+    if (locked != _maintenanceMode || cleanUrl != _maintenanceImageUrl) {
+      final becameLocked = locked && !_maintenanceMode;
+      setState(() {
+        _maintenanceMode = locked;
+        _maintenanceImageUrl = cleanUrl;
+      });
+      if (becameLocked) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    }
+  }
+
+  Future<void> _refreshMaintenanceStatus() async {
+    if (_refreshingMaintenance) return;
+    setState(() => _refreshingMaintenance = true);
+    try {
+      final res = await liveApiGet(
+        '/api/app/version',
+        query: {'app_mode': kAppMode},
+        timeout: const Duration(seconds: 20),
+      );
+      if (res.statusCode == 200 && mounted) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        _applyMaintenanceState(
+          data['maintenance_mode'] == true,
+          (data['maintenance_image_url'] ?? '').toString(),
+        );
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _refreshingMaintenance = false);
+    }
+  }
+
   Future<void> _refreshAppConfig() async {
     try {
       final res = await liveApiGet('/api/config', timeout: const Duration(seconds: 8));
       if (res.statusCode == 200 && mounted) {
+        final cfg = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
-          _appConfig = jsonDecode(res.body) as Map<String, dynamic>;
+          _appConfig = cfg;
         });
+        _applyMaintenanceState(
+          cfg['maintenance_mode'] == true,
+          (cfg['maintenance_image_url'] ?? '').toString(),
+        );
       }
     } catch (_) {}
   }
@@ -6304,6 +6350,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           }
           final remoteMsg = (data['update_message'] ?? '').toString().trim();
           if (remoteMsg.isNotEmpty) updateMessage = remoteMsg;
+          _applyMaintenanceState(
+            data['maintenance_mode'] == true,
+            (data['maintenance_image_url'] ?? '').toString(),
+          );
+          if (_maintenanceMode) {
+            return;
+          }
         }
       } catch (_) {}
 
@@ -7080,6 +7133,69 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
+    if (_maintenanceMode && kAppMode != 'admin') {
+      return PopScope(
+        canPop: false,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: SafeArea(
+            child: Column(
+              children: [
+                Expanded(
+                  child: Center(
+                    child: _maintenanceImageUrl.isNotEmpty
+                        ? Image.network(
+                            _maintenanceImageUrl,
+                            headers: kLiveNoCacheHeaders,
+                            fit: BoxFit.contain,
+                            width: double.infinity,
+                            height: double.infinity,
+                            loadingBuilder: (ctx, child, progress) {
+                              if (progress == null) return child;
+                              return const Center(
+                                child: CircularProgressIndicator(color: kGoldAccent),
+                              );
+                            },
+                            errorBuilder: (_, __, ___) => const Center(
+                              child: Icon(Icons.build_circle_outlined, color: kGoldAccent, size: 72),
+                            ),
+                          )
+                        : const Icon(Icons.build_circle_outlined, color: kGoldAccent, size: 72),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _refreshingMaintenance ? null : _refreshMaintenanceStatus,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: kGoldAccent,
+                        foregroundColor: kNavyPrimary,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: _refreshingMaintenance
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2.2, color: kNavyPrimary),
+                            )
+                          : const Icon(Icons.refresh_rounded),
+                      label: Text(
+                        _refreshingMaintenance ? 'Refreshing...' : 'Refresh',
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final serverSaved = ((_walletData['total_money_saved'] ?? _authUser?['total_money_saved'] ?? 0) as num).round();
     final totalSaved = serverSaved > _cachedTotalSaved ? serverSaved : _cachedTotalSaved;
     final pages = [
@@ -12279,6 +12395,15 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   bool _notifyUsersOnVersionSave = true;
   String _newVoucherProvider = 'manual';
 
+  // Live API Keys & System Health Monitor + Maintenance Mode
+  final TextEditingController _maintImageCtrl = TextEditingController();
+  final ImagePicker _maintImagePicker = ImagePicker();
+  bool _maintenanceMode = false;
+  bool _uploadingMaintImg = false;
+  bool _loadingHealth = false;
+  Map<String, dynamic>? _systemHealth;
+  String? _healthError;
+
   @override
   void initState() {
     super.initState();
@@ -12319,6 +12444,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _playStoreUrlCtrl.dispose();
     _apkDownloadUrlCtrl.dispose();
     _updateMsgCtrl.dispose();
+    _maintImageCtrl.dispose();
     _vBrandCtrl.dispose();
     _vTitleCtrl.dispose();
     _vActualCtrl.dispose();
@@ -12537,8 +12663,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _playStoreUrlCtrl.text = (cfg['play_store_url'] ?? kDefaultPlayStoreUrl).toString();
           _apkDownloadUrlCtrl.text = (cfg['apk_download_url'] ?? kDefaultClientApkUrl).toString();
           _updateMsgCtrl.text = (cfg['update_message'] ?? '').toString();
+          _maintenanceMode = cfg['maintenance_mode'] == true;
+          _maintImageCtrl.text = (cfg['maintenance_image_url'] ?? '').toString();
           _errorMsg = null;
         });
+        unawaited(_runLiveHealthCheck(authHeader));
         return true;
       } else if (res.statusCode == 401) {
         if (mounted) setState(() => _errorMsg = 'Galat username ya password.');
@@ -13438,13 +13567,508 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     );
   }
 
+  Future<void> _runLiveHealthCheck([String? overrideAuth]) async {
+    final auth = overrideAuth ?? _authHeader;
+    if (auth == null || _loadingHealth) return;
+    if (mounted) {
+      setState(() {
+        _loadingHealth = true;
+        _healthError = null;
+      });
+    }
+    try {
+      final res = await liveApiGet(
+        '/api/admin/system-health',
+        query: {'run_live': 'true'},
+        headers: {'Authorization': auth},
+        timeout: const Duration(seconds: 25),
+      );
+      if (!mounted) return;
+      if (res.statusCode == 200) {
+        setState(() {
+          _systemHealth = jsonDecode(res.body) as Map<String, dynamic>;
+          _healthError = null;
+        });
+      } else {
+        setState(() => _healthError = 'Health check failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _healthError = 'Network error running live health check.');
+      }
+    } finally {
+      if (mounted) setState(() => _loadingHealth = false);
+    }
+  }
+
+  Future<void> _pickAndUploadMaintenancePhoto() async {
+    final auth = _authHeader;
+    if (auth == null || _uploadingMaintImg) return;
+    try {
+      final picked = await _maintImagePicker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1440,
+        maxHeight: 2560,
+        imageQuality: 85,
+      );
+      if (picked == null) return;
+      if (mounted) setState(() => _uploadingMaintImg = true);
+      final bytes = await picked.readAsBytes();
+      final lowerPath = picked.path.toLowerCase();
+      final mime = lowerPath.endsWith('.png')
+          ? 'image/png'
+          : (lowerPath.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+      final res = await liveApiPost(
+        '/api/admin/maintenance/upload-image',
+        headers: {
+          'Authorization': auth,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'image_base64': base64Encode(bytes),
+          'mime_type': mime,
+        }),
+        timeout: const Duration(seconds: 30),
+      );
+      if (!mounted) return;
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final url = (data['maintenance_image_url'] ?? '').toString().trim();
+        setState(() {
+          _maintImageCtrl.text = url;
+        });
+        _showSnack('Maintenance photo uploaded! Tap Save to update settings.');
+      } else {
+        String detail = 'Photo upload failed (${res.statusCode})';
+        try {
+          final err = jsonDecode(res.body);
+          if (err['detail'] != null) detail = err['detail'].toString();
+        } catch (_) {}
+        _showSnack(detail);
+      }
+    } catch (_) {
+      _showSnack('Could not pick or upload image.');
+    } finally {
+      if (mounted) setState(() => _uploadingMaintImg = false);
+    }
+  }
+
+  Widget _buildStatusPill(String status, String? customLabel) {
+    final bool isOk = status == 'working';
+    final bool isWarn = status == 'warning';
+    final Color bg = isOk
+        ? const Color(0xFFDCFCE7)
+        : (isWarn ? const Color(0xFFFEF9C3) : const Color(0xFFFEE2E2));
+    final Color fg = isOk
+        ? const Color(0xFF166534)
+        : (isWarn ? const Color(0xFF854D0E) : const Color(0xFF991B1B));
+    final String emoji = isOk ? '🟢' : (isWarn ? '🟡' : '🔴');
+    final String label = (customLabel != null && customLabel.isNotEmpty)
+        ? customLabel
+        : (isOk ? 'Working' : (isWarn ? 'Not Configured' : 'Failed'));
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
+      child: Text('$emoji $label', style: TextStyle(color: fg, fontSize: 11, fontWeight: FontWeight.w800)),
+    );
+  }
+
+  Widget _buildHealthAndMaintenanceSection() {
+    final checks = (_systemHealth?['checks'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final scrapers = (_systemHealth?['store_scrapers'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final recentErrors = (_systemHealth?['recent_api_errors'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final overallStatus = (_systemHealth?['overall_status'] ?? '').toString();
+    final checkedAt = (_systemHealth?['checked_at'] ?? '').toString();
+    final previewUrl = _maintImageCtrl.text.trim();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // CARD 1: LIVE API KEYS & SYSTEM HEALTH
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFCBD5E1)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Live API Keys & System Health',
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                        ),
+                        Text(
+                          'Neon DB, Firebase FCM, Cuelinks, RapidAPI & 6 Store Scrapers',
+                          style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _loadingHealth ? null : () => _runLiveHealthCheck(),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF059669),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      minimumSize: const Size(0, 36),
+                    ),
+                    icon: _loadingHealth
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.health_and_safety_rounded, size: 16),
+                    label: Text(
+                      _loadingHealth ? 'Checking...' : 'Run Live Check',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+              if (overallStatus.isNotEmpty || checkedAt.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    if (overallStatus.isNotEmpty)
+                      _buildStatusPill(
+                        overallStatus,
+                        overallStatus == 'working'
+                            ? 'All Healthy'
+                            : (overallStatus == 'error' ? 'Failure Detected' : 'Check Warnings'),
+                      ),
+                    const SizedBox(width: 8),
+                    if (checkedAt.isNotEmpty)
+                      Expanded(
+                        child: Text(
+                          'Checked: $checkedAt',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+              if (_healthError != null) ...[
+                const SizedBox(height: 8),
+                Text(_healthError!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12)),
+              ],
+              const SizedBox(height: 12),
+              if (checks.isEmpty && _loadingHealth)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else
+                ...checks.map((c) {
+                  final st = (c['status'] ?? 'warning').toString();
+                  final badge = (c['badge'] ?? '').toString();
+                  final lat = (c['latency_ms'] ?? 0) as num;
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: st == 'error' ? const Color(0xFFFCA5A5) : const Color(0xFFE2E8F0),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                (c['name'] ?? '').toString(),
+                                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                            _buildStatusPill(st, badge),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          (c['detail'] ?? '').toString(),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: st == 'error' ? const Color(0xFF991B1B) : const Color(0xFF334155),
+                            fontWeight: st == 'error' ? FontWeight.w600 : FontWeight.normal,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Latency: ${lat > 0 ? '${lat.round()} ms' : 'instant'}',
+                          style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              if (scrapers.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                const Text(
+                  'Store Price Scraper Engine',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: scrapers.map((s) {
+                    final st = (s['status'] ?? 'warning').toString();
+                    final lat = s['latency_ms'];
+                    final latTxt = lat != null ? ' (${lat}ms)' : '';
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: st == 'working'
+                            ? const Color(0xFFF0FDF4)
+                            : (st == 'error' ? const Color(0xFFFEF2F2) : const Color(0xFFFEFCE8)),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: st == 'working'
+                              ? const Color(0xFFBBF7D0)
+                              : (st == 'error' ? const Color(0xFFFECACA) : const Color(0xFFFEF08A)),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${st == 'working' ? '🟢' : (st == 'error' ? '🔴' : '🟡')} ${s['store']}$latTxt',
+                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+                          ),
+                          SizedBox(
+                            width: 145,
+                            child: Text(
+                              (s['detail'] ?? '').toString(),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 10, color: Color(0xFF475569)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 12),
+
+        // RECENT API KEY / SYSTEM ERRORS LOG LIST
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFF5F5),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFFECACA)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Recent API Key / System Errors',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w900, color: Color(0xFF991B1B)),
+              ),
+              const SizedBox(height: 6),
+              if (recentErrors.isEmpty)
+                const Text(
+                  'No recent API key or scraper errors recorded.',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF047857), fontWeight: FontWeight.w600),
+                )
+              else
+                ...recentErrors.map(
+                  (e) => Container(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    decoration: const BoxDecoration(
+                      border: Border(bottom: BorderSide(color: Color(0xFFFEE2E2))),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '🔴 ${e['service_key'] ?? 'API'}',
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: Color(0xFF991B1B)),
+                            ),
+                            Text(
+                              (e['timestamp'] ?? '').toString(),
+                              style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          (e['error_message'] ?? '').toString(),
+                          style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 14),
+
+        // CARD 2: MAINTENANCE MODE (SERVER WORK PHOTO)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFFCD34D)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Maintenance Mode (Server Work Photo)',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavyPrimary),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'When ON, Client App locks all tabs and shows only this full-screen photo. Admin APK remains accessible.',
+                style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  _maintenanceMode ? 'Maintenance Mode: ON (Client Locked)' : 'Maintenance Mode: OFF (Live)',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13.5,
+                    color: _maintenanceMode ? const Color(0xFFB45309) : const Color(0xFF047857),
+                  ),
+                ),
+                value: _maintenanceMode,
+                onChanged: (v) => setState(() => _maintenanceMode = v),
+              ),
+              TextField(
+                controller: _maintImageCtrl,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Server Work Photo URL',
+                  filled: true,
+                  fillColor: const Color(0xFFF8FAFC),
+                  isDense: true,
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: (_busy || _uploadingMaintImg) ? null : _pickAndUploadMaintenancePhoto,
+                      icon: _uploadingMaintImg
+                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.photo_library_outlined, size: 18),
+                      label: Text(_uploadingMaintImg ? 'Uploading...' : 'Pick Photo from Gallery'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton(
+                    onPressed: _busy
+                        ? null
+                        : () => _postAdminJson(
+                              '/api/admin/maintenance',
+                              {
+                                'maintenance_mode': _maintenanceMode,
+                                'maintenance_image_url': _maintImageCtrl.text.trim(),
+                              },
+                              _maintenanceMode ? 'Maintenance Mode enabled!' : 'Maintenance Mode disabled!',
+                            ),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF059669),
+                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                    child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (previewUrl.startsWith('http://') || previewUrl.startsWith('https://'))
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    height: 180,
+                    color: const Color(0xFFF1F5F9),
+                    child: Image.network(
+                      previewUrl,
+                      headers: kLiveNoCacheHeaders,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => const Center(
+                        child: Text('Unable to load preview image.', style: TextStyle(fontSize: 12, color: Color(0xFFDC2626))),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                Container(
+                  height: 76,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: const Text(
+                    'Live Preview: Pick a photo from gallery or paste URL above',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_authHeader == null) {
       return _buildAuthView();
     }
 
-    const tabs = ['Scrapers', 'Stores', 'Payments & Ads', 'Vouchers', 'Payouts', 'Broadcasts', 'Users & Leads'];
+    const tabs = [
+      'Health & Maint',
+      'Scrapers',
+      'Stores',
+      'Payments & Ads',
+      'Vouchers',
+      'Payouts',
+      'Broadcasts',
+      'Users & Leads',
+    ];
     return Scaffold(
       appBar: AppBar(
         backgroundColor: kNavyPrimary,
@@ -13507,18 +14131,19 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
-                  if (_sectionIndex == 0) _buildScrapersSection(),
-                  if (_sectionIndex == 1) _buildStoresSection(),
-                  if (_sectionIndex == 2) _buildPaymentsAndAdsSection(),
-                  if (_sectionIndex == 3) _buildVouchersSection(),
-                  if (_sectionIndex == 4) _buildPayoutsSection(),
-                  if (_sectionIndex == 5)
+                  if (_sectionIndex == 0) _buildHealthAndMaintenanceSection(),
+                  if (_sectionIndex == 1) _buildScrapersSection(),
+                  if (_sectionIndex == 2) _buildStoresSection(),
+                  if (_sectionIndex == 3) _buildPaymentsAndAdsSection(),
+                  if (_sectionIndex == 4) _buildVouchersSection(),
+                  if (_sectionIndex == 5) _buildPayoutsSection(),
+                  if (_sectionIndex == 6)
                     AdminBroadcastsSection(
                       baseUrl: kBaseUrl,
                       authHeader: _authHeader!,
                       onMessage: _showSnack,
                     ),
-                  if (_sectionIndex == 6)
+                  if (_sectionIndex == 7)
                     AdminLeadsSection(
                       baseUrl: kBaseUrl,
                       authHeader: _authHeader!,

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections import deque
 import hashlib
 import hmac
 import html
@@ -15,8 +16,8 @@ from urllib.parse import quote, quote_plus, urlencode, urlparse
 
 import json
 import httpx
-from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -172,6 +173,12 @@ class AppConfig(Base):
     xoxoday_api_key_db = Column(String(256), default="")
     gyftr_api_key_db = Column(String(256), default="")
     admin_password_hash = Column(String(256), default="")
+
+    # Admin-Controlled Maintenance Mode & Hosted Work Photo
+    maintenance_mode = Column(Boolean, default=False)
+    maintenance_image_url = Column(Text, default="")
+    maintenance_image_b64 = Column(Text, default="")
+    maintenance_image_mime = Column(String(48), default="image/jpeg")
 
 
 class MarketplaceStore(Base):
@@ -338,6 +345,15 @@ class LiveObservedPrice(Base):
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 
+class SystemErrorLog(Base):
+    __tablename__ = "system_error_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    service_key = Column(String(80), index=True, nullable=False)
+    status = Column(String(20), default="error")
+    error_message = Column(String(500), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -353,14 +369,14 @@ async def scoped_public_cors(request: Request, call_next):
             status_code=204,
             headers={
                 "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
                 "Access-Control-Allow-Headers": "Content-Type, Authorization, Cache-Control, Pragma",
             },
         )
     response = await call_next(request)
     if request.url.path.startswith("/api/") or request.url.path == "/health":
         response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Cache-Control, Pragma"
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -414,6 +430,10 @@ def ensure_schema_migrations() -> None:
                 "ALTER TABLE app_config ADD COLUMN update_message VARCHAR(300) DEFAULT 'A new version of JhatpatCompare is available with faster live price comparisons and improved deals.'",
             ),
             ("firebase_sa_json_db", "ALTER TABLE app_config ADD COLUMN firebase_sa_json_db TEXT DEFAULT ''"),
+            ("maintenance_mode", "ALTER TABLE app_config ADD COLUMN maintenance_mode BOOLEAN DEFAULT FALSE"),
+            ("maintenance_image_url", "ALTER TABLE app_config ADD COLUMN maintenance_image_url TEXT DEFAULT ''"),
+            ("maintenance_image_b64", "ALTER TABLE app_config ADD COLUMN maintenance_image_b64 TEXT DEFAULT ''"),
+            ("maintenance_image_mime", "ALTER TABLE app_config ADD COLUMN maintenance_image_mime VARCHAR(48) DEFAULT 'image/jpeg'"),
         ]
         for col_name, ddl in migrations:
             if col_name not in cols:
@@ -820,6 +840,173 @@ def wrap_cuelinks_affiliate_url(target_url: str, cfg: AppConfig) -> str:
         return target_url
     encoded = quote(target_url, safe="")
     return f"https://linksredirect.com/?cid={quote_plus(pub_id)}&source=linkkit&url={encoded}"
+
+
+# ---------------------------------------------------------------------------
+# ADMIN LIVE SYSTEM HEALTH, API KEY TELEMETRY & ERROR LOGGING
+# ---------------------------------------------------------------------------
+RECENT_API_ERRORS_DEQUE: deque[dict[str, Any]] = deque(maxlen=20)
+_MONITORED_SCRAPER_STORES = ("Amazon", "Flipkart", "Myntra", "BigBasket", "Blinkit", "Zepto")
+SCRAPER_ENGINE_STATS: dict[str, dict[str, Any]] = {
+    store: {
+        "store": store,
+        "status": "unknown",
+        "latency_ms": None,
+        "last_checked_at": None,
+        "success_count": 0,
+        "failure_count": 0,
+        "last_error": "",
+    }
+    for store in _MONITORED_SCRAPER_STORES
+}
+
+
+def resolve_public_base_url(request: Optional[Request] = None) -> str:
+    if request is not None:
+        fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if fwd_host and "localhost" not in fwd_host.lower():
+            return f"{fwd_proto or 'https'}://{fwd_host}".rstrip("/")
+    return os.getenv("PUBLIC_BASE_URL", "https://jhatpatcompare.onrender.com").strip().rstrip("/")
+
+
+def _classify_http_key_failure(key_name: str, status_code: int, body_snippet: str = "") -> str:
+    if status_code in (401, 403):
+        return f"{key_name} failed: Invalid, expired, or unauthorized API key (HTTP {status_code})"
+    if status_code == 429:
+        return f"{key_name} failed: Quota or rate limit exceeded (HTTP 429)"
+    if status_code >= 500:
+        return f"{key_name} failed: Upstream server unavailable (HTTP {status_code})"
+    clean_snip = re.sub(r"\s+", " ", (body_snippet or "")).strip()[:120]
+    suffix = f" ({clean_snip})" if clean_snip else ""
+    return f"{key_name} failed: HTTP {status_code}{suffix}"
+
+
+def _canonical_scraper_store_name(raw_name: str) -> Optional[str]:
+    low = (raw_name or "").strip().lower()
+    if not low:
+        return None
+    for store in _MONITORED_SCRAPER_STORES:
+        if store.lower() in low:
+            return store
+    return None
+
+
+def record_api_error(service_key: str, error_message: str, status_level: str = "error") -> None:
+    clean_key = (service_key or "SYSTEM").strip()[:80]
+    clean_msg = re.sub(r"\s+", " ", (error_message or "Unknown error")).strip()[:500]
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+
+    if RECENT_API_ERRORS_DEQUE:
+        newest = RECENT_API_ERRORS_DEQUE[0]
+        if (
+            newest.get("service_key") == clean_key
+            and newest.get("error_message") == clean_msg
+            and (now_dt.timestamp() - float(newest.get("_ts") or 0.0)) < 3.0
+        ):
+            return
+
+    entry = {
+        "service_key": clean_key,
+        "status": status_level,
+        "error_message": clean_msg,
+        "timestamp": now_iso,
+        "_ts": now_dt.timestamp(),
+    }
+    RECENT_API_ERRORS_DEQUE.appendleft(entry)
+
+    try:
+        db = SessionLocal()
+        try:
+            db.add(
+                SystemErrorLog(
+                    service_key=clean_key,
+                    status=status_level[:20],
+                    error_message=clean_msg,
+                    created_at=now_dt.replace(tzinfo=None),
+                )
+            )
+            db.commit()
+            old_ids = [
+                r[0]
+                for r in db.query(SystemErrorLog.id)
+                .order_by(SystemErrorLog.id.desc())
+                .offset(50)
+                .all()
+            ]
+            if old_ids:
+                db.query(SystemErrorLog).filter(SystemErrorLog.id.in_(old_ids)).delete(
+                    synchronize_session=False
+                )
+                db.commit()
+        finally:
+            db.close()
+    except Exception:
+        pass
+
+
+def get_recent_api_errors(db: Optional[Any] = None, limit: int = 20) -> list[dict[str, Any]]:
+    if not RECENT_API_ERRORS_DEQUE:
+        own_db = db is None
+        sess = db or SessionLocal()
+        try:
+            rows = (
+                sess.query(SystemErrorLog)
+                .order_by(SystemErrorLog.id.desc())
+                .limit(limit)
+                .all()
+            )
+            for r in rows:
+                RECENT_API_ERRORS_DEQUE.append(
+                    {
+                        "service_key": r.service_key,
+                        "status": r.status or "error",
+                        "error_message": r.error_message,
+                        "timestamp": r.created_at.replace(tzinfo=timezone.utc).isoformat()
+                        if r.created_at
+                        else "",
+                        "_ts": r.created_at.timestamp() if r.created_at else 0.0,
+                    }
+                )
+        except Exception:
+            pass
+        finally:
+            if own_db:
+                sess.close()
+
+    return [
+        {
+            "service_key": e["service_key"],
+            "status": e.get("status", "error"),
+            "error_message": e["error_message"],
+            "timestamp": e["timestamp"],
+        }
+        for e in list(RECENT_API_ERRORS_DEQUE)[:limit]
+    ]
+
+
+def _record_scraper_stat(
+    store_name: str,
+    ok: bool,
+    latency_ms: Optional[int],
+    error_msg: str = "",
+) -> None:
+    canon = _canonical_scraper_store_name(store_name)
+    if not canon:
+        return
+    bucket = SCRAPER_ENGINE_STATS[canon]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    bucket["status"] = "working" if ok else "error"
+    bucket["latency_ms"] = latency_ms
+    bucket["last_checked_at"] = now_iso
+    if ok:
+        bucket["success_count"] = int(bucket.get("success_count") or 0) + 1
+        bucket["last_error"] = ""
+    else:
+        bucket["failure_count"] = int(bucket.get("failure_count") or 0) + 1
+        bucket["last_error"] = (error_msg or f"{canon} scraper failed")[:250]
+        record_api_error(f"SCRAPER_{canon.upper()}", bucket["last_error"])
 
 
 def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 0.0) -> tuple[float, float]:
@@ -2228,6 +2415,8 @@ async def fetch_rapidapi_product_photo(
                 timeout=4.5,
             )
             if resp.status_code != 200:
+                if resp.status_code in (401, 403, 429):
+                    record_api_error("RAPIDAPI_KEY", _classify_http_key_failure("RAPIDAPI_KEY", resp.status_code))
                 continue
             payload = resp.json()
             data_block = payload.get("data") if isinstance(payload, dict) else None
@@ -2490,6 +2679,8 @@ async def fetch_rapidapi_items(
         return [dict(x) for x in cached[1]]
     parsed = urlparse(endpoint_url)
     extracted: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    inferred_store = _canonical_scraper_store_name(endpoint_url)
     try:
         async with httpx.AsyncClient(timeout=6.5, follow_redirects=False) as client:
             resp = await client.get(
@@ -2509,8 +2700,17 @@ async def fetch_rapidapi_items(
                     "x-rapidapi-host": parsed.hostname or "",
                 },
             )
-            if resp.status_code != 200 or len(resp.content) > 1_200_000:
+            lat_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code != 200:
+                msg = _classify_http_key_failure("RAPIDAPI_KEY", resp.status_code, resp.text[:160])
+                record_api_error("RAPIDAPI_KEY", msg)
+                if inferred_store:
+                    _record_scraper_stat(inferred_store, False, lat_ms, msg)
                 return []
+            if len(resp.content) > 1_200_000:
+                return []
+            if inferred_store:
+                _record_scraper_stat(inferred_store, True, lat_ms)
             payload = resp.json()
             raw_list = []
             if isinstance(payload, dict):
@@ -2632,7 +2832,12 @@ async def fetch_rapidapi_items(
                     time.time() + RAPIDAPI_CACHE_TTL_SEC,
                     [dict(x) for x in extracted],
                 )
-    except Exception:
+    except Exception as exc:
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        msg = f"RAPIDAPI_KEY request failed ({parsed.hostname or 'rapidapi'}): {type(exc).__name__}: {str(exc)[:100]}"
+        record_api_error("RAPIDAPI_KEY", msg)
+        if inferred_store:
+            _record_scraper_stat(inferred_store, False, lat_ms, msg)
         return []
     return extracted
 
@@ -3040,12 +3245,16 @@ async def fetch_blinkit_live_items(
     best_in_stock_item: Optional[dict[str, Any]] = None
     best_oos_score = -1.0
     best_oos_item: Optional[dict[str, Any]] = None
+    t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=4.5, follow_redirects=False) as client:
             resp = await client.post(url, headers=headers, json={})
+        lat_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code != 200:
+            _record_scraper_stat("Blinkit", False, lat_ms, f"Blinkit search failed (HTTP {resp.status_code})")
             return []
         payload = resp.json()
+        _record_scraper_stat("Blinkit", True, lat_ms)
         snippets = ((payload.get("response") or {}).get("snippets") or []) if isinstance(payload, dict) else []
         for snip in snippets[:40]:
             if not isinstance(snip, dict):
@@ -3132,7 +3341,13 @@ async def fetch_blinkit_live_items(
                 if score > best_oos_score:
                     best_oos_score = score
                     best_oos_item = candidate
-    except Exception:
+    except Exception as exc:
+        _record_scraper_stat(
+            "Blinkit",
+            False,
+            int((time.perf_counter() - t0) * 1000),
+            f"Blinkit scraper failed: {type(exc).__name__}: {str(exc)[:100]}",
+        )
         return []
 
     chosen = best_in_stock_item if (best_in_stock_item and best_in_stock_score >= best_oos_score - 5.0) else (best_oos_item or best_in_stock_item)
@@ -3204,14 +3419,22 @@ async def fetch_flipkart_live_items(
     best_in_stock_item: Optional[dict[str, Any]] = None
     best_oos_score = -1.0
     best_oos_item: Optional[dict[str, Any]] = None
+    t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
             resp = await client.get(search_url, headers=headers)
-        if resp.status_code != 200 or len(resp.text) < 2000:
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code != 200:
+            _record_scraper_stat("Flipkart", False, lat_ms, f"Flipkart search returned HTTP {resp.status_code}")
+            return []
+        if len(resp.text) < 2000:
+            _record_scraper_stat("Flipkart", False, lat_ms, "Flipkart returned short/blocked HTML response")
             return []
         state = _extract_flipkart_initial_state(resp.text)
         if not state:
+            _record_scraper_stat("Flipkart", False, lat_ms, "Flipkart __INITIAL_STATE__ missing (possible anti-bot/CAPTCHA)")
             return []
+        _record_scraper_stat("Flipkart", True, lat_ms)
 
         for val in _iter_flipkart_product_nodes(state, limit=36):
             titles = val.get("titles") or {}
@@ -3298,7 +3521,13 @@ async def fetch_flipkart_live_items(
                 if score > best_oos_score:
                     best_oos_score = score
                     best_oos_item = candidate
-    except Exception:
+    except Exception as exc:
+        _record_scraper_stat(
+            "Flipkart",
+            False,
+            int((time.perf_counter() - t0) * 1000),
+            f"Flipkart scraper failed: {type(exc).__name__}: {str(exc)[:100]}",
+        )
         return []
 
     chosen = best_in_stock_item if (best_in_stock_item and best_in_stock_score >= best_oos_score - 5.0) else (best_oos_item or best_in_stock_item)
@@ -3419,7 +3648,13 @@ async def fetch_single_food_platform_rapidapi(
                     "x-rapidapi-host": parsed.hostname or "",
                 },
             )
-            if resp.status_code != 200 or len(resp.content) > 1_200_000:
+            if resp.status_code != 200:
+                record_api_error(
+                    "RAPIDAPI_KEY",
+                    _classify_http_key_failure(f"RAPIDAPI_KEY ({platform})", resp.status_code, resp.text[:120]),
+                )
+                return []
+            if len(resp.content) > 1_200_000:
                 return []
             payload = resp.json()
             raw_list: list[Any] = []
@@ -3967,19 +4202,27 @@ async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False
     ]
     verified_offers: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+    cue_errors: list[str] = []
+    any_cue_ok = False
 
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
         async def _fetch_cue_endpoint(url: str, hdrs: dict[str, str], is_campaign: bool) -> list[dict[str, Any]]:
+            nonlocal any_cue_ok
             out: list[dict[str, Any]] = []
             try:
                 resp = await client.get(url, headers=hdrs)
-                if resp.status_code != 200 or len(resp.content) > 2_000_000:
+                if resp.status_code != 200:
+                    cue_errors.append(_classify_http_key_failure("CUELINKS_API_KEY", resp.status_code, resp.text[:120]))
+                    return []
+                any_cue_ok = True
+                if len(resp.content) > 2_000_000:
                     return []
                 for rec in _extract_cuelinks_records(resp.json()):
                     parsed = _parse_cuelinks_raw_item(rec, cfg, is_campaign=is_campaign)
                     if parsed:
                         out.append(parsed)
-            except Exception:
+            except Exception as exc:
+                cue_errors.append(f"CUELINKS_API_KEY failed: {type(exc).__name__}: {str(exc)[:100]}")
                 return []
             return out
 
@@ -3996,6 +4239,9 @@ async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False
                     continue
                 seen_keys.add(dedup_key)
                 verified_offers.append(parsed)
+
+    if not any_cue_ok and cue_errors:
+        record_api_error("CUELINKS_API_KEY", cue_errors[0])
 
     verified_coupons = [o for o in verified_offers if o.get("code")]
     _CUELINKS_LIVE_CACHE.update(
@@ -4540,6 +4786,8 @@ async def get_app_version(app_mode: str = "client"):
         return {
             "latest_app_version": latest_ver,
             "force_update": bool(cfg.force_update),
+            "maintenance_mode": bool(getattr(cfg, "maintenance_mode", False)),
+            "maintenance_image_url": (getattr(cfg, "maintenance_image_url", "") or "").strip(),
             "play_store_url": (cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip(),
             "apk_download_url": active_apk,
             "client_apk_download_url": client_apk,
@@ -4615,6 +4863,8 @@ def get_app_config():
         ad_payload = build_public_ad_settings_payload(cfg)
         return {
             "app_name": "JhatpatCompare",
+            "maintenance_mode": bool(getattr(cfg, "maintenance_mode", False)),
+            "maintenance_image_url": (getattr(cfg, "maintenance_image_url", "") or "").strip(),
             "enable_ads": ad_payload["enable_ads"],
             "ads_enabled": ad_payload["ads_enabled"],
             "admob_app_id": ad_payload["admob_app_id"],
@@ -6345,6 +6595,170 @@ def request_withdrawal(request: Request, device_id: str = Form(...), upi_id: str
         db.close()
 
 
+ADMIN_DASHBOARD_EXTRA_JS = """
+<script>
+function badgeForStatus(status, customLabel) {
+  if (status === 'working') {
+    return '<span style="display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#dcfce7;color:#166534;">&#128994; ' + (customLabel || 'Working') + '</span>';
+  }
+  if (status === 'warning') {
+    return '<span style="display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#fef9c3;color:#854d0e;">&#128993; ' + (customLabel || 'Not Configured') + '</span>';
+  }
+  return '<span style="display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#fee2e2;color:#991b1b;">&#128308; ' + (customLabel || 'Failed') + '</span>';
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function runLiveHealthCheck() {
+  const btn = document.getElementById('btn-run-health');
+  const summaryEl = document.getElementById('health-summary-pill');
+  const checksEl = document.getElementById('health-checks-grid');
+  const scrapersEl = document.getElementById('health-scrapers-grid');
+  const errorsEl = document.getElementById('health-errors-list');
+  const timeEl = document.getElementById('health-checked-at');
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Running Live Check...'; }
+  try {
+    const resp = await fetch('/api/admin/system-health?run_live=true', { credentials: 'same-origin' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+
+    if (timeEl) timeEl.textContent = 'Last checked: ' + (data.checked_at || '');
+    if (summaryEl) {
+      const s = data.summary || {};
+      const label = data.overall_status === 'working'
+        ? 'All Systems Working (' + (s.working || 0) + '/' + (s.total || 0) + ')'
+        : data.overall_status === 'error'
+          ? (s.error || 0) + ' Failed / ' + (s.warning || 0) + ' Warning'
+          : (s.working || 0) + ' Working · ' + (s.warning || 0) + ' Not Configured';
+      summaryEl.innerHTML = badgeForStatus(data.overall_status, label);
+    }
+
+    if (checksEl) {
+      checksEl.innerHTML = (data.checks || []).map(function(c) {
+        const lat = (c.latency_ms !== null && c.latency_ms !== undefined && c.latency_ms > 0) ? (c.latency_ms + ' ms') : 'instant';
+        return '<div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px;background:#f8fafc;">'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">'
+          + '<strong style="font-size:13px;color:#0f172a;">' + escapeHtml(c.name) + '</strong>'
+          + badgeForStatus(c.status, c.badge)
+          + '</div>'
+          + '<div style="font-size:12px;color:#334155;line-height:1.45;margin-bottom:4px;">' + escapeHtml(c.detail) + '</div>'
+          + '<div class="mono" style="font-size:11px;color:#64748b;">Latency: ' + escapeHtml(lat) + '</div>'
+          + '</div>';
+      }).join('');
+    }
+
+    if (scrapersEl) {
+      scrapersEl.innerHTML = (data.store_scrapers || []).map(function(st) {
+        const lat = (st.latency_ms !== null && st.latency_ms !== undefined) ? (' · ' + st.latency_ms + ' ms') : '';
+        return '<div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 11px;background:#ffffff;">'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+          + '<strong style="font-size:12.5px;">' + escapeHtml(st.store) + '</strong>'
+          + badgeForStatus(st.status, st.badge)
+          + '</div>'
+          + '<div style="font-size:11.5px;color:#475569;line-height:1.35;">' + escapeHtml(st.detail) + escapeHtml(lat) + '</div>'
+          + '</div>';
+      }).join('');
+    }
+
+    if (errorsEl) {
+      const errs = data.recent_api_errors || [];
+      if (!errs.length) {
+        errorsEl.innerHTML = '<div style="color:#059669;font-size:12.5px;font-weight:600;padding:8px 0;">No recent API key or system errors logged.</div>';
+      } else {
+        errorsEl.innerHTML = errs.map(function(e) {
+          return '<div style="padding:8px 10px;border-bottom:1px solid #fee2e2;font-size:12px;">'
+            + '<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:2px;">'
+            + '<strong style="color:#991b1b;">&#128308; ' + escapeHtml(e.service_key) + '</strong>'
+            + '<span class="mono" style="color:#64748b;font-size:11px;">' + escapeHtml(e.timestamp) + '</span>'
+            + '</div>'
+            + '<div style="color:#334155;">' + escapeHtml(e.error_message) + '</div>'
+            + '</div>';
+        }).join('');
+      }
+    }
+  } catch (err) {
+    if (summaryEl) summaryEl.innerHTML = badgeForStatus('error', 'Check Error: ' + err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Run Live Check'; }
+  }
+}
+
+async function uploadMaintenancePhoto(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+  const st = document.getElementById('maint-status-msg');
+  if (st) { st.style.color = '#0369a1'; st.textContent = 'Uploading photo to Render DB...'; }
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    const resp = await fetch('/api/admin/maintenance/upload-image', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: fd
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || ('HTTP ' + resp.status));
+    const urlInput = document.getElementById('maint_url');
+    if (urlInput) urlInput.value = data.maintenance_image_url || '';
+    updateMaintPreview(data.maintenance_image_url || '');
+    if (st) { st.style.color = '#059669'; st.textContent = 'Photo uploaded & saved! Toggle Maintenance Mode ON and click Save to activate.'; }
+  } catch (err) {
+    if (st) { st.style.color = '#dc2626'; st.textContent = 'Upload failed: ' + err.message; }
+  }
+}
+
+function updateMaintPreview(url) {
+  const img = document.getElementById('maint_preview');
+  const empty = document.getElementById('maint_preview_empty');
+  const clean = (url || '').trim();
+  if (!img || !empty) return;
+  if (clean && (clean.startsWith('http://') || clean.startsWith('https://'))) {
+    img.src = clean;
+    img.style.display = 'block';
+    empty.style.display = 'none';
+  } else {
+    img.style.display = 'none';
+    empty.style.display = 'block';
+  }
+}
+
+async function saveMaintenanceSettings() {
+  const st = document.getElementById('maint-status-msg');
+  const modeEl = document.getElementById('maint_mode');
+  const urlEl = document.getElementById('maint_url');
+  if (st) { st.style.color = '#0369a1'; st.textContent = 'Saving Maintenance Mode settings...'; }
+  try {
+    const resp = await fetch('/api/admin/maintenance', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        maintenance_mode: !!(modeEl && modeEl.checked),
+        maintenance_image_url: (urlEl && urlEl.value || '').trim()
+      })
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || ('HTTP ' + resp.status));
+    if (st) { st.style.color = '#059669'; st.textContent = data.message || 'Saved!'; }
+  } catch (err) {
+    if (st) { st.style.color = '#dc2626'; st.textContent = 'Save failed: ' + err.message; }
+  }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+  runLiveHealthCheck();
+});
+</script>
+"""
+
+
 # ---------------------------------------------------------------------------
 # Password-Protected Master Web Admin Dashboard (/admin)
 # ---------------------------------------------------------------------------
@@ -6499,6 +6913,57 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
       </div>
       <div class="sub">Repo: <strong>akashtyagi534-tech/JhatpatCompare-APK</strong></div>
     </header>
+
+    <div class="card" style="border-left:4px solid #059669;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0;">0A. Live API Keys &amp; System Health</h2>
+          <div id="health-checked-at" class="sub">Running initial live diagnostic checks...</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span id="health-summary-pill">Checking...</span>
+          <button type="button" id="btn-run-health" onclick="runLiveHealthCheck()">Run Live Check</button>
+        </div>
+      </div>
+      <div id="health-checks-grid" class="grid" style="margin-bottom:16px;">
+        <div class="empty">Checking DATABASE_URL, Firebase FCM, Cuelinks, RapidAPI &amp; Store Scrapers...</div>
+      </div>
+      <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">Store Price Scraper Engine (Amazon, Flipkart, Myntra, BigBasket, Blinkit, Zepto)</div>
+      <div id="health-scrapers-grid" class="grid" style="margin-bottom:16px;"></div>
+      <div style="background:#fff5f5;border:1px solid #fecaca;border-radius:10px;padding:12px;">
+        <div style="font-size:13px;font-weight:700;color:#991b1b;margin-bottom:6px;">Recent API Key / System Errors (Last 20)</div>
+        <div id="health-errors-list">Loading error logs...</div>
+      </div>
+    </div>
+
+    <div class="card" style="border-left:4px solid #d97706;">
+      <h2>0B. Maintenance Mode (Server Work Photo)</h2>
+      <div class="grid" style="align-items:start;">
+        <div>
+          <div class="checks" style="margin-top:0;">
+            <label style="font-weight:700;font-size:13px;">
+              <input type="checkbox" id="maint_mode" {'checked' if getattr(cfg, 'maintenance_mode', False) else ''} />
+              Enable Maintenance Mode (Locks Client App Tabs; Admin APK stays accessible)
+            </label>
+          </div>
+          <label>Custom Server Work Photo URL</label>
+          <input type="url" id="maint_url" value="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" oninput="updateMaintPreview(this.value)" placeholder="https://jhatpatcompare.onrender.com/api/maintenance/image or external image URL" />
+          <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center;">
+            <input type="file" id="maint_file" accept="image/*" style="display:none" onchange="uploadMaintenancePhoto(this)" />
+            <button type="button" style="background:#0f172a;" onclick="document.getElementById('maint_file').click()">Pick Photo from Gallery</button>
+            <button type="button" onclick="saveMaintenanceSettings()">Save</button>
+          </div>
+          <div id="maint-status-msg" style="margin-top:8px;font-size:12.5px;font-weight:600;color:#475569;"></div>
+        </div>
+        <div>
+          <label>Live Photo Preview</label>
+          <div style="border:1px dashed #cbd5e1;border-radius:12px;padding:10px;background:#f8fafc;min-height:140px;display:flex;align-items:center;justify-content:center;">
+            <img id="maint_preview" src="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" alt="Maintenance Preview" style="max-height:200px;max-width:100%;border-radius:8px;display:{'block' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'none'};" />
+            <div id="maint_preview_empty" class="sub" style="display:{'none' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'block'};">No photo selected yet. Pick a photo from gallery or paste an image URL.</div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div class="card">
       <h2>1. Marketplace Scrapers, Cuelinks Commission &amp; Dynamic Markup</h2>
@@ -6743,6 +7208,7 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
       </form>
     </div>
   </div>
+  {ADMIN_DASHBOARD_EXTRA_JS}
 </body>
 </html>"""
     finally:
@@ -7095,11 +7561,15 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "apk_download_url": (getattr(cfg, "apk_download_url", None) or DEFAULT_CLIENT_APK_URL).strip(),
                 "admin_apk_download_url": (getattr(cfg, "admin_apk_download_url", None) or DEFAULT_ADMIN_APK_URL).strip(),
                 "auto_sync_github_releases": True if getattr(cfg, "auto_sync_github_releases", None) is None else bool(cfg.auto_sync_github_releases),
+                "maintenance_mode": bool(getattr(cfg, "maintenance_mode", False)),
+                "maintenance_image_url": (getattr(cfg, "maintenance_image_url", "") or "").strip(),
                 "update_message": (cfg.update_message or "").strip()
                 or "A new version of JhatpatCompare is available with faster live price comparisons and improved deals.",
                 "secrets": {
+                    "database_url": "env" if not DATABASE_URL.startswith("sqlite") else "none",
                     "rapidapi": secret_state("RAPIDAPI_KEY", cfg.rapidapi_key_db),
                     "cuelinks": secret_state("CUELINKS_API_KEY", cfg.cuelinks_api_key_db),
+                    "cuelinks_pub_id": secret_state("CUELINKS_PUB_ID", cfg.cuelinks_pub_id),
                     "firebase_fcm": secret_state("FIREBASE_SERVICE_ACCOUNT_JSON", getattr(cfg, "firebase_sa_json_db", "")),
                     "razorpay": secret_state("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db),
                     "woohoo": secret_state("WOOHOO_API_KEY", cfg.woohoo_api_key_db),
@@ -7926,6 +8396,600 @@ async def api_save_app_version(request: Request, _admin: str = Depends(verify_ad
         db.close()
 
 
+@app.get("/api/maintenance/image")
+def get_public_maintenance_image():
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        raw_b64 = (getattr(cfg, "maintenance_image_b64", "") or "").strip() if cfg else ""
+        if not raw_b64:
+            raise HTTPException(status_code=404, detail="No uploaded maintenance image found.")
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception:
+            raise HTTPException(status_code=404, detail="Corrupted maintenance image data.")
+        mime = (getattr(cfg, "maintenance_image_mime", "") or "image/jpeg").strip()
+        if not mime.startswith("image/"):
+            mime = "image/jpeg"
+        return Response(
+            content=raw_bytes,
+            media_type=mime,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
+    finally:
+        db.close()
+
+
+def _detect_uploaded_image_mime(raw_bytes: bytes, declared_mime: str = "") -> str:
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if declared_mime in ("image/jpeg", "image/jpg", "image/png", "image/webp"):
+        return "image/jpeg" if declared_mime == "image/jpg" else declared_mime
+    return ""
+
+
+@app.post("/api/admin/maintenance/upload-image")
+async def admin_upload_maintenance_image(
+    request: Request,
+    _admin: str = Depends(verify_admin),
+):
+    raw_bytes = b""
+    declared_mime = ""
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        up_file = form.get("file")
+        if up_file is None or not hasattr(up_file, "read"):
+            raise HTTPException(status_code=400, detail="Missing image file in upload form.")
+        raw_bytes = await up_file.read()
+        declared_mime = str(getattr(up_file, "content_type", "") or "").lower()
+    else:
+        body = await request.json()
+        raw_b64 = str(body.get("image_base64") or "").strip()
+        if raw_b64.startswith("data:"):
+            parts = raw_b64.split(",", 1)
+            if len(parts) == 2:
+                hdr, raw_b64 = parts
+                if "image/png" in hdr.lower():
+                    declared_mime = "image/png"
+                elif "image/webp" in hdr.lower():
+                    declared_mime = "image/webp"
+                else:
+                    declared_mime = "image/jpeg"
+        if not raw_b64:
+            raise HTTPException(status_code=400, detail="Missing image data.")
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 image payload.")
+        declared_mime = declared_mime or str(body.get("mime_type") or "image/jpeg").lower()
+
+    if not raw_bytes or len(raw_bytes) > 3_500_000:
+        raise HTTPException(status_code=400, detail="Image must be non-empty and under 3.5 MB.")
+
+    detected_mime = _detect_uploaded_image_mime(raw_bytes, declared_mime)
+    if not detected_mime:
+        raise HTTPException(status_code=400, detail="Unsupported image format. Please use JPG, PNG, or WEBP.")
+
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+    public_base = resolve_public_base_url(request)
+    public_img_url = f"{public_base}/api/maintenance/image?v={int(time.time())}"
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.maintenance_image_b64 = b64_str
+        cfg.maintenance_image_mime = detected_mime
+        cfg.maintenance_image_url = public_img_url
+        db.commit()
+        return {
+            "status": "ok",
+            "maintenance_image_url": public_img_url,
+            "mime_type": detected_mime,
+            "size_bytes": len(raw_bytes),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/maintenance")
+async def admin_save_maintenance_settings(
+    request: Request,
+    _admin: str = Depends(verify_admin),
+):
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        body = await request.json()
+        maint_mode = bool(body.get("maintenance_mode", False))
+        maint_url = str(body.get("maintenance_image_url") or "").strip()[:1000]
+    else:
+        form = await request.form()
+        raw_toggle = str(form.get("maintenance_mode") or "").strip().lower()
+        maint_mode = raw_toggle in ("1", "true", "on", "yes")
+        maint_url = str(form.get("maintenance_image_url") or "").strip()[:1000]
+
+    if maint_url and not is_safe_http_url(maint_url):
+        raise HTTPException(status_code=400, detail="Maintenance Image URL must start with http:// or https://.")
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        cfg.maintenance_mode = maint_mode
+        cfg.maintenance_image_url = maint_url
+        db.commit()
+        return {
+            "status": "ok",
+            "maintenance_mode": bool(cfg.maintenance_mode),
+            "maintenance_image_url": (cfg.maintenance_image_url or "").strip(),
+            "message": "Maintenance Mode enabled!" if cfg.maintenance_mode else "Maintenance Mode disabled — Client App unlocked!",
+        }
+    finally:
+        db.close()
+
+
+async def run_live_system_health_checks(
+    db: Any,
+    cfg: AppConfig,
+    run_live: bool = True,
+) -> dict[str, Any]:
+    checked_at = datetime.now(timezone.utc).isoformat()
+    checks: list[dict[str, Any]] = []
+
+    # 1. DATABASE_URL (Neon PostgreSQL / DB Ping + Table Health)
+    db_t0 = time.perf_counter()
+    try:
+        db.execute(text("SELECT 1"))
+        user_cnt = db.query(UserWallet).count()
+        coupon_cnt = db.query(PromoCoupon).count()
+        store_cnt = db.query(MarketplaceStore).count()
+        db_lat = int((time.perf_counter() - db_t0) * 1000)
+        if DATABASE_URL.startswith("sqlite"):
+            checks.append(
+                {
+                    "id": "database_url",
+                    "name": "DATABASE_URL (Neon PostgreSQL)",
+                    "category": "Database",
+                    "status": "warning",
+                    "badge": "Not Configured",
+                    "latency_ms": db_lat,
+                    "last_checked_at": checked_at,
+                    "detail": f"Running local SQLite fallback (set Neon DATABASE_URL env on Render). Tables: {user_cnt} users, {store_cnt} stores, {coupon_cnt} coupons.",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "id": "database_url",
+                    "name": "DATABASE_URL (Neon PostgreSQL)",
+                    "category": "Database",
+                    "status": "working",
+                    "badge": "Working",
+                    "latency_ms": db_lat,
+                    "last_checked_at": checked_at,
+                    "detail": f"PostgreSQL SELECT 1 healthy · {user_cnt} users, {store_cnt} stores, {coupon_cnt} coupons.",
+                }
+            )
+    except Exception as exc:
+        db_lat = int((time.perf_counter() - db_t0) * 1000)
+        msg = f"DATABASE_URL failed: {type(exc).__name__}: {str(exc)[:160]}"
+        record_api_error("DATABASE_URL", msg)
+        checks.append(
+            {
+                "id": "database_url",
+                "name": "DATABASE_URL (Neon PostgreSQL)",
+                "category": "Database",
+                "status": "error",
+                "badge": "Failed",
+                "latency_ms": db_lat,
+                "last_checked_at": checked_at,
+                "detail": msg,
+            }
+        )
+
+    # 2. FIREBASE_SERVICE_ACCOUNT_JSON (FCM Push Notifications)
+    fcm_t0 = time.perf_counter()
+    raw_sa = _resolve_firebase_service_account_raw(cfg)
+    if not raw_sa:
+        checks.append(
+            {
+                "id": "firebase_fcm",
+                "name": "FIREBASE_SERVICE_ACCOUNT_JSON (FCM Push)",
+                "category": "Push Notifications",
+                "status": "warning",
+                "badge": "Not Configured",
+                "latency_ms": 0,
+                "last_checked_at": checked_at,
+                "detail": "FIREBASE_SERVICE_ACCOUNT_JSON is not configured (price drop & deal push disabled).",
+            }
+        )
+    else:
+        fcm_ok, proj_id, _tok, fcm_err = await asyncio.to_thread(_validate_firebase_sa_details, cfg)
+        fcm_lat = int((time.perf_counter() - fcm_t0) * 1000)
+        if fcm_ok:
+            checks.append(
+                {
+                    "id": "firebase_fcm",
+                    "name": "FIREBASE_SERVICE_ACCOUNT_JSON (FCM Push)",
+                    "category": "Push Notifications",
+                    "status": "working",
+                    "badge": "Working",
+                    "latency_ms": fcm_lat,
+                    "last_checked_at": checked_at,
+                    "detail": f"Service Account JSON & private key valid; FCM OAuth token verified (project: {proj_id}).",
+                }
+            )
+        else:
+            msg = f"FIREBASE_SERVICE_ACCOUNT_JSON failed: {fcm_err}"
+            record_api_error("FIREBASE_SERVICE_ACCOUNT_JSON", msg)
+            checks.append(
+                {
+                    "id": "firebase_fcm",
+                    "name": "FIREBASE_SERVICE_ACCOUNT_JSON (FCM Push)",
+                    "category": "Push Notifications",
+                    "status": "error",
+                    "badge": "Failed",
+                    "latency_ms": fcm_lat,
+                    "last_checked_at": checked_at,
+                    "detail": msg,
+                }
+            )
+
+    # 3 & 4 & 5 & 6 Concurrent Live HTTP Checks (Cuelinks, RapidAPI, Blinkit, Flipkart)
+    cue_key = resolve_secret("CUELINKS_API_KEY", cfg.cuelinks_api_key_db)
+    pub_id = (os.getenv("CUELINKS_PUB_ID", "").strip() or (cfg.cuelinks_pub_id or "").strip())
+    rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+    rapid_probe_url = (cfg.grocery_scraper_url or "https://real-time-product-search.p.rapidapi.com/search").strip()
+
+    async def _check_cuelinks(client: httpx.AsyncClient) -> dict[str, Any]:
+        if not cue_key:
+            return {
+                "id": "cuelinks_api_key",
+                "name": "CUELINKS_API_KEY (Cuelinks Live Offers)",
+                "category": "Offers & Coupons",
+                "status": "warning",
+                "badge": "Not Configured",
+                "latency_ms": 0,
+                "last_checked_at": checked_at,
+                "detail": "CUELINKS_API_KEY is not configured (live Cuelinks promo codes & campaigns disabled).",
+            }
+        t0 = time.perf_counter()
+        try:
+            resp = await client.get(
+                "https://www.cuelinks.com/api/v2/offers.json?per_page=1",
+                headers={"Authorization": f'Token token="{cue_key}"', "Accept": "application/json"},
+            )
+            if resp.status_code == 404:
+                resp = await client.get(
+                    "https://www.cuelinks.com/api/v2/campaigns.json?per_page=1",
+                    headers={"Authorization": f'Token token="{cue_key}"', "Accept": "application/json"},
+                )
+            lat = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                recs = _extract_cuelinks_records(resp.json())
+                return {
+                    "id": "cuelinks_api_key",
+                    "name": "CUELINKS_API_KEY (Cuelinks Live Offers)",
+                    "category": "Offers & Coupons",
+                    "status": "working",
+                    "badge": "Working",
+                    "latency_ms": lat,
+                    "last_checked_at": checked_at,
+                    "detail": f"Cuelinks live API key authenticated & responding (HTTP 200, sample records: {len(recs)}).",
+                }
+            msg = _classify_http_key_failure("CUELINKS_API_KEY", resp.status_code, resp.text[:140])
+            record_api_error("CUELINKS_API_KEY", msg)
+            return {
+                "id": "cuelinks_api_key",
+                "name": "CUELINKS_API_KEY (Cuelinks Live Offers)",
+                "category": "Offers & Coupons",
+                "status": "error",
+                "badge": "Failed",
+                "latency_ms": lat,
+                "last_checked_at": checked_at,
+                "detail": msg,
+            }
+        except Exception as exc:
+            lat = int((time.perf_counter() - t0) * 1000)
+            msg = f"CUELINKS_API_KEY failed: {type(exc).__name__}: {str(exc)[:140]}"
+            record_api_error("CUELINKS_API_KEY", msg)
+            return {
+                "id": "cuelinks_api_key",
+                "name": "CUELINKS_API_KEY (Cuelinks Live Offers)",
+                "category": "Offers & Coupons",
+                "status": "error",
+                "badge": "Failed",
+                "latency_ms": lat,
+                "last_checked_at": checked_at,
+                "detail": msg,
+            }
+
+    async def _check_rapidapi(client: httpx.AsyncClient) -> dict[str, Any]:
+        if not rapid_key:
+            return {
+                "id": "rapidapi_key",
+                "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                "category": "Price & Food APIs",
+                "status": "warning",
+                "badge": "Not Configured",
+                "latency_ms": 0,
+                "last_checked_at": checked_at,
+                "detail": "RAPIDAPI_KEY is not configured (food delivery live results disabled; grocery/e-comm use direct scrapers + catalog).",
+            }
+        if not is_safe_public_https_url(rapid_probe_url):
+            return {
+                "id": "rapidapi_key",
+                "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                "category": "Price & Food APIs",
+                "status": "warning",
+                "badge": "Warning",
+                "latency_ms": 0,
+                "last_checked_at": checked_at,
+                "detail": "RAPIDAPI_KEY saved, but RapidAPI scraper URL is blank or invalid.",
+            }
+        parsed = urlparse(rapid_probe_url)
+        t0 = time.perf_counter()
+        try:
+            resp = await client.get(
+                rapid_probe_url,
+                params={"q": "amul milk", "query": "amul milk", "country": "IN", "limit": "1"},
+                headers={"x-rapidapi-key": rapid_key, "x-rapidapi-host": parsed.hostname or ""},
+            )
+            lat = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                if not cfg.enable_rapidapi_scraper:
+                    return {
+                        "id": "rapidapi_key",
+                        "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                        "category": "Price & Food APIs",
+                        "status": "warning",
+                        "badge": "Toggle Off",
+                        "latency_ms": lat,
+                        "last_checked_at": checked_at,
+                        "detail": "RAPIDAPI_KEY valid (HTTP 200), but 'Enable Unified RapidAPI Scraper' switch is currently OFF.",
+                    }
+                return {
+                    "id": "rapidapi_key",
+                    "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                    "category": "Price & Food APIs",
+                    "status": "working",
+                    "badge": "Working",
+                    "latency_ms": lat,
+                    "last_checked_at": checked_at,
+                    "detail": f"RAPIDAPI_KEY authenticated live ({parsed.hostname}, HTTP 200).",
+                }
+            msg = _classify_http_key_failure("RAPIDAPI_KEY", resp.status_code, resp.text[:140])
+            record_api_error("RAPIDAPI_KEY", msg)
+            return {
+                "id": "rapidapi_key",
+                "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                "category": "Price & Food APIs",
+                "status": "error",
+                "badge": "Failed",
+                "latency_ms": lat,
+                "last_checked_at": checked_at,
+                "detail": msg,
+            }
+        except Exception as exc:
+            lat = int((time.perf_counter() - t0) * 1000)
+            msg = f"RAPIDAPI_KEY failed: {type(exc).__name__}: {str(exc)[:140]}"
+            record_api_error("RAPIDAPI_KEY", msg)
+            return {
+                "id": "rapidapi_key",
+                "name": "RAPIDAPI_KEY (Quick-Commerce / Food Live APIs)",
+                "category": "Price & Food APIs",
+                "status": "error",
+                "badge": "Failed",
+                "latency_ms": lat,
+                "last_checked_at": checked_at,
+                "detail": msg,
+            }
+
+    async def _probe_blinkit(client: httpx.AsyncClient) -> None:
+        t0 = time.perf_counter()
+        try:
+            resp = await client.post(
+                "https://blinkit.com/v1/layout/search?q=amul%20taaza&search_type=type_to_search",
+                headers={
+                    "lat": "23.1815",
+                    "lon": "79.9864",
+                    "app_client": "consumer_web",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36",
+                },
+                json={},
+            )
+            lat = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                snips = ((resp.json().get("response") or {}).get("snippets") or [])
+                if isinstance(snips, list) and len(snips) > 0:
+                    _record_scraper_stat("Blinkit", True, lat)
+                    return
+                _record_scraper_stat("Blinkit", False, lat, "Blinkit API returned HTTP 200 with 0 product snippets")
+            else:
+                _record_scraper_stat("Blinkit", False, lat, f"Blinkit API returned HTTP {resp.status_code}")
+        except Exception as exc:
+            _record_scraper_stat("Blinkit", False, int((time.perf_counter() - t0) * 1000), f"Blinkit failed: {type(exc).__name__}")
+
+    async def _probe_flipkart(client: httpx.AsyncClient) -> None:
+        t0 = time.perf_counter()
+        try:
+            resp = await client.get(
+                "https://www.flipkart.com/search?q=amul+taaza+milk",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
+                    "Accept-Language": "en-IN,en;q=0.9",
+                },
+            )
+            lat = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code != 200:
+                _record_scraper_stat("Flipkart", False, lat, f"Flipkart search returned HTTP {resp.status_code}")
+            elif "window.__INITIAL_STATE__" not in resp.text:
+                _record_scraper_stat("Flipkart", False, lat, "Flipkart anti-bot/CAPTCHA page returned (missing product state)")
+            else:
+                _record_scraper_stat("Flipkart", True, lat)
+        except Exception as exc:
+            _record_scraper_stat("Flipkart", False, int((time.perf_counter() - t0) * 1000), f"Flipkart failed: {type(exc).__name__}")
+
+    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+        cue_check, rapid_check, *_ = await asyncio.gather(
+            _check_cuelinks(client),
+            _check_rapidapi(client),
+            *([_probe_blinkit(client), _probe_flipkart(client)] if run_live else []),
+        )
+
+    # 4. CUELINKS_PUB_ID
+    if not pub_id:
+        pub_check = {
+            "id": "cuelinks_pub_id",
+            "name": "CUELINKS_PUB_ID (Affiliate Tracking)",
+            "category": "Affiliate Commission",
+            "status": "warning",
+            "badge": "Not Configured",
+            "latency_ms": 0,
+            "last_checked_at": checked_at,
+            "detail": "CUELINKS_PUB_ID not set — outgoing links open store URLs directly without affiliate attribution.",
+        }
+    elif not re.match(r"^[0-9A-Za-z_-]{3,32}$", pub_id):
+        pub_check = {
+            "id": "cuelinks_pub_id",
+            "name": "CUELINKS_PUB_ID (Affiliate Tracking)",
+            "category": "Affiliate Commission",
+            "status": "warning",
+            "badge": "Warning",
+            "latency_ms": 0,
+            "last_checked_at": checked_at,
+            "detail": "CUELINKS_PUB_ID looks malformed — verify numeric Publisher ID from Cuelinks.",
+        }
+    else:
+        pub_check = {
+            "id": "cuelinks_pub_id",
+            "name": "CUELINKS_PUB_ID (Affiliate Tracking)",
+            "category": "Affiliate Commission",
+            "status": "working",
+            "badge": "Working",
+            "latency_ms": 0,
+            "last_checked_at": checked_at,
+            "detail": f"Publisher ID configured ({pub_id[:3]}***) — linksredirect.com wrapping enabled.",
+        }
+
+    checks.extend([cue_check, pub_check, rapid_check])
+
+    # 6. Store Price Scraper Engine (Amazon, Flipkart, Myntra, BigBasket, Blinkit, Zepto)
+    db_stores = {s.name.lower(): s for s in db.query(MarketplaceStore).all()}
+    rapid_is_working = rapid_check["status"] == "working"
+    rapid_is_error = rapid_check["status"] == "error"
+    store_scrapers: list[dict[str, Any]] = []
+    for st_name in _MONITORED_SCRAPER_STORES:
+        stat = dict(SCRAPER_ENGINE_STATS[st_name])
+        db_row = db_stores.get(st_name.lower())
+        has_override = bool(db_row and (db_row.override_api_url or "").strip())
+        if st_name in ("Blinkit", "Flipkart"):
+            # Direct live server-side fetchers
+            st_status = stat["status"] if stat["status"] in ("working", "error") else "warning"
+            st_detail = (
+                stat["last_error"]
+                if st_status == "error"
+                else (
+                    f"Direct live server API OK ({stat['success_count']} ok / {stat['failure_count']} fail)"
+                    if st_status == "working"
+                    else "Not checked yet — tap Run Live Check"
+                )
+            )
+        else:
+            # RapidAPI / Store Override / On-device live observer stores
+            if stat["status"] == "error":
+                st_status = "error"
+                st_detail = stat["last_error"]
+            elif has_override and stat["status"] == "unknown":
+                st_status = "working"
+                st_detail = "Store override endpoint configured"
+            elif rapid_is_error:
+                st_status = "error"
+                st_detail = f"Blocked because {rapid_check['detail']}"
+            elif rapid_is_working:
+                st_status = "working"
+                st_detail = f"RapidAPI live engine active ({stat['success_count']} live hits)"
+            else:
+                st_status = "warning"
+                st_detail = "No live RapidAPI/override key configured — using On-Device observer & catalog fallback"
+
+        store_scrapers.append(
+            {
+                "store": st_name,
+                "status": st_status,
+                "badge": "Working" if st_status == "working" else ("Failed" if st_status == "error" else "Fallback"),
+                "latency_ms": stat.get("latency_ms"),
+                "last_checked_at": stat.get("last_checked_at") or checked_at,
+                "success_count": stat.get("success_count", 0),
+                "failure_count": stat.get("failure_count", 0),
+                "detail": st_detail,
+            }
+        )
+
+    err_stores = [s for s in store_scrapers if s["status"] == "error"]
+    ok_stores = [s for s in store_scrapers if s["status"] == "working"]
+    if err_stores:
+        scraper_status = "error"
+        scraper_badge = "Failed"
+        scraper_detail = "; ".join(f"{s['store']}: {s['detail']}" for s in err_stores[:3])
+    elif ok_stores:
+        scraper_status = "working" if len(ok_stores) >= 2 else "warning"
+        scraper_badge = "Working" if scraper_status == "working" else "Partial"
+        scraper_detail = f"{len(ok_stores)}/6 store scrapers live ({', '.join(s['store'] for s in ok_stores)})."
+    else:
+        scraper_status = "warning"
+        scraper_badge = "Fallback"
+        scraper_detail = "Live scrapers on fallback — run live check or configure RAPIDAPI_KEY."
+
+    checks.append(
+        {
+            "id": "store_scraper_engine",
+            "name": "Store Price Scraper Engine (6 Marketplaces)",
+            "category": "Live Price Scrapers",
+            "status": scraper_status,
+            "badge": scraper_badge,
+            "latency_ms": max((s["latency_ms"] or 0 for s in store_scrapers), default=0),
+            "last_checked_at": checked_at,
+            "detail": scraper_detail,
+        }
+    )
+
+    err_cnt = sum(1 for c in checks if c["status"] == "error")
+    warn_cnt = sum(1 for c in checks if c["status"] == "warning")
+    ok_cnt = sum(1 for c in checks if c["status"] == "working")
+    overall = "error" if err_cnt > 0 else ("warning" if warn_cnt > 0 else "working")
+
+    return {
+        "checked_at": checked_at,
+        "overall_status": overall,
+        "summary": {
+            "working": ok_cnt,
+            "warning": warn_cnt,
+            "error": err_cnt,
+            "total": len(checks),
+        },
+        "checks": checks,
+        "store_scrapers": store_scrapers,
+        "recent_api_errors": get_recent_api_errors(db, limit=20),
+    }
+
+
+@app.get("/api/admin/system-health")
+async def admin_system_health(run_live: bool = True, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first()
+        return await run_live_system_health_checks(db, cfg, run_live=run_live)
+    finally:
+        db.close()
+
+
 @app.post("/api/admin/users/{user_id}/verify-order")
 def api_verify_referred_order(user_id: int, _admin: str = Depends(verify_admin)):
     db = SessionLocal()
@@ -8567,19 +9631,23 @@ def _resolve_firebase_service_account_raw(cfg: Optional[AppConfig] = None) -> st
         db.close()
 
 
-def _get_fcm_v1_access_token_and_project(cfg: Optional[AppConfig] = None) -> tuple[str, str]:
+def _validate_firebase_sa_details(cfg: Optional[AppConfig] = None) -> tuple[bool, str, str, str]:
+    """Validates FIREBASE_SERVICE_ACCOUNT_JSON and returns (ok, project_id, access_token, error_msg)."""
     raw_sa = _resolve_firebase_service_account_raw(cfg)
     if not raw_sa:
-        return "", ""
+        return False, "", "", "FIREBASE_SERVICE_ACCOUNT_JSON not configured"
     try:
-        if not raw_sa.startswith("{"):
-            raw_sa = base64.b64decode(raw_sa).decode("utf-8")
-        sa_info = json.loads(raw_sa)
+        decoded_sa = raw_sa
+        if not decoded_sa.startswith("{"):
+            decoded_sa = base64.b64decode(decoded_sa).decode("utf-8")
+        sa_info = json.loads(decoded_sa)
         if not isinstance(sa_info, dict) or sa_info.get("type") != "service_account":
-            return "", ""
+            return False, "", "", "Invalid Service Account JSON: 'type' must be 'service_account'"
         project_id = str(sa_info.get("project_id") or "").strip()
-        if not project_id or not sa_info.get("private_key"):
-            return "", ""
+        if not project_id:
+            return False, "", "", "Invalid Service Account JSON: missing 'project_id'"
+        if not sa_info.get("private_key"):
+            return False, "", "", "Invalid Service Account JSON: missing 'private_key'"
         from google.oauth2 import service_account
         import google.auth.transport.requests
 
@@ -8589,9 +9657,21 @@ def _get_fcm_v1_access_token_and_project(cfg: Optional[AppConfig] = None) -> tup
         )
         auth_req = google.auth.transport.requests.Request()
         creds.refresh(auth_req)
-        return str(creds.token or ""), project_id
-    except Exception:
+        tok = str(creds.token or "")
+        if not tok:
+            return False, project_id, "", "Google OAuth2 returned an empty FCM access token"
+        return True, project_id, tok, ""
+    except Exception as exc:
+        return False, "", "", f"{type(exc).__name__}: {str(exc)[:180]}"
+
+
+def _get_fcm_v1_access_token_and_project(cfg: Optional[AppConfig] = None) -> tuple[str, str]:
+    ok, project_id, tok, err = _validate_firebase_sa_details(cfg)
+    if not ok:
+        if _resolve_firebase_service_account_raw(cfg) and err:
+            record_api_error("FIREBASE_SERVICE_ACCOUNT_JSON", f"FIREBASE_SERVICE_ACCOUNT_JSON failed: {err}")
         return "", ""
+    return tok, project_id
 
 
 async def send_fcm_topic_verified_deal_push(
@@ -8633,8 +9713,15 @@ async def send_fcm_topic_verified_deal_push(
                 )
                 if resp.status_code in (200, 201):
                     return True
-        except Exception:
-            pass
+                record_api_error(
+                    "FIREBASE_SERVICE_ACCOUNT_JSON",
+                    f"FCM HTTP v1 topic push failed (HTTP {resp.status_code}): {resp.text[:140]}",
+                )
+        except Exception as exc:
+            record_api_error(
+                "FIREBASE_SERVICE_ACCOUNT_JSON",
+                f"FCM HTTP v1 topic push exception: {type(exc).__name__}: {str(exc)[:120]}",
+            )
 
     fcm_server_key = os.getenv("FCM_SERVER_KEY", "").strip()
     if fcm_server_key:
@@ -9364,8 +10451,76 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
 """
 
 
+TERMS_OF_SERVICE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="index, follow" />
+  <meta name="description" content="Terms of Service for JhatpatCompare — Live price comparison across Blinkit, Zepto, Flipkart Minutes, BigBasket, Amazon, Flipkart, Myntra & Meesho." />
+  <link rel="canonical" href="https://jhatpatcompare.onrender.com/terms" />
+  <title>Terms of Service — JhatpatCompare</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: #F4F7FA; color: #0F172A; line-height: 1.65; }
+    .wrap { max-width: 820px; margin: 32px auto; padding: 0 18px; }
+    .card { background: #fff; border-radius: 18px; padding: 28px; box-shadow: 0 10px 28px rgba(10,30,61,0.08); border: 1px solid #E2E8F0; }
+    h1 { color: #0A1E3D; margin-top: 0; font-size: 26px; }
+    h2 { color: #0A1E3D; margin-top: 24px; font-size: 18px; border-left: 4px solid #F7C948; padding-left: 10px; }
+    p, li { color: #334155; font-size: 14.5px; }
+    .meta { display: inline-block; background: #FFF8DC; color: #8A5A00; padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; margin-bottom: 14px; }
+    a { color: #1D4ED8; }
+    .nav { margin-bottom: 16px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="nav"><a href="/">← Back to JhatpatCompare Home</a> · <a href="/privacy-policy">Privacy Policy</a></div>
+    <div class="card">
+      <span class="meta">Effective Date: April 2026</span>
+      <h1>Terms of Service — JhatpatCompare</h1>
+      <p>
+        By downloading, installing, or using JhatpatCompare (the Android app or website at <strong>jhatpatcompare.onrender.com</strong>), you agree to these Terms of Service.
+      </p>
+
+      <h2>1. Live Price Comparison &amp; Accuracy</h2>
+      <p>
+        JhatpatCompare aggregates real-time prices, delivery ETAs, stock availability, and verified promotional coupons across supported marketplaces including Blinkit, Zepto, Flipkart Minutes, BigBasket, Swiggy Instamart, Amazon, Flipkart, Myntra, and Meesho. Final item prices, taxes, delivery fees, and surge charges are confirmed directly on the merchant's app or website at checkout.
+      </p>
+
+      <h2>2. Third-Party Merchants &amp; Affiliate Links</h2>
+      <p>
+        Purchases take place directly between you and the respective store. Outgoing store links may use verified affiliate tracking (including Cuelinks) at no additional cost to you. JhatpatCompare is not responsible for merchant order fulfillment, refunds, or store policy changes.
+      </p>
+
+      <h2>3. Cashback Wallet, Vouchers &amp; Referrals</h2>
+      <p>
+        Promotional rewards, ad-share credits, referral bonuses, and gift vouchers are subject to anti-fraud verification and minimum withdrawal rules configured within the app. Automated abuse, fake accounts, or script tampering will result in reward forfeiture.
+      </p>
+
+      <h2>4. Service Availability</h2>
+      <p>
+        We may temporarily display a scheduled maintenance notice while upgrading servers or pricing APIs. We reserve the right to update features, supported stores, and these terms at any time.
+      </p>
+
+      <h2>5. Contact Support</h2>
+      <p>
+        Questions regarding these terms can be sent to <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a>.
+      </p>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
 @app.get("/privacy", response_class=HTMLResponse)
 def public_privacy_policy_page():
+    return HTMLResponse(content=PRIVACY_POLICY_HTML)
+
+
+@app.get("/privacy-policy", response_class=HTMLResponse)
+def public_privacy_policy_slug_page():
     return HTMLResponse(content=PRIVACY_POLICY_HTML)
 
 
@@ -9374,47 +10529,159 @@ def api_public_privacy_policy_page():
     return HTMLResponse(content=PRIVACY_POLICY_HTML)
 
 
+@app.get("/terms", response_class=HTMLResponse)
+def public_terms_of_service_page():
+    return HTMLResponse(content=TERMS_OF_SERVICE_HTML)
+
+
+@app.get("/robots.txt", response_class=PlainTextResponse)
+def public_robots_txt():
+    return PlainTextResponse(
+        content=(
+            "User-agent: *\n"
+            "Allow: /\n"
+            "Allow: /privacy-policy\n"
+            "Allow: /terms\n"
+            "Disallow: /admin\n"
+            "Disallow: /api/admin\n"
+            "Sitemap: https://jhatpatcompare.onrender.com/sitemap.xml\n"
+        )
+    )
+
+
+@app.get("/sitemap.xml")
+def public_sitemap_xml():
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        '  <url><loc>https://jhatpatcompare.onrender.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n'
+        '  <url><loc>https://jhatpatcompare.onrender.com/privacy-policy</loc><changefreq>monthly</changefreq><priority>0.6</priority></url>\n'
+        '  <url><loc>https://jhatpatcompare.onrender.com/terms</loc><changefreq>monthly</changefreq><priority>0.6</priority></url>\n'
+        '</urlset>'
+    )
+    return Response(content=xml_body, media_type="application/xml")
+
+
 @app.get("/", response_class=HTMLResponse)
 def public_landing_page():
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
         ver = html.escape((cfg.latest_app_version or "2.0.0").strip()) if cfg else "2.0.0"
-        msg = html.escape((cfg.update_message or "Compare Blinkit, Zepto, Flipkart Minutes, BigBasket, Instamart, Amazon, Flipkart, Swiggy & Zomato live!").strip()) if cfg else ""
+        raw_client_apk = (getattr(cfg, "apk_download_url", None) or DEFAULT_CLIENT_APK_URL).strip() if cfg else DEFAULT_CLIENT_APK_URL
+        if not is_safe_http_url(raw_client_apk) or "jhatpatcompare-client-arm64.apk" not in raw_client_apk.lower():
+            raw_client_apk = DEFAULT_CLIENT_APK_URL
+        client_apk_href = html.escape(raw_client_apk)
+        msg = html.escape(
+            (
+                (cfg.update_message or "") if cfg else ""
+            ).strip()
+            or "Compare live prices across Blinkit, Zepto, Flipkart Minutes, BigBasket, Instamart, Amazon, Flipkart, Myntra & Meesho in seconds."
+        )
+        schema_json = json.dumps(
+            {
+                "@context": "https://schema.org",
+                "@type": "MobileApplication",
+                "name": "JhatpatCompare",
+                "operatingSystem": "Android",
+                "applicationCategory": "ShoppingApplication",
+                "softwareVersion": ver,
+                "url": "https://jhatpatcompare.onrender.com/",
+                "downloadUrl": raw_client_apk,
+                "offers": {"@type": "Offer", "price": "0", "priceCurrency": "INR"},
+                "description": "Compare real-time grocery, quick-commerce, electronics, fashion, and food delivery prices across India's top shopping apps.",
+            }
+        )
         return HTMLResponse(
             content=f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>JhatpatCompare — India's Fastest Smart Price Comparison App</title>
+  <meta name="robots" content="index, follow" />
+  <meta name="description" content="JhatpatCompare — Compare live prices &amp; stock across Blinkit, Zepto, Flipkart Minutes, BigBasket, Instamart, Amazon, Flipkart, Myntra &amp; Meesho. Download the latest Android APK." />
+  <meta name="keywords" content="JhatpatCompare, grocery price comparison India, Blinkit vs Zepto, compare prices Android app, instant delivery price tracker" />
+  <link rel="canonical" href="https://jhatpatcompare.onrender.com/" />
+  <meta property="og:title" content="JhatpatCompare — India's Fastest Smart Price Comparison App" />
+  <meta property="og:description" content="Find the lowest real-time prices across 9 top Indian grocery, quick-commerce, fashion &amp; shopping apps." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://jhatpatcompare.onrender.com/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="JhatpatCompare — Smart Live Price Comparison App" />
+  <meta name="twitter:description" content="Download JhatpatCompare v{ver} APK to compare prices live across Blinkit, Zepto, Amazon, Flipkart &amp; more." />
+  <title>JhatpatCompare — India's Fastest Smart Price Comparison App (Download APK)</title>
+  <script type="application/ld+json">{schema_json}</script>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-    body {{ background: #F4F7FA; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
-    .card {{ max-width: 500px; width: 100%; background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 14px 40px rgba(10,30,61,0.12); border: 1px solid #E2E8F0; text-align: center; overflow: hidden; }}
-    .hero {{ background: linear-gradient(135deg, #0A1E3D 0%, #102D5A 100%); color: #fff; border-radius: 18px; padding: 22px 18px; margin-bottom: 18px; }}
+    body {{ background: #F4F7FA; color: #0F172A; line-height: 1.55; }}
+    .page {{ max-width: 860px; margin: 0 auto; padding: 28px 18px 48px; }}
+    .card {{ background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 14px 40px rgba(10,30,61,0.10); border: 1px solid #E2E8F0; }}
+    .hero {{ background: linear-gradient(135deg, #0A1E3D 0%, #102D5A 100%); color: #fff; border-radius: 18px; padding: 28px 22px; text-align: center; margin-bottom: 22px; }}
     .badge {{ display: inline-block; background: rgba(247,201,72,0.18); color: #F7C948; border: 1px solid rgba(247,201,72,0.45); font-size: 12px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 12px; }}
-    h1 {{ font-size: 26px; font-weight: 900; color: #FFFFFF; margin-bottom: 8px; letter-spacing: -0.3px; }}
+    h1 {{ font-size: 30px; font-weight: 900; color: #FFFFFF; margin-bottom: 10px; letter-spacing: -0.4px; }}
     h1 span {{ color: #F7C948; }}
-    p {{ font-size: 14px; color: #E2E8F0; line-height: 1.55; margin-bottom: 0; }}
-    .note {{ font-size: 13px; color: #475569; margin: 14px 0 18px; line-height: 1.5; }}
-    .btn {{ display: block; width: 100%; background: #F7C948; color: #0A1E3D; text-decoration: none; padding: 14px 18px; border-radius: 14px; font-weight: 900; font-size: 15px; margin-bottom: 10px; box-shadow: 0 4px 12px rgba(247,201,72,0.35); }}
-    .btn-admin {{ display: block; width: 100%; background: #0A1E3D; color: #FFFFFF; text-decoration: none; padding: 13px 18px; border-radius: 14px; font-weight: 800; font-size: 14px; margin-bottom: 10px; border: 1px solid #1E3A5F; }}
-    .btn-sec {{ display: block; width: 100%; background: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1; text-decoration: none; padding: 12px 18px; border-radius: 14px; font-weight: 700; font-size: 13px; }}
+    .hero p {{ font-size: 15px; color: #E2E8F0; max-width: 620px; margin: 0 auto 20px; }}
+    .btn-primary {{ display: inline-block; background: #F7C948; color: #0A1E3D; text-decoration: none; padding: 15px 26px; border-radius: 14px; font-weight: 900; font-size: 16px; box-shadow: 0 6px 16px rgba(247,201,72,0.35); }}
+    .btn-primary:hover {{ background: #FDE047; }}
+    .stores {{ display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 18px; }}
+    .store-pill {{ background: rgba(255,255,255,0.12); color: #F8FAFC; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+    .features {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin: 22px 0; }}
+    .feat {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px; }}
+    .feat h2 {{ font-size: 15px; color: #0A1E3D; margin-bottom: 6px; }}
+    .feat p {{ font-size: 13px; color: #475569; }}
+    .note {{ font-size: 13px; color: #475569; text-align: center; margin-bottom: 16px; }}
+    footer {{ text-align: center; margin-top: 20px; padding-top: 16px; border-top: 1px solid #E2E8F0; font-size: 13px; color: #64748B; }}
+    footer a {{ color: #0A1E3D; font-weight: 700; text-decoration: none; margin: 0 10px; }}
+    footer a:hover {{ text-decoration: underline; }}
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="hero">
-      <span class="badge">⚡ Latest Release: v{ver} (64-bit Android)</span>
-      <h1>Jhatpat<span>Compare</span> ⚡</h1>
-      <p>{msg}</p>
-    </div>
-    <p class="note">Download the official signed Android APK directly. If updating from an older test build with a different key, uninstall the previous app first.</p>
-    <a class="btn" href="/api/app/download?app_mode=client">Download Client App APK (v{ver})</a>
-    <a class="btn-admin" href="/api/app/download?app_mode=admin">Download Admin Panel APK (v{ver})</a>
-    <a class="btn-sec" href="/privacy">Privacy Policy</a>
-  </div>
+  <main class="page">
+    <section class="card">
+      <div class="hero">
+        <span class="badge">⚡ Official 64-bit Android Release · v{ver}</span>
+        <h1>Jhatpat<span>Compare</span> ⚡</h1>
+        <p>{msg}</p>
+        <a class="btn-primary" href="{client_apk_href}" rel="noopener">Download Android App (Latest APK)</a>
+        <div class="stores" aria-label="Supported Indian stores">
+          <span class="store-pill">Blinkit</span>
+          <span class="store-pill">Zepto</span>
+          <span class="store-pill">Flipkart Minutes</span>
+          <span class="store-pill">BigBasket</span>
+          <span class="store-pill">Instamart</span>
+          <span class="store-pill">Amazon</span>
+          <span class="store-pill">Flipkart</span>
+          <span class="store-pill">Myntra</span>
+          <span class="store-pill">Meesho</span>
+        </div>
+      </div>
+
+      <div class="features">
+        <article class="feat">
+          <h2>⚡ Real-Time Price Check</h2>
+          <p>Compare exact pack prices, stock status, and delivery times by pincode before you place an order.</p>
+        </article>
+        <article class="feat">
+          <h2>🔔 Live Price Drop Alerts</h2>
+          <p>Track groceries or shopping baskets and get instant push alerts whenever your target price drops.</p>
+        </article>
+        <article class="feat">
+          <h2>🎟️ Verified Live Coupons</h2>
+          <p>Browse active daily store coupons and genuine price drops without fake promo clutter.</p>
+        </article>
+      </div>
+
+      <p class="note">
+        Direct signed GitHub Release download: <code>JhatpatCompare-Client-arm64.apk</code> (v{ver}). Support: <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a>
+      </p>
+
+      <footer>
+        <a href="/privacy-policy">Privacy Policy</a> ·
+        <a href="/terms">Terms of Service</a> ·
+        <a href="/api/app/download?app_mode=admin">Admin APK</a>
+      </footer>
+    </section>
+  </main>
 </body>
 </html>"""
         )
