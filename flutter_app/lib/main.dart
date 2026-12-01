@@ -170,8 +170,8 @@ bool isVersionOlder(String current, String latest) {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AdMobStatusLogger.ensureInitialized();
   runApp(const JhatpatCompareApp());
+  AdMobStatusLogger.ensureInitialized();
 }
 
 Color parseHexColor(String? hex, {Color fallback = const Color(0xFF059669)}) {
@@ -1972,11 +1972,15 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
           if (widget.sectionTitle != null) ...[
             Row(
               children: [
-                Text(
-                  widget.sectionTitle!,
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                Expanded(
+                  child: Text(
+                    widget.sectionTitle!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavyPrimary),
+                  ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
@@ -2514,14 +2518,15 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   }
 
   Future<void> _scanBarcodeOnHome() async {
-    final res = await Navigator.of(context).push<String>(
+    final res = await Navigator.of(context).push<Map<String, String>>(
       MaterialPageRoute(
         builder: (_) => BarcodeScannerScreen(baseUrl: kBaseUrl, isHindi: widget.isHindi),
       ),
     );
-    if (res != null && res.trim().isNotEmpty && mounted) {
-      _searchCtrl.text = res.trim();
-      widget.onCompareQuery(res.trim(), category: 'all');
+    final scannedQuery = (res?['query'] ?? '').trim();
+    if (scannedQuery.isNotEmpty && mounted) {
+      _searchCtrl.text = scannedQuery;
+      widget.onCompareQuery(scannedQuery, category: res?['category'] ?? 'grocery');
     }
   }
 
@@ -2723,7 +2728,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
               crossAxisCount: 4,
               mainAxisSpacing: 10,
               crossAxisSpacing: 8,
-              childAspectRatio: 0.92,
+              mainAxisExtent: 94,
             ),
             itemCount: _homeCategories.length,
             itemBuilder: (_, idx) {
@@ -2828,7 +2833,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                 crossAxisCount: 2,
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 10,
-                childAspectRatio: 0.78,
+                mainAxisExtent: 238,
               ),
               itemCount: min(6, _trendingItems.length),
               itemBuilder: (_, idx) {
@@ -4148,12 +4153,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onOpenAdmin: _openAdminScreen,
         onSearchCompleted: _handleProductSearchCompleted,
         onPincodeChanged: (pin) async {
+          final cleanPin = pin.trim();
+          if (!RegExp(r'^\d{6}$').hasMatch(cleanPin) || cleanPin == _pincode) return;
           setState(() {
-            _pincode = pin;
-            _liveSyncTick += 1;
+            _pincode = cleanPin;
           });
           final prefs = await SharedPreferences.getInstance();
-          await prefs.setString('jhatpat_pincode', pin);
+          await prefs.setString('jhatpat_pincode', cleanPin);
         },
         onToggleWishlist: _toggleWishlistItem,
         onTrackSaving: _trackSavingAndLearnStore,
@@ -5779,7 +5785,9 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     final savedPin = prefs.getString('jhatpat_pincode');
     if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
       _pinCtrl.text = savedPin;
-      widget.onPincodeChanged(savedPin);
+      if (savedPin != widget.pincode) {
+        widget.onPincodeChanged(savedPin);
+      }
     }
     final savedRecent = prefs.getStringList('jhatpat_recent_searches') ?? [];
     final savedLastBasketRaw = prefs.getString('jhatpat_last_basket');
@@ -6027,7 +6035,9 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       }
       if (RegExp(r'^\d{6}$').hasMatch(pin)) {
         _pinCtrl.text = pin;
-        widget.onPincodeChanged(pin);
+        if (pin != widget.pincode) {
+          widget.onPincodeChanged(pin);
+        }
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('jhatpat_pincode', pin);
         if (mounted) {
@@ -6067,7 +6077,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   Future<void> _runCompare({bool countForAd = true, String? overrideQuery}) async {
     final pin = _pinCtrl.text.trim();
     final safePin = RegExp(r'^\d{6}$').hasMatch(pin) ? pin : '482001';
-    if (RegExp(r'^\d{6}$').hasMatch(pin)) {
+    if (RegExp(r'^\d{6}$').hasMatch(pin) && pin != widget.pincode) {
       widget.onPincodeChanged(pin);
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('jhatpat_pincode', pin);
