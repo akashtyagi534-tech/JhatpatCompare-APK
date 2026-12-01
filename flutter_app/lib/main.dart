@@ -155,8 +155,15 @@ bool isLiveResultRow(Map<String, dynamic> item) {
   return src == 'live_blinkit' ||
       src == 'live_flipkart' ||
       src == 'live_observed' ||
+      src == 'live_webview' ||
       src == 'rapidapi' ||
       src == 'custom_feed';
+}
+
+bool isRowInStock(Map<String, dynamic> item) {
+  if (item['in_stock'] == false) return false;
+  final st = (item['availability_status'] ?? '').toString().trim().toUpperCase();
+  return st != 'NOTIFY_ME' && st != 'OUT_OF_STOCK';
 }
 
 List<dynamic> applyObservedRateToResultList(
@@ -167,21 +174,40 @@ List<dynamic> applyObservedRateToResultList(
   String directUrl = '',
   String preferredStore = '',
   String source = 'live_observed',
+  bool inStock = true,
+  String availabilityStatus = '',
+  String deliveryTimeOverride = '',
 }) {
-  if (results.isEmpty || sellingPrice <= 0) return results;
+  if (results.isEmpty || (inStock && sellingPrice <= 0)) return results;
   final updated = results.map((e) => Map<String, dynamic>.from(e as Map)).toList();
   final platLow = platform.trim().toLowerCase();
-  final cleanSell = sellingPrice.round();
-  final cleanMrp = max(cleanSell, mrp > 0 ? mrp.round() : cleanSell);
+  final cleanSell = sellingPrice > 0 ? sellingPrice.round() : 0;
+  final cleanMrp = cleanSell > 0 ? max(cleanSell, mrp > 0 ? mrp.round() : cleanSell) : (mrp > 0 ? mrp.round() : 0);
+  final effStatus = availabilityStatus.isNotEmpty
+      ? availabilityStatus
+      : (inStock ? 'IN_STOCK' : 'NOTIFY_ME');
   bool matched = false;
   for (final row in updated) {
     if ((row['platform'] ?? '').toString().trim().toLowerCase() == platLow) {
-      row['selling_price'] = cleanSell;
-      row['mrp'] = cleanMrp;
-      row['savings'] = max(0, cleanMrp - cleanSell);
+      row['in_stock'] = inStock;
+      row['availability_status'] = effStatus;
       row['is_live_price'] = true;
       row['price_source'] = 'live';
       row['source'] = source;
+      if (inStock && cleanSell > 0) {
+        row['selling_price'] = cleanSell;
+        row['mrp'] = cleanMrp;
+        row['savings'] = max(0, cleanMrp - cleanSell);
+      } else if (!inStock) {
+        row['selling_price'] = cleanSell;
+        if (cleanMrp > 0) row['mrp'] = cleanMrp;
+        row['savings'] = 0;
+        row['delivery_time'] =
+            deliveryTimeOverride.isNotEmpty ? deliveryTimeOverride : 'Out of Stock';
+      }
+      if (deliveryTimeOverride.isNotEmpty && inStock) {
+        row['delivery_time'] = deliveryTimeOverride;
+      }
       if (directUrl.startsWith('http://') || directUrl.startsWith('https://')) {
         row['affiliate_url'] = directUrl;
         row['direct_product_url'] = directUrl;
@@ -193,22 +219,32 @@ List<dynamic> applyObservedRateToResultList(
   if (!matched) return results;
 
   updated.sort((a, b) {
+    final aStock = isRowInStock(a) ? 0 : 1;
+    final bStock = isRowInStock(b) ? 0 : 1;
+    if (aStock != bStock) return aStock.compareTo(bStock);
     final ap = (a['selling_price'] ?? 0) as num;
     final bp = (b['selling_price'] ?? 0) as num;
-    return ap.compareTo(bp);
+    final aSort = ap > 0 ? ap : 99999999;
+    final bSort = bp > 0 ? bp : 99999999;
+    return aSort.compareTo(bSort);
   });
 
-  final highest = updated.fold<num>(
-    0,
-    (mx, r) => max(mx, (r['selling_price'] ?? 0) as num),
-  );
+  final inStockPrices = updated
+      .where((r) => isRowInStock(r) && ((r['selling_price'] ?? 0) as num) > 0)
+      .map((r) => (r['selling_price'] ?? 0) as num)
+      .toList();
+  final highest = inStockPrices.isNotEmpty
+      ? inStockPrices.reduce(max)
+      : updated.fold<num>(0, (mx, r) => max(mx, (r['selling_price'] ?? 0) as num));
   final prefLow = preferredStore.trim().toLowerCase();
   for (int i = 0; i < updated.length; i++) {
     final row = updated[i];
     final sell = (row['selling_price'] ?? 0) as num;
     final sav = (row['savings'] ?? 0) as num;
-    row['is_cheapest'] = i == 0;
-    row['cheapest_save_amount'] = i == 0 ? max(sav, highest - sell) : sav;
+    final avail = isRowInStock(row);
+    row['is_cheapest'] = i == 0 && avail && sell > 0;
+    row['cheapest_save_amount'] =
+        (i == 0 && avail && sell > 0) ? max(sav, highest - sell) : (avail ? sav : 0);
     row['is_preferred_store'] =
         prefLow.isNotEmpty && prefLow != 'auto' && (row['platform'] ?? '').toString().toLowerCase() == prefLow;
   }
@@ -320,6 +356,517 @@ Future<void> launchStoreUrlDirectly(
         pincode: pincode,
       ),
     ),
+  );
+}
+
+class _LiveWebStoreVerdict {
+  final bool inStock;
+  final num sellingPrice;
+  final num mrp;
+  final String reason;
+  final DateTime fetchedAt;
+
+  const _LiveWebStoreVerdict({
+    required this.inStock,
+    required this.sellingPrice,
+    required this.mrp,
+    required this.reason,
+    required this.fetchedAt,
+  });
+}
+
+/// Single pooled headless Chromium WebView verifier for JS/WAF-protected stores
+/// (BigBasket, Zepto, Flipkart Minutes, Instamart, Flipkart, Amazon, Myntra, Meesho).
+/// Verifies both real-time price and Notify Me / Out of Stock status on-device.
+class LiveStoreWebVerifier {
+  LiveStoreWebVerifier._();
+  static final LiveStoreWebVerifier instance = LiveStoreWebVerifier._();
+
+  static const Set<String> supportedStores = {
+    'bigbasket',
+    'zepto',
+    'flipkart minutes',
+    'instamart',
+    'flipkart',
+    'amazon',
+    'myntra',
+    'meesho',
+  };
+
+  final Map<String, _LiveWebStoreVerdict> _cache = {};
+  WebViewController? _controller;
+  Completer<void>? _pageLoadCompleter;
+  List<double> _activeCoords = const [23.1815, 79.9864];
+  int _activeQueueToken = 0;
+
+  static bool supports(String platform) =>
+      supportedStores.contains(platform.trim().toLowerCase());
+
+  WebViewController get controller {
+    return _controller ??= _createController();
+  }
+
+  WebViewController _createController() {
+    late final WebViewController ctrl;
+    ctrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setUserAgent(
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36',
+      )
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (p >= 20) {
+              _injectGeolocationShim(ctrl);
+            }
+          },
+          onPageFinished: (_) {
+            _injectGeolocationShim(ctrl);
+            final comp = _pageLoadCompleter;
+            if (comp != null && !comp.isCompleted) {
+              comp.complete();
+            }
+          },
+          onWebResourceError: (_) {
+            final comp = _pageLoadCompleter;
+            if (comp != null && !comp.isCompleted) {
+              comp.complete();
+            }
+          },
+          onNavigationRequest: (NavigationRequest req) {
+            if (req.url == 'about:blank') return NavigationDecision.navigate;
+            final uri = Uri.tryParse(req.url);
+            if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+              return NavigationDecision.prevent;
+            }
+            return NavigationDecision.navigate;
+          },
+        ),
+      );
+    return ctrl;
+  }
+
+  void _injectGeolocationShim(WebViewController ctrl) {
+    final lat = _activeCoords[0];
+    final lon = _activeCoords[1];
+    final js = '''
+      (function() {
+        try {
+          if (window.__jhatpatGeoLat === $lat && window.__jhatpatGeoLon === $lon) return;
+          window.__jhatpatGeoLat = $lat;
+          window.__jhatpatGeoLon = $lon;
+          var posObj = { coords: { latitude: $lat, longitude: $lon, accuracy: 25 }, timestamp: Date.now() };
+          if (navigator.geolocation) {
+            navigator.geolocation.getCurrentPosition = function(ok) { if (ok) ok(posObj); };
+            navigator.geolocation.watchPosition = function(ok) { if (ok) ok(posObj); return 1; };
+          }
+        } catch (e) {}
+      })();
+    ''';
+    try {
+      ctrl.runJavaScript(js);
+    } catch (_) {}
+  }
+
+  void cancelActiveQueue() {
+    _activeQueueToken += 1;
+    final comp = _pageLoadCompleter;
+    if (comp != null && !comp.isCompleted) {
+      comp.complete();
+    }
+  }
+
+  String _storeSearchUrl(String platform, String query, Map<String, dynamic> row) {
+    final pLow = platform.trim().toLowerCase();
+    final qEnc = Uri.encodeQueryComponent(query.trim());
+    switch (pLow) {
+      case 'bigbasket':
+        return 'https://www.bigbasket.com/ps/?q=$qEnc';
+      case 'zepto':
+        return 'https://www.zeptonow.com/search?query=$qEnc';
+      case 'flipkart minutes':
+        return 'https://www.flipkart.com/search?q=$qEnc&marketplace=HYPERLOCAL';
+      case 'instamart':
+        return 'https://www.swiggy.com/instamart/search?query=$qEnc';
+      case 'flipkart':
+        return 'https://www.flipkart.com/search?q=$qEnc';
+      case 'amazon':
+        return 'https://www.amazon.in/s?k=$qEnc';
+      case 'myntra':
+        return 'https://www.myntra.com/${Uri.encodeComponent(query.trim().toLowerCase().replaceAll(' ', '-'))}';
+      case 'meesho':
+        return 'https://www.meesho.com/search?q=$qEnc';
+      default:
+        return (row['direct_product_url'] ?? row['affiliate_url'] ?? '').toString();
+    }
+  }
+
+  String _buildInspectorJs(String title, String packSize, {required bool allowAbsentAsOos}) {
+    final titleLit = jsonEncode(title.toLowerCase());
+    final packLit = jsonEncode(packSize.trim().toLowerCase());
+    final absentFlag = allowAbsentAsOos ? 'true' : 'false';
+    return '''
+      (function() {
+        try {
+          var bodyTxt = (document.body ? document.body.innerText : '') || '';
+          var bodyLow = bodyTxt.toLowerCase();
+          if (/(verify\\s+you\\s+are\\s+human|enter\\s+the\\s+characters|solve\\s+captcha|pardon\\s+our\\s+interruption|robot\\s+or\\s+human)/i.test(bodyLow)) {
+            return JSON.stringify({ status: 'blocked' });
+          }
+          var rawTitle = $titleLit;
+          var rawPack = $packLit;
+          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
+          var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
+          var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
+            return (w.length >= 2 || (w.length >= 1 && !/\\D/.test(w))) && !stop[w];
+          });
+          if (!words.length) return JSON.stringify({ status: 'pending' });
+
+          var refNorm = (rawTitle + ' ' + rawPack).toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+          var refTokens = {};
+          refNorm.split(' ').forEach(function(t) { if (t) refTokens[t] = 1; });
+          var modGuards = ['mini','plus','pro','max','ultra','fe','lite','everyday','special','double','garlic','herbs','gold','moti','calci','cow','buffalo','lactose','slim','trim','skimmed','elite','organic','spray','powder','whitener','bottle','pet'];
+
+          var packRef = rawPack || rawTitle;
+          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/i);
+          var tFam = null, tVal = 0;
+          if (pm) {
+            tVal = parseFloat(pm[1]);
+            var u = pm[2].toLowerCase();
+            if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
+            else if (u === 'g' || u === 'gm') { tFam = 'wt'; }
+            else if (u === 'l' || u === 'ltr') { tFam = 'vol'; tVal *= 1000; }
+            else if (u === 'ml') { tFam = 'vol'; }
+            else if (u === 'tb') { tFam = 'data'; tVal *= 1024; }
+            else if (u === 'gb') { tFam = 'data'; }
+          }
+
+          function checkPack(txtLow) {
+            if (!tFam || !tVal) return { ok: true, exact: false };
+            var re = /(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/gi;
+            var found = [], m;
+            while ((m = re.exec(txtLow)) !== null) {
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase(), ff = '';
+              if (uu === 'kg') { ff = 'wt'; v *= 1000; }
+              else if (uu === 'g' || uu === 'gm') { ff = 'wt'; }
+              else if (uu === 'l' || uu === 'ltr') { ff = 'vol'; v *= 1000; }
+              else if (uu === 'ml') { ff = 'vol'; }
+              else if (uu === 'tb') { ff = 'data'; v *= 1024; }
+              else if (uu === 'gb') { ff = 'data'; }
+              if (ff === tFam) found.push(v);
+            }
+            if (!found.length) return { ok: false, exact: false };
+            var hit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
+            return { ok: hit, exact: hit };
+          }
+
+          var els = document.querySelectorAll('article, li, section, a, div');
+          var best = null;
+          var renderedCardSignals = 0;
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (!el || el.offsetWidth < 40 || el.offsetHeight < 40) continue;
+            var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+            var txt = (el.innerText || '').trim();
+            if (txt.length < 10 || txt.length > 520) continue;
+            var hasPriceTxt = txt.indexOf('₹') !== -1 || /rs\\.?\\s*\\d/i.test(txt);
+            var hasOosTxt = /\\b(notify\\s*me|currently\\s*unavailable|out\\s*of\\s*stock|sold\\s*out|coming\\s*soon|remind\\s*me)\\b/i.test(txt);
+            if (!hasPriceTxt && !hasOosTxt) continue;
+
+            var ctas = el.querySelectorAll('button, a, [role="button"]');
+            var ctaCount = 0;
+            for (var c = 0; c < ctas.length; c++) {
+              var ctNorm = (ctas[c].innerText || '').trim().toLowerCase().replace(/\\s+/g, ' ');
+              if (ctNorm === 'add' || ctNorm === 'add to cart' || ctNorm === 'buy' || ctNorm === 'buy now' || ctNorm === 'notify me' || ctNorm === 'sold out' || ctNorm === 'out of stock' || ctNorm === 'remind me') {
+                ctaCount++;
+              }
+            }
+            if (ctaCount > 1) continue;
+            var addWordCnt = (txt.match(/\\b(add(\\s+to\\s+cart)?|notify\\s*me|sold\\s*out|currently\\s*unavailable)\\b/gi) || []).length;
+            if (addWordCnt > 2) continue;
+            renderedCardSignals++;
+
+            var low = txt.toLowerCase();
+            if (words[0].length >= 3 && low.indexOf(words[0]) === -1) continue;
+
+            var lowNorm = low.replace(/[^a-z0-9]+/g, ' ');
+            var lowToks = {};
+            lowNorm.split(' ').forEach(function(t) { if (t) lowToks[t] = 1; });
+
+            if (refTokens['tetra'] && (lowToks['pouch'] || lowToks['pet'] || lowToks['bottle'])) continue;
+            if (refTokens['pouch'] && (lowToks['tetra'] || lowToks['pet'] || lowToks['bottle'])) continue;
+
+            var modConflict = false;
+            for (var mg = 0; mg < modGuards.length; mg++) {
+              var g = modGuards[mg];
+              if (lowToks[g] && !refTokens[g]) { modConflict = true; break; }
+            }
+            if (modConflict) continue;
+
+            var numConflict = false;
+            var matched = 0;
+            for (var j = 0; j < words.length; j++) {
+              if (!/\\D/.test(words[j]) && !lowToks[words[j]]) { numConflict = true; break; }
+              if (low.indexOf(words[j]) !== -1) matched++;
+            }
+            if (numConflict) continue;
+            var req = words.length <= 2 ? words.length : Math.ceil(words.length * 0.65);
+            if (matched < req) continue;
+
+            var pk = checkPack(low);
+            if (!pk.ok) continue;
+
+            var cleaned = txt
+              .replace(/save\\s*(?:₹|rs\\.?)\\s*\\d[\\d,]*/gi, ' ')
+              .replace(/(?:₹|rs\\.?)\\s*\\d[\\d,]*\\s*off/gi, ' ')
+              .replace(/(?:above|over|min(?:imum)?|free[^\\n]{0,20})\\s*(?:₹|rs\\.?)\\s*\\d[\\d,]*/gi, ' ');
+            var priceMatches = cleaned.match(/(?:₹|rs\\.?\\s*)(\\d[\\d,]*(?:\\.\\d{1,2})?)/gi);
+            if (priceMatches && priceMatches.length > 2) continue;
+
+            var nums = [];
+            if (priceMatches) {
+              for (var k = 0; k < priceMatches.length; k++) {
+                var n = parseFloat(priceMatches[k].replace(/[^0-9.]/g, ''));
+                if (n >= 1 && n <= 500000) nums.push(n);
+              }
+            }
+            if (!nums.length && !hasOosTxt) continue;
+
+            var struckMrp = 0;
+            var mrpEls = el.querySelectorAll('del, s, [style*="line-through"]');
+            for (var r = 0; r < mrpEls.length; r++) {
+              var mt = (mrpEls[r].innerText || '').replace(/[^0-9.]/g, '');
+              var mv = parseFloat(mt);
+              if (mv >= (nums[0] || 0) && mv <= 500000) struckMrp = Math.max(struckMrp, mv);
+            }
+
+            var sell = nums.length ? nums[0] : 0;
+            var mrp = sell > 0 ? Math.max(sell, struckMrp || (nums.length > 1 && nums[1] >= sell ? nums[1] : sell)) : 0;
+            var variantBonus = ((refTokens['tetra'] && lowToks['tetra']) || (refTokens['pouch'] && lowToks['pouch'])) ? 30 : 0;
+            var exactPhraseBonus = lowNorm.indexOf(words.join(' ')) !== -1 ? 15 : 0;
+            var isOos = hasOosTxt || sell <= 0;
+            var sc = (matched * 25) + (pk.exact ? 40 : 0) + variantBonus + exactPhraseBonus;
+
+            // Keep top-most DOM card when tied at highest exact relevance tier
+            if (!best || sc > best.sc) {
+              best = { sc: sc, inStock: !isOos, selling: sell, mrp: mrp, reason: isOos ? 'Currently unavailable' : 'In Stock' };
+            }
+          }
+
+          if (best) {
+            return JSON.stringify({
+              status: 'done',
+              in_stock: best.inStock,
+              selling: best.selling,
+              mrp: best.mrp,
+              reason: best.reason
+            });
+          }
+
+          var unserv = /(not\\s+serviceable|do\\s+not\\s+deliver|currently\\s+unavailable\\s+in\\s+your\\s+area|not\\s+delivering|we\\s+are\\s+not\\s+here\\s+yet|store\\s+is\\s+currently\\s+closed|sorry,\\s*no\\s+products\\s+found|didn't\\s+find\\s+any\\s+results|no\\s+results\\s+found)/i.test(bodyLow);
+          if (unserv && $absentFlag) {
+            return JSON.stringify({ status: 'done', in_stock: false, selling: 0, mrp: 0, reason: 'Unavailable at Store' });
+          }
+          if ($absentFlag && renderedCardSignals >= 4) {
+            return JSON.stringify({ status: 'done', in_stock: false, selling: 0, mrp: 0, reason: 'Not Available' });
+          }
+          return JSON.stringify({ status: 'pending', cards: renderedCardSignals });
+        } catch (e) {
+          return JSON.stringify({ status: 'pending' });
+        }
+      })();
+    ''';
+  }
+
+  Future<void> verifyStoresSequential({
+    required bool Function() isStillActive,
+    required List<dynamic> initialResults,
+    required String query,
+    required String packSize,
+    required String pincode,
+    required String preferredStore,
+    required void Function(List<dynamic> updated, {required bool isFinished}) onUpdate,
+  }) async {
+    final token = ++_activeQueueToken;
+    var workingResults = initialResults.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    _activeCoords = DeviceLocationState.coordsForPincode(pincode);
+
+    final qClean = query.trim();
+    if (qClean.isEmpty || workingResults.isEmpty) {
+      onUpdate(workingResults, isFinished: true);
+      return;
+    }
+
+    // Apply fresh cache entries first cleanly
+    final now = DateTime.now();
+    bool cacheApplied = false;
+    final pendingPlatforms = <Map<String, dynamic>>[];
+
+    for (final row in workingResults) {
+      final plat = (row['platform'] ?? '').toString();
+      if (!supports(plat)) continue;
+      final cKey = '${plat.toLowerCase()}::${pincode.trim()}::${qClean.toLowerCase()}::${packSize.toLowerCase()}';
+      final cached = _cache[cKey];
+      if (cached != null && now.difference(cached.fetchedAt) < const Duration(minutes: 5)) {
+        workingResults = applyObservedRateToResultList(
+          workingResults,
+          platform: plat,
+          sellingPrice: cached.sellingPrice,
+          mrp: cached.mrp,
+          preferredStore: preferredStore,
+          source: 'live_webview',
+          inStock: cached.inStock,
+          deliveryTimeOverride: cached.inStock ? '' : cached.reason,
+        ).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        cacheApplied = true;
+      } else if (!isLiveResultRow(row)) {
+        pendingPlatforms.add(row);
+      }
+    }
+
+    if (cacheApplied) {
+      onUpdate(workingResults, isFinished: pendingPlatforms.isEmpty);
+    }
+    if (pendingPlatforms.isEmpty || token != _activeQueueToken || !isStillActive()) {
+      if (!cacheApplied) onUpdate(workingResults, isFinished: true);
+      return;
+    }
+
+    final ctrl = controller;
+    for (int pIdx = 0; pIdx < pendingPlatforms.length; pIdx++) {
+      if (token != _activeQueueToken || !isStillActive()) return;
+      final row = pendingPlatforms[pIdx];
+      final plat = (row['platform'] ?? '').toString();
+      final matchedName = (row['product_name'] ?? '').toString().trim();
+      final searchQ = matchedName.isNotEmpty ? matchedName : qClean;
+      final urlStr = _storeSearchUrl(plat, searchQ, row);
+      final uri = Uri.tryParse(urlStr);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) continue;
+
+      final comp = Completer<void>();
+      _pageLoadCompleter = comp;
+      try {
+        await ctrl.loadRequest(uri, headers: kLiveNoCacheHeaders);
+        await comp.future.timeout(const Duration(seconds: 6), onTimeout: () {});
+      } catch (_) {}
+
+      if (token != _activeQueueToken || !isStillActive()) return;
+
+      _LiveWebStoreVerdict? verdict;
+      const pollDelaysMs = [500, 900, 1100, 1200];
+      for (int attempt = 0; attempt < pollDelaysMs.length; attempt++) {
+        await Future.delayed(Duration(milliseconds: pollDelaysMs[attempt]));
+        if (token != _activeQueueToken || !isStillActive()) return;
+        _injectGeolocationShim(ctrl);
+        try {
+          final allowAbsent = attempt >= 2;
+          dynamic raw = await ctrl.runJavaScriptReturningResult(
+            _buildInspectorJs(
+              (row['product_name'] ?? qClean).toString(),
+              packSize,
+              allowAbsentAsOos: allowAbsent,
+            ),
+          );
+          if (raw == null || raw == 'null') continue;
+          if (raw is String) {
+            raw = raw.trim();
+            if (raw.isEmpty || raw == 'null') continue;
+            raw = jsonDecode(raw);
+            if (raw is String) raw = jsonDecode(raw);
+          }
+          if (raw is! Map) continue;
+          final st = (raw['status'] ?? '').toString();
+          if (st == 'blocked') {
+            break;
+          }
+          if (st == 'done') {
+            final inStock = raw['in_stock'] == true;
+            final sellRaw = raw['selling'];
+            final mrpRaw = raw['mrp'];
+            final num sell = (sellRaw is num ? sellRaw : num.tryParse(sellRaw?.toString() ?? '')) ?? 0;
+            final num mrp = (mrpRaw is num ? mrpRaw : num.tryParse(mrpRaw?.toString() ?? '')) ?? sell;
+            final baseline = ((row['selling_price'] ?? 0) as num);
+            if (inStock && sell > 0 && baseline > 0 && (sell < baseline * 0.25 || sell > baseline * 4.0)) {
+              break;
+            }
+            if (!inStock || sell > 0) {
+              verdict = _LiveWebStoreVerdict(
+                inStock: inStock,
+                sellingPrice: sell,
+                mrp: mrp,
+                reason: (raw['reason'] ?? (inStock ? 'In Stock' : 'Notify Me')).toString(),
+                fetchedAt: DateTime.now(),
+              );
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (verdict != null && token == _activeQueueToken && isStillActive()) {
+        final cKey = '${plat.toLowerCase()}::${pincode.trim()}::${qClean.toLowerCase()}::${packSize.toLowerCase()}';
+        _cache[cKey] = verdict;
+        workingResults = applyObservedRateToResultList(
+          workingResults,
+          platform: plat,
+          sellingPrice: verdict.sellingPrice,
+          mrp: verdict.mrp,
+          preferredStore: preferredStore,
+          source: 'live_webview',
+          inStock: verdict.inStock,
+          deliveryTimeOverride: verdict.inStock ? '' : verdict.reason,
+        ).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        onUpdate(workingResults, isFinished: pIdx == pendingPlatforms.length - 1);
+      }
+    }
+
+    if (token == _activeQueueToken && isStillActive()) {
+      onUpdate(workingResults, isFinished: true);
+    }
+    // Park offscreen controller cleanly at about:blank after queue finishes
+    try {
+      if (token == _activeQueueToken) {
+        await ctrl.loadRequest(Uri.parse('about:blank'));
+      }
+    } catch (_) {}
+  }
+}
+
+Future<void> runLiveDeviceStoreVerification({
+  required bool Function() isActive,
+  required List<dynamic> initialResults,
+  required String query,
+  required String fallbackPackSize,
+  required String pincode,
+  required String preferredStore,
+  required void Function(List<dynamic> results, {required bool isCheckingLive}) onProgress,
+}) async {
+  var working = initialResults;
+  onProgress(working, isCheckingLive: true);
+  final blinkitEnriched = await enrichWithDeviceBlinkitLive(
+    results: working,
+    query: query,
+    pincode: pincode,
+    preferredStore: preferredStore,
+    fallbackPackSize: fallbackPackSize,
+  );
+  if (!isActive()) return;
+  if (blinkitEnriched != null) {
+    working = blinkitEnriched;
+    onProgress(working, isCheckingLive: true);
+  }
+  await LiveStoreWebVerifier.instance.verifyStoresSequential(
+    isStillActive: isActive,
+    initialResults: working,
+    query: query,
+    packSize: fallbackPackSize,
+    pincode: pincode,
+    preferredStore: preferredStore,
+    onUpdate: (updated, {required isFinished}) {
+      if (!isActive()) return;
+      onProgress(updated, isCheckingLive: !isFinished);
+    },
   );
 }
 
@@ -492,7 +1039,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
           },
           body: '{}',
         )
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 8));
     if (res.statusCode != 200) return null;
 
     final decoded = jsonDecode(res.body);
@@ -523,16 +1070,26 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
         .toList();
     if (qWords.isEmpty) return null;
 
-    double bestScore = -1;
-    num bestSell = 0;
-    num bestMrp = 0;
-    String bestUrl = '';
-    String bestTitle = '';
+    double bestInStockScore = -1;
+    num bestInStockSell = 0;
+    num bestInStockMrp = 0;
+    String bestInStockUrl = '';
+    String bestInStockTitle = '';
+
+    double bestOosScore = -1;
+    num bestOosSell = 0;
+    num bestOosMrp = 0;
+    String bestOosUrl = '';
+    String bestOosTitle = '';
 
     for (final snip in snippets.take(35)) {
       if (snip is! Map) continue;
       final d = snip['data'];
-      if (d is! Map || d['is_sold_out'] == true) continue;
+      if (d is! Map) continue;
+      final isSoldOut = d['is_sold_out'] == true ||
+          (d['inventory'] is num && (d['inventory'] as num) <= 0) ||
+          const {'out_of_stock', 'sold_out', 'unavailable', 'notify_me'}
+              .contains((d['product_state'] ?? '').toString().trim().toLowerCase());
       final atc = d['atc_action'];
       final Map cartItem = (atc is Map && atc['add_to_cart'] is Map && atc['add_to_cart']['cart_item'] is Map)
           ? atc['add_to_cart']['cart_item'] as Map
@@ -564,53 +1121,79 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       }
 
       final sell = parseNum(cartItem['price'] ?? (d['normal_price'] is Map ? d['normal_price']['text'] : null));
-      if (sell <= 0) continue;
+      if (sell <= 0 && !isSoldOut) continue;
       var mrp = parseNum(cartItem['mrp'] ?? (d['mrp'] is Map ? d['mrp']['text'] : null));
       if (mrp < sell) mrp = sell;
 
       final sc = (matchedCnt / qWords.length) * 100.0 + (tNorm.contains(qWords.join(' ')) ? 15.0 : 0.0);
-      if (sc > bestScore || (sc == bestScore && bestSell > 0 && sell < bestSell)) {
-        bestScore = sc;
-        bestSell = sell;
-        bestMrp = mrp;
-        bestTitle = fullTitle;
-        final prid = (cartItem['product_id'] ?? d['product_id'] ?? '').toString().trim();
-        final slug = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
-        bestUrl = prid.isNotEmpty && RegExp(r'^\d+$').hasMatch(prid)
-            ? 'https://blinkit.com/prn/${slug.isEmpty ? 'item' : slug}/prid/$prid'
-            : '';
+      final prid = (cartItem['product_id'] ?? d['product_id'] ?? '').toString().trim();
+      final slug = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+      final candidateUrl = prid.isNotEmpty && RegExp(r'^\d+$').hasMatch(prid)
+          ? 'https://blinkit.com/prn/${slug.isEmpty ? 'item' : slug}/prid/$prid'
+          : '';
+
+      if (!isSoldOut) {
+        if (sc > bestInStockScore || (sc == bestInStockScore && bestInStockSell > 0 && sell < bestInStockSell)) {
+          bestInStockScore = sc;
+          bestInStockSell = sell;
+          bestInStockMrp = mrp;
+          bestInStockTitle = fullTitle;
+          bestInStockUrl = candidateUrl;
+        }
+      } else if (sc > bestOosScore) {
+        bestOosScore = sc;
+        bestOosSell = sell;
+        bestOosMrp = mrp;
+        bestOosTitle = fullTitle;
+        bestOosUrl = candidateUrl;
       }
     }
 
-    if (bestSell <= 0) return null;
+    final useInStock = bestInStockScore >= 0 && bestInStockScore >= bestOosScore - 5.0;
+    if (!useInStock && bestOosScore < 0) return null;
+
+    final chosenSell = useInStock ? bestInStockSell : bestOosSell;
+    final chosenMrp = useInStock ? bestInStockMrp : bestOosMrp;
+    final chosenTitle = useInStock ? bestInStockTitle : bestOosTitle;
+    final chosenUrl = useInStock ? bestInStockUrl : bestOosUrl;
+    if (useInStock && chosenSell <= 0) return null;
+
     final prevSell = ((existingBlinkit['selling_price'] ?? 0) as num).round();
+    final prevInStock = isRowInStock(existingBlinkit);
     final wasLive = isLiveResultRow(existingBlinkit);
     final prevSrc = (existingBlinkit['source'] ?? '').toString();
     final prevUrl = (existingBlinkit['direct_product_url'] ?? existingBlinkit['affiliate_url'] ?? '').toString();
-    if (wasLive && prevSrc == 'live_blinkit' && prevSell == bestSell.round() && (bestUrl.isEmpty || prevUrl == bestUrl)) {
+    if (wasLive &&
+        prevSrc == 'live_blinkit' &&
+        prevInStock == useInStock &&
+        prevSell == chosenSell.round() &&
+        (chosenUrl.isEmpty || prevUrl == chosenUrl)) {
       return null;
     }
 
     final updated = applyObservedRateToResultList(
       results,
       platform: 'Blinkit',
-      sellingPrice: bestSell,
-      mrp: bestMrp,
-      directUrl: bestUrl,
+      sellingPrice: chosenSell,
+      mrp: chosenMrp,
+      directUrl: chosenUrl,
       preferredStore: preferredStore,
       source: 'live_blinkit',
+      inStock: useInStock,
+      availabilityStatus: useInStock ? 'IN_STOCK' : 'NOTIFY_ME',
+      deliveryTimeOverride: useInStock ? '' : 'Out of Stock',
     );
-    if (!wasLive || prevSrc != 'live_blinkit' || prevSell != bestSell.round()) {
+    if (useInStock && (!wasLive || prevSrc != 'live_blinkit' || prevSell != chosenSell.round())) {
       unawaited(
         reportObservedLivePrice(
           pincode: pincode,
           platform: 'Blinkit',
           query: cleanQ,
-          productName: bestTitle.isNotEmpty ? bestTitle : (existingBlinkit['product_name'] ?? cleanQ).toString(),
+          productName: chosenTitle.isNotEmpty ? chosenTitle : (existingBlinkit['product_name'] ?? cleanQ).toString(),
           packSize: fallbackPackSize.isNotEmpty ? fallbackPackSize : (existingBlinkit['pack_size'] ?? '1 Pack').toString(),
-          sellingPrice: bestSell,
-          mrp: bestMrp,
-          directUrl: bestUrl,
+          sellingPrice: chosenSell,
+          mrp: chosenMrp,
+          directUrl: chosenUrl,
           source: 'device_api',
         ),
       );
@@ -2176,7 +2759,9 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
   void initState() {
     super.initState();
     final cur = widget.currentPrice.round();
-    final suggested = cur > 20 ? max(1, (cur * 0.90).round()) : max(1, cur - 2);
+    final suggested = cur <= 0
+        ? 100
+        : (cur > 20 ? max(1, (cur * 0.90).round()) : max(1, cur - 2));
     _targetCtrl = TextEditingController(text: '$suggested');
   }
 
@@ -2853,6 +3438,7 @@ class JhatpatProductComparisonCard extends StatefulWidget {
   final ValueChanged<String> onAddToBasket;
   final ValueChanged<Map<String, dynamic>> onSetPriceAlert;
   final String? sectionTitle;
+  final bool isCheckingLive;
 
   const JhatpatProductComparisonCard({
     super.key,
@@ -2868,6 +3454,7 @@ class JhatpatProductComparisonCard extends StatefulWidget {
     required this.onAddToBasket,
     required this.onSetPriceAlert,
     this.sectionTitle,
+    this.isCheckingLive = false,
   });
 
   @override
@@ -2900,17 +3487,19 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
     final saveAmt = ((cheapest['cheapest_save_amount'] ?? cheapest['savings'] ?? 0) as num);
     final liveCount = stores.where(isLiveResultRow).length;
     final anyLive = liveCount > 0;
+    final cheapestInStock = isRowInStock(cheapest) && sellingPrice > 0;
     final cheapestIsLive = isLiveResultRow(cheapest);
     final isWishlisted = widget.wishlist.any(
       (w) => (w['product_name'] ?? '').toString().toLowerCase() == rawTitle.toLowerCase(),
     );
 
-    final highestSelling = stores.fold<num>(
-      sellingPrice,
-      (mx, s) => max(mx, ((s['selling_price'] ?? 0) as num)),
-    );
-    final saveVsMarket = max(0, (highestSelling - sellingPrice).round());
-    final marketPct = highestSelling > 0 ? ((saveVsMarket / highestSelling) * 100).round() : 0;
+    final inStockPrices = stores
+        .where((s) => isRowInStock(s) && ((s['selling_price'] ?? 0) as num) > 0)
+        .map((s) => (s['selling_price'] ?? 0) as num)
+        .toList();
+    final highestSelling = inStockPrices.isNotEmpty ? inStockPrices.reduce(max) : sellingPrice;
+    final saveVsMarket = cheapestInStock ? max(0, (highestSelling - sellingPrice).round()) : 0;
+    final marketPct = (cheapestInStock && highestSelling > 0) ? ((saveVsMarket / highestSelling) * 100).round() : 0;
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -3028,9 +3617,11 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            anyLive
-                                ? (liveCount == stores.length ? 'LIVE MATCH' : '$liveCount LIVE')
-                                : 'EST. RATES',
+                            widget.isCheckingLive
+                                ? (anyLive ? '$liveCount LIVE • SYNCING...' : 'CHECKING LIVE...')
+                                : (anyLive
+                                    ? (liveCount == stores.length ? 'LIVE MATCH' : '$liveCount LIVE')
+                                    : 'EST. RATES'),
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w900,
@@ -3154,21 +3745,32 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          widget.isHindi ? 'सबसे कम कीमत उपलब्ध' : 'Best Price Available',
+                          cheapestInStock
+                              ? (widget.isHindi ? 'सबसे कम कीमत उपलब्ध' : 'Best Price Available')
+                              : (widget.isHindi ? 'अभी स्टॉक में उपलब्ध नहीं' : 'Currently Out of Stock Nearby'),
                           style: const TextStyle(color: kNavyPrimary, fontSize: 13.5, fontWeight: FontWeight.w900),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          saveAmt > 0 || saveVsMarket > 0
-                              ? 'Save ₹${max(saveAmt.round(), saveVsMarket)}${marketPct > 0 ? ' ($marketPct%)' : ''} · ₹${sellingPrice.round()} on $platform'
-                              : 'Lowest rate ₹${sellingPrice.round()} on $platform ($deliveryTime)',
+                          !cheapestInStock
+                              ? 'Tap "Notify Me" below to get an instant restock alert'
+                              : (saveAmt > 0 || saveVsMarket > 0
+                                  ? 'Save ₹${max(saveAmt.round(), saveVsMarket)}${marketPct > 0 ? ' ($marketPct%)' : ''} · ₹${sellingPrice.round()} on $platform'
+                                  : 'Lowest rate ₹${sellingPrice.round()} on $platform ($deliveryTime)'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: Color(0xFF78350F), fontSize: 11, fontWeight: FontWeight.w700),
                         ),
-                        if (!cheapestIsLive)
+                        if (widget.isCheckingLive)
                           const Text(
-                            'Estimated rate • Live store price verifies on open',
+                            'Checking live prices & stock across stores...',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Color(0xFF047857), fontSize: 9.5, fontWeight: FontWeight.w700),
+                          )
+                        else if (cheapestInStock && !cheapestIsLive)
+                          const Text(
+                            'Estimated rate • Verifying live store price',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(color: Color(0xFF92400E), fontSize: 9.5, fontWeight: FontWeight.w600),
@@ -3208,16 +3810,19 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
               final stName = (st['platform'] ?? '').toString();
               final stPrice = ((st['selling_price'] ?? 0) as num).round();
               final stMrp = ((st['mrp'] ?? stPrice) as num).round();
-              final stSavePct = stMrp > stPrice && stMrp > 0 ? (((stMrp - stPrice) / stMrp) * 100).round() : 0;
+              final stInStock = isRowInStock(st);
+              final stSavePct = (stInStock && stMrp > stPrice && stMrp > 0)
+                  ? (((stMrp - stPrice) / stMrp) * 100).round()
+                  : 0;
               final stEta = (st['delivery_time'] ?? '10–15 mins').toString();
-              final diff = stPrice - sellingPrice.round();
-              final isLowest = idx == 0;
+              final diff = (stInStock && cheapestInStock) ? (stPrice - sellingPrice.round()) : 0;
+              final isLowest = idx == 0 && stInStock && stPrice > 0;
               final stLive = isLiveResultRow(st);
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
                 padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: stInStock ? Colors.white : const Color(0xFFF8FAFC),
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(
                     color: isLowest ? const Color(0xFFFACC15) : const Color(0xFFE2E8F0),
@@ -3240,16 +3845,24 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                             stName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: kNavyPrimary),
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: stInStock ? kNavyPrimary : const Color(0xFF475569),
+                            ),
                           ),
                           Row(
                             children: [
                               Flexible(
                                 child: Text(
-                                  'Get it in $stEta',
+                                  stInStock ? 'Get it in $stEta' : 'Currently unavailable',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: stInStock ? FontWeight.w500 : FontWeight.w700,
+                                    color: stInStock ? const Color(0xFF64748B) : const Color(0xFFB45309),
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 4),
@@ -3276,14 +3889,17 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                           textBaseline: TextBaseline.alphabetic,
                           children: [
                             Text(
-                              '₹$stPrice',
-                              style: const TextStyle(
+                              !stInStock
+                                  ? (stPrice > 0 ? '₹$stPrice' : '--')
+                                  : '₹$stPrice',
+                              style: TextStyle(
                                 fontSize: 15.5,
                                 fontWeight: FontWeight.w900,
-                                color: kNavyPrimary,
+                                color: stInStock ? kNavyPrimary : const Color(0xFF94A3B8),
+                                decoration: (!stInStock && stPrice > 0) ? TextDecoration.lineThrough : null,
                               ),
                             ),
-                            if (stMrp > stPrice) ...[
+                            if (stInStock && stMrp > stPrice) ...[
                               const SizedBox(width: 4),
                               Text(
                                 '₹$stMrp',
@@ -3300,41 +3916,62 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: (stSavePct > 0 || isLowest)
-                                ? const Color(0xFFDCFCE7)
-                                : const Color(0xFFFEF2F2),
+                            color: !stInStock
+                                ? const Color(0xFFFEF3C7)
+                                : ((stSavePct > 0 || isLowest)
+                                    ? const Color(0xFFDCFCE7)
+                                    : const Color(0xFFFEF2F2)),
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            stSavePct > 0
-                                ? 'Save $stSavePct%'
-                                : (isLowest ? 'LOWEST' : '+₹$diff'),
+                            !stInStock
+                                ? 'Out of Stock'
+                                : (stSavePct > 0
+                                    ? 'Save $stSavePct%'
+                                    : (isLowest ? 'LOWEST' : (diff > 0 ? '+₹$diff' : 'Same'))),
                             style: TextStyle(
                               fontSize: 9.5,
                               fontWeight: FontWeight.w900,
-                              color: (stSavePct > 0 || isLowest)
-                                  ? const Color(0xFF047857)
-                                  : const Color(0xFFDC2626),
+                              color: !stInStock
+                                  ? const Color(0xFFB45309)
+                                  : ((stSavePct > 0 || isLowest)
+                                      ? const Color(0xFF047857)
+                                      : const Color(0xFFDC2626)),
                             ),
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: () => widget.onOpenCheckout(st),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: kNavyPrimary,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-                        minimumSize: const Size(0, 34),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    if (!stInStock)
+                      OutlinedButton.icon(
+                        onPressed: () => widget.onSetPriceAlert(st),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFB45309),
+                          backgroundColor: const Color(0xFFFFFBEB),
+                          side: const BorderSide(color: Color(0xFFF59E0B), width: 1.2),
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                          minimumSize: const Size(0, 34),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.notifications_active_outlined, size: 14),
+                        label: const Text('Notify Me', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900)),
+                      )
+                    else
+                      FilledButton(
+                        onPressed: () => widget.onOpenCheckout(st),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: kNavyPrimary,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                          minimumSize: const Size(0, 34),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        child: Text(
+                          cheapest['category'] == 'food' ? 'Order →' : 'Buy Now →',
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                        ),
                       ),
-                      child: Text(
-                        cheapest['category'] == 'food' ? 'Order →' : 'Buy Now →',
-                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
-                      ),
-                    ),
                   ],
                 ),
               );
@@ -3445,6 +4082,7 @@ class HomeDashboardTab extends StatefulWidget {
   final ValueChanged<String> onAddToBasket;
   final ValueChanged<Map<String, dynamic>> onSetPriceAlert;
   final VoidCallback onRewardClaimed;
+  final bool isActiveTab;
 
   const HomeDashboardTab({
     super.key,
@@ -3468,6 +4106,7 @@ class HomeDashboardTab extends StatefulWidget {
     required this.onAddToBasket,
     required this.onSetPriceAlert,
     required this.onRewardClaimed,
+    this.isActiveTab = true,
   });
 
   @override
@@ -3480,6 +4119,8 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   int _heroSlide = 0;
   bool _loadingFeed = true;
   bool _loadingSpotlight = true;
+  bool _liveCheckingSpotlight = false;
+  int _spotlightGen = 0;
   String _activeSlot = 'auto';
   List<dynamic> _trendingItems = [];
   List<dynamic> _spotlightResults = [];
@@ -3509,6 +4150,28 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
         oldWidget.liveSyncTick != widget.liveSyncTick ||
         oldWidget.preferredStore != widget.preferredStore) {
       _loadDashboard();
+    } else if (!oldWidget.isActiveTab &&
+        widget.isActiveTab &&
+        _spotlightResults.isNotEmpty &&
+        _spotlightResults.any((r) => !isLiveResultRow(Map<String, dynamic>.from(r as Map)))) {
+      final myGen = ++_spotlightGen;
+      unawaited(
+        runLiveDeviceStoreVerification(
+          isActive: () => mounted && _spotlightGen == myGen && widget.isActiveTab,
+          initialResults: _spotlightResults,
+          query: 'Amul Taaza Toned Milk 1L',
+          fallbackPackSize: '1L Tetra',
+          pincode: widget.pincode,
+          preferredStore: widget.preferredStore,
+          onProgress: (updated, {required isCheckingLive}) {
+            if (!mounted || _spotlightGen != myGen) return;
+            setState(() {
+              _spotlightResults = updated;
+              _liveCheckingSpotlight = isCheckingLive;
+            });
+          },
+        ),
+      );
     }
   }
 
@@ -3562,23 +4225,31 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final rawList = (data['results'] as List<dynamic>? ?? []);
+        final myGen = ++_spotlightGen;
         setState(() {
           _spotlightResults = rawList;
           _spotlightImage = (data['canonical_image_url'] ?? '').toString();
+          _liveCheckingSpotlight = rawList.isNotEmpty && widget.isActiveTab;
         });
-        if (rawList.isNotEmpty) {
-          unawaited(() async {
-            final enriched = await enrichWithDeviceBlinkitLive(
-              results: rawList,
+        if (rawList.isNotEmpty && widget.isActiveTab) {
+          final fallbackPack = (data['pack_size'] ?? (rawList.first as Map)['pack_size'] ?? '1L Tetra').toString();
+          unawaited(
+            runLiveDeviceStoreVerification(
+              isActive: () => mounted && _spotlightGen == myGen && widget.isActiveTab,
+              initialResults: rawList,
               query: 'Amul Taaza Toned Milk 1L',
+              fallbackPackSize: fallbackPack,
               pincode: widget.pincode,
               preferredStore: widget.preferredStore,
-              fallbackPackSize: '1L',
-            );
-            if (enriched != null && mounted) {
-              setState(() => _spotlightResults = enriched);
-            }
-          }());
+              onProgress: (updated, {required isCheckingLive}) {
+                if (!mounted || _spotlightGen != myGen) return;
+                setState(() {
+                  _spotlightResults = updated;
+                  _liveCheckingSpotlight = isCheckingLive;
+                });
+              },
+            ),
+          );
         }
       }
     } catch (_) {
@@ -4133,6 +4804,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                 else if (_spotlightResults.isNotEmpty)
                   JhatpatProductComparisonCard(
                     sectionTitle: widget.isHindi ? 'लाइव स्पॉटलाइट डील ⚡' : 'Live Deal Spotlight ⚡',
+                    isCheckingLive: _liveCheckingSpotlight,
                     results: _spotlightResults,
                     canonicalImageUrl: _spotlightImage,
                     pincode: widget.pincode,
@@ -4529,6 +5201,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   }
 
   void _triggerCompareFromHome(String query, {String category = 'all'}) {
+    LiveStoreWebVerifier.instance.cancelActiveQueue();
     setState(() {
       _selectedIndex = 1;
       _externalSharePayload = null;
@@ -5910,6 +6583,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onAddToBasket: _addItemToBasket,
         onSetPriceAlert: _openProductPriceAlert,
         onRewardClaimed: () => _refreshWallet(),
+        isActiveTab: _selectedIndex == 0,
       ),
       CompareHomeTab(
         adsConfig: _adsConfig,
@@ -5967,6 +6641,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         externalCategory: _externalCompareCategory,
         externalSharePayload: _externalSharePayload,
         onOpenPriceAlerts: _openPriceAlertsScreen,
+        isActiveTab: _selectedIndex == 1,
       ),
       VoucherStoreTab(
         liveSyncTick: _liveSyncTick,
@@ -6004,7 +6679,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         _adsEnabled && _bannerLoaded && _bannerAd != null;
     final int activeTabIndex = _selectedIndex.clamp(0, pages.length - 1);
 
-    return Scaffold(
+    final mainScaffold = Scaffold(
       key: _scaffoldKey,
       drawer: _buildMainDrawer(),
       appBar: _buildAppBarForSelectedTab(),
@@ -6151,11 +6826,31 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           JhatpatCurvedBottomNavBar(
             selectedIndex: activeTabIndex,
             isHindi: _isHindi,
-            onSelectTab: (idx) => setState(() => _selectedIndex = idx),
+            onSelectTab: (idx) {
+              if (idx != _selectedIndex) {
+                LiveStoreWebVerifier.instance.cancelActiveQueue();
+              }
+              setState(() => _selectedIndex = idx);
+            },
             onOpenScanner: _openScannerFromBottomBar,
           ),
         ],
       ),
+    );
+    return Stack(
+      children: [
+        IgnorePointer(
+          child: Opacity(
+            opacity: 0.01,
+            child: SizedBox(
+              width: 390,
+              height: 844,
+              child: WebViewWidget(controller: LiveStoreWebVerifier.instance.controller),
+            ),
+          ),
+        ),
+        mainScaffold,
+      ],
     );
   }
 }
@@ -7194,6 +7889,7 @@ class CompareHomeTab extends StatefulWidget {
   final String? externalCategory;
   final Map<String, dynamic>? externalSharePayload;
   final VoidCallback? onOpenPriceAlerts;
+  final bool isActiveTab;
 
   const CompareHomeTab({
     super.key,
@@ -7229,6 +7925,7 @@ class CompareHomeTab extends StatefulWidget {
     this.externalCategory,
     this.externalSharePayload,
     this.onOpenPriceAlerts,
+    this.isActiveTab = false,
   });
 
   void onAddToBasket(String query) {
@@ -7257,6 +7954,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
 
   String _selectedCategory = 'all';
   bool _loading = true;
+  bool _liveCheckingCompare = false;
   bool _locating = false;
   bool _listeningVoice = false;
   bool _scanningList = false;
@@ -7507,6 +8205,33 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         oldWidget.pincode != widget.pincode) {
       _fetchTrendingFeed(slot: _activeSlot);
       _runCompare(countForAd: false);
+    } else if (!oldWidget.isActiveTab &&
+        widget.isActiveTab &&
+        !_loading &&
+        _results.isNotEmpty &&
+        _results.any((r) => !isLiveResultRow(Map<String, dynamic>.from(r as Map)))) {
+      final activePin = RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
+      final firstRow = Map<String, dynamic>.from(_results.first as Map);
+      final q = (_searchCtrl.text.trim().isNotEmpty ? _searchCtrl.text.trim() : (firstRow['product_name'] ?? '')).toString();
+      final pack = (firstRow['pack_size'] ?? '').toString();
+      final myGen = ++_compareGeneration;
+      unawaited(
+        runLiveDeviceStoreVerification(
+          isActive: () => mounted && _compareGeneration == myGen && widget.isActiveTab,
+          initialResults: _results,
+          query: q,
+          fallbackPackSize: pack,
+          pincode: activePin,
+          preferredStore: widget.preferredStore,
+          onProgress: (updated, {required isCheckingLive}) {
+            if (!mounted || _compareGeneration != myGen) return;
+            setState(() {
+              _results = updated;
+              _liveCheckingCompare = isCheckingLive;
+            });
+          },
+        ),
+      );
     }
   }
 
@@ -7994,21 +8719,42 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           _noMatchMessage = (decoded['message'] ?? '').toString();
           _suggestedProducts = rawSuggestions;
           _foodQuickLinks = rawFoodLinks;
+          _liveCheckingCompare = rawResults.isNotEmpty && widget.isActiveTab;
         });
         if (rawResults.isNotEmpty) {
           final fallbackPack = (decoded['pack_size'] ?? '').toString();
-          unawaited(() async {
-            final enriched = await enrichWithDeviceBlinkitLive(
-              results: rawResults,
-              query: activeQuery,
-              pincode: safePin,
-              preferredStore: widget.preferredStore,
-              fallbackPackSize: fallbackPack,
+          if (widget.isActiveTab) {
+            unawaited(
+              runLiveDeviceStoreVerification(
+                isActive: () => mounted && _compareGeneration == myGen && widget.isActiveTab,
+                initialResults: rawResults,
+                query: activeQuery,
+                fallbackPackSize: fallbackPack,
+                pincode: safePin,
+                preferredStore: widget.preferredStore,
+                onProgress: (updated, {required isCheckingLive}) {
+                  if (!mounted || _compareGeneration != myGen) return;
+                  setState(() {
+                    _results = updated;
+                    _liveCheckingCompare = isCheckingLive;
+                  });
+                },
+              ),
             );
-            if (enriched != null && mounted && _compareGeneration == myGen) {
-              setState(() => _results = enriched);
-            }
-          }());
+          } else {
+            unawaited(() async {
+              final enriched = await enrichWithDeviceBlinkitLive(
+                results: rawResults,
+                query: activeQuery,
+                pincode: safePin,
+                preferredStore: widget.preferredStore,
+                fallbackPackSize: fallbackPack,
+              );
+              if (enriched != null && mounted && _compareGeneration == myGen) {
+                setState(() => _results = enriched);
+              }
+            }());
+          }
         }
         if (countForAd && _results.isNotEmpty) {
           widget.onSearchCompleted();
@@ -8697,6 +9443,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
             // Primary Product Comparison Card (Immediately visible in top viewport!)
             if (!_loading && cheapest != null) ...[
               JhatpatProductComparisonCard(
+                isCheckingLive: _liveCheckingCompare,
                 results: _results,
                 canonicalImageUrl: _canonicalImageUrl,
                 pincode: activePin,

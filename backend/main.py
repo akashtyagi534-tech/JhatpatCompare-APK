@@ -1122,7 +1122,7 @@ ALL_IN_ONE_CATALOG = [
         "search_query": "Amul Taaza Toned Milk 1L",
         "image_query": "milk glass bottle dairy",
         "mrp": 80.0,
-        "rates": {"Blinkit": 80.0, "Zepto": 80.0, "Instamart": 80.0, "BigBasket": 78.0, "Flipkart Minutes": 78.0},
+        "rates": {"Blinkit": 80.0, "Zepto": 80.0, "Instamart": 80.0, "BigBasket": 80.0, "Flipkart Minutes": 80.0},
     },
     {
         "exact_keywords": ("amul taaza toned milk 1l pouch", "amul taaza milk 1l pouch", "amul milk 1l pouch", "taaza 1l pouch"),
@@ -3129,8 +3129,10 @@ async def fetch_blinkit_live_items(
         ),
     }
 
-    best_score = -1.0
-    best_item: Optional[dict[str, Any]] = None
+    best_in_stock_score = -1.0
+    best_in_stock_item: Optional[dict[str, Any]] = None
+    best_oos_score = -1.0
+    best_oos_item: Optional[dict[str, Any]] = None
     try:
         async with httpx.AsyncClient(timeout=4.5, follow_redirects=False) as client:
             resp = await client.post(url, headers=headers, json={})
@@ -3142,8 +3144,18 @@ async def fetch_blinkit_live_items(
             if not isinstance(snip, dict):
                 continue
             d = snip.get("data") or {}
-            if not isinstance(d, dict) or d.get("is_sold_out") is True:
+            if not isinstance(d, dict):
                 continue
+            is_sold_out = bool(d.get("is_sold_out") is True)
+            inv_raw = d.get("inventory")
+            inv_num = int(inv_raw) if isinstance(inv_raw, (int, float)) else None
+            prod_state = str(d.get("product_state") or "available").strip().lower()
+            in_stock = (
+                (not is_sold_out)
+                and (inv_num is None or inv_num > 0)
+                and prod_state not in ("out_of_stock", "sold_out", "unavailable", "notify_me")
+            )
+
             cart_item = ((d.get("atc_action") or {}).get("add_to_cart") or {}).get("cart_item") or {}
             if not isinstance(cart_item, dict):
                 cart_item = {}
@@ -3159,18 +3171,22 @@ async def fetch_blinkit_live_items(
                 continue
             full_title = f"{name} {variant}".strip() if variant and variant.lower() not in name.lower() else name
 
+            score = score_live_product_match(full_title, clean_q, pack_hint)
+            if score < 0:
+                continue
+
             selling_raw = parse_price_number(cart_item.get("price") or ((d.get("normal_price") or {}).get("text")))
-            if selling_raw <= 0:
+            if selling_raw <= 0 and in_stock:
                 continue
             mrp_raw = parse_price_number(cart_item.get("mrp") or ((d.get("mrp") or {}).get("text")))
             if mrp_raw < selling_raw:
                 mrp_raw = selling_raw
 
-            score = score_live_product_match(full_title, clean_q, pack_hint)
-            if score < 0:
-                continue
+            if selling_raw > 0:
+                mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
+            else:
+                mrp_val, selling_val = 0.0, 0.0
 
-            mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
             prid = str(cart_item.get("product_id") or d.get("product_id") or "").strip()
             slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "product"
             direct_url = (
@@ -3190,23 +3206,33 @@ async def fetch_blinkit_live_items(
                 "image_url": img_raw if is_safe_http_url(img_raw) else "",
                 "mrp": mrp_val,
                 "selling_price": selling_val,
-                "savings": float(max(0, round(mrp_val - selling_val))),
+                "savings": float(max(0, round(mrp_val - selling_val))) if mrp_val > selling_val else 0.0,
                 "affiliate_url": wrap_cuelinks_affiliate_url(direct_url, cfg),
-                "delivery_time": eta_raw[:30],
+                "delivery_time": eta_raw[:30] if in_stock else "Out of Stock",
                 "brand_color": "#F8CB46",
                 "source": "live_blinkit",
                 "is_live_price": True,
+                "in_stock": in_stock,
+                "availability_status": "IN_STOCK" if in_stock else "NOTIFY_ME",
             }
-            if score > best_score or (score == best_score and best_item and selling_val < best_item["selling_price"]):
-                best_score = score
-                best_item = candidate
+            if in_stock:
+                if score > best_in_stock_score or (
+                    score == best_in_stock_score and best_in_stock_item and selling_val < best_in_stock_item["selling_price"]
+                ):
+                    best_in_stock_score = score
+                    best_in_stock_item = candidate
+            else:
+                if score > best_oos_score:
+                    best_oos_score = score
+                    best_oos_item = candidate
     except Exception:
         return []
 
-    if not best_item:
+    chosen = best_in_stock_item if (best_in_stock_item and best_in_stock_score >= best_oos_score - 5.0) else (best_oos_item or best_in_stock_item)
+    if not chosen:
         return []
-    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(best_item)])
-    return [best_item]
+    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(chosen)])
+    return [chosen]
 
 
 def _extract_flipkart_initial_state(html_text: str) -> Optional[dict[str, Any]]:
@@ -3267,8 +3293,10 @@ async def fetch_flipkart_live_items(
         "Accept-Language": "en-IN,en;q=0.9",
     }
 
-    best_score = -1.0
-    best_item: Optional[dict[str, Any]] = None
+    best_in_stock_score = -1.0
+    best_in_stock_item: Optional[dict[str, Any]] = None
+    best_oos_score = -1.0
+    best_oos_item: Optional[dict[str, Any]] = None
     try:
         async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
             resp = await client.get(search_url, headers=headers)
@@ -3286,6 +3314,11 @@ async def fetch_flipkart_live_items(
             if not full_title:
                 continue
 
+            avail = val.get("availability") or {}
+            disp_state = str(avail.get("displayState") or "IN_STOCK").strip().upper()
+            intent = str(avail.get("intent") or "positive").strip().lower()
+            in_stock = (disp_state == "IN_STOCK") and (intent != "negative")
+
             pricing = val.get("pricing") or {}
             prices = pricing.get("prices") if isinstance(pricing.get("prices"), list) else []
             selling_raw = 0.0
@@ -3300,7 +3333,7 @@ async def fetch_flipkart_live_items(
                     mrp_raw = max(mrp_raw, pval)
                 elif selling_raw <= 0:
                     selling_raw = pval
-            if selling_raw <= 0:
+            if selling_raw <= 0 and in_stock:
                 continue
             if mrp_raw < selling_raw:
                 mrp_raw = selling_raw
@@ -3309,7 +3342,11 @@ async def fetch_flipkart_live_items(
             if score < 0:
                 continue
 
-            mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
+            if selling_raw > 0:
+                mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
+            else:
+                mrp_val, selling_val = 0.0, 0.0
+
             base_url = str(val.get("baseUrl") or "").strip()
             direct_url = (
                 f"https://www.flipkart.com{base_url}"
@@ -3335,23 +3372,33 @@ async def fetch_flipkart_live_items(
                 "image_url": raw_img if is_safe_http_url(raw_img) else "",
                 "mrp": mrp_val,
                 "selling_price": selling_val,
-                "savings": float(max(0, round(mrp_val - selling_val))),
+                "savings": float(max(0, round(mrp_val - selling_val))) if mrp_val > selling_val else 0.0,
                 "affiliate_url": wrap_cuelinks_affiliate_url(direct_url, cfg),
-                "delivery_time": "1–3 days",
+                "delivery_time": "1–3 days" if in_stock else "Out of Stock",
                 "brand_color": "#2874F0",
                 "source": "live_flipkart",
                 "is_live_price": True,
+                "in_stock": in_stock,
+                "availability_status": "IN_STOCK" if in_stock else "NOTIFY_ME",
             }
-            if score > best_score or (score == best_score and best_item and selling_val < best_item["selling_price"]):
-                best_score = score
-                best_item = candidate
+            if in_stock:
+                if score > best_in_stock_score or (
+                    score == best_in_stock_score and best_in_stock_item and selling_val < best_in_stock_item["selling_price"]
+                ):
+                    best_in_stock_score = score
+                    best_in_stock_item = candidate
+            else:
+                if score > best_oos_score:
+                    best_oos_score = score
+                    best_oos_item = candidate
     except Exception:
         return []
 
-    if not best_item:
+    chosen = best_in_stock_item if (best_in_stock_item and best_in_stock_score >= best_oos_score - 5.0) else (best_oos_item or best_in_stock_item)
+    if not chosen:
         return []
-    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(best_item)])
-    return [best_item]
+    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(chosen)])
+    return [chosen]
 
 
 @app.post("/api/prices/report-live")
@@ -4104,6 +4151,8 @@ async def get_trending_feed(
                     lng=lng,
                 )
                 for hit in blink_hits:
+                    if not hit.get("in_stock", True) or float(hit.get("selling_price") or 0) <= 0:
+                        continue
                     live_rates[hit["platform"].lower()] = (
                         float(hit["selling_price"]),
                         float(hit["mrp"]),
@@ -4401,6 +4450,7 @@ async def compare_products(
         if (
             clean_cat in ("electronics", "fashion")
             or inferred_cat in ("electronics", "fashion")
+            or (matched_seed and "Flipkart" in matched_seed.get("rates", {}))
         ) and not is_food_query(clean_q):
             direct_tasks.append(
                 fetch_flipkart_live_items(clean_q, clean_cat, cfg, pack_hint=pack_hint)
@@ -4603,10 +4653,23 @@ async def compare_products(
                         "brand_color": store.brand_color,
                         "source": "catalog",
                         "is_live_price": False,
+                        "in_stock": True,
+                        "availability_status": "IN_STOCK",
                     }
                 )
 
-        results.sort(key=lambda item: item["selling_price"])
+        for r in results:
+            if "in_stock" not in r:
+                r["in_stock"] = True
+            if "availability_status" not in r:
+                r["availability_status"] = "IN_STOCK" if r["in_stock"] else "NOTIFY_ME"
+
+        results.sort(
+            key=lambda item: (
+                0 if item.get("in_stock", True) else 1,
+                item["selling_price"] if (item.get("selling_price") or 0) > 0 else 99999999.0,
+            )
+        )
         canonical_title = matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else clean_q)
         canonical_pack_size = (
             (matched_seed.get("variant") if matched_seed else "")
@@ -4658,10 +4721,20 @@ async def compare_products(
             if canonical_image and is_real_product_packaging_url(canonical_image):
                 LOCKED_CANONICAL_IMAGE_CACHE[canonical_lock_key] = canonical_image
 
-            highest = max(r["selling_price"] for r in results)
+            in_stock_prices = [
+                r["selling_price"]
+                for r in results
+                if r.get("in_stock", True) and (r.get("selling_price") or 0) > 0
+            ]
+            highest = max(in_stock_prices) if in_stock_prices else max(r["selling_price"] for r in results)
             cheapest = results[0]
-            cheapest["is_cheapest"] = True
-            cheapest["cheapest_save_amount"] = float(max(cheapest["savings"], round(highest - cheapest["selling_price"])))
+            cheapest_available = bool(cheapest.get("in_stock", True)) and (cheapest.get("selling_price") or 0) > 0
+            cheapest["is_cheapest"] = cheapest_available
+            cheapest["cheapest_save_amount"] = (
+                float(max(cheapest["savings"], round(highest - cheapest["selling_price"])))
+                if cheapest_available
+                else 0.0
+            )
             for idx, item in enumerate(results):
                 if idx > 0:
                     item["is_cheapest"] = False
@@ -4955,6 +5028,8 @@ async def compare_smart_basket(request: Request):
             live_batch = blinkit_live_batches[idx] if idx < len(blinkit_live_batches) else []
             if isinstance(live_batch, list):
                 for hit in live_batch:
+                    if not hit.get("in_stock", True) or float(hit.get("selling_price") or 0) <= 0:
+                        continue
                     live_unit_by_plat[hit["platform"].lower()] = (
                         float(hit["selling_price"]),
                         str(hit.get("product_name") or item["name"]),
