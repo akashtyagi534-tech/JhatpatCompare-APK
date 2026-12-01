@@ -6690,7 +6690,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
           var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
           var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
-            return (w.length >= 2 || /^\\d+$/.test(w)) && !stop[w];
+            return (w.length >= 2 || (w.length >= 1 && !/\\D/.test(w))) && !stop[w];
           });
           if (!words.length) return null;
 
@@ -6762,7 +6762,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
             var numConflict = false;
             var matched = 0;
             for (var j = 0; j < words.length; j++) {
-              if (/^\\d+$/.test(words[j]) && !lowToks[words[j]]) { numConflict = true; break; }
+              if (!/\\D/.test(words[j]) && !lowToks[words[j]]) { numConflict = true; break; }
               if (low.indexOf(words[j]) !== -1) matched++;
             }
             if (numConflict) continue;
