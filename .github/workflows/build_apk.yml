@@ -78,7 +78,11 @@ jobs:
           KEYSTORE_FILE="$(pwd)/android/app/jhatpat-release.jks"
 
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" | grep -E "Alias name|SHA256:" || {
+              echo "ERROR: Decoded KEYSTORE_BASE64 failed keytool validation"
+              exit 1
+            }
           else
             rm -f "$KEYSTORE_FILE"
             keytool -genkeypair -v \

@@ -460,10 +460,10 @@ def init_db() -> None:
             if not (cfg.admob_app_open_id or "").strip() or (cfg.admob_app_open_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
                 cfg.admob_app_open_id = DEFAULT_LIVE_ADMOB_APP_OPEN_ID
 
-        # One-time purge of pre-v2.0.40 misread WebView observed cache (e.g. BigBasket hidden ₹64 bug)
+        # One-time purge of pre-v2.0.42 unlocated WebView observed cache (e.g. Delhi-default Blinkit ₹31 / BigBasket ₹34 on 482001)
         try:
             db.query(LiveObservedPrice).filter(
-                LiveObservedPrice.updated_at < datetime(2026, 12, 1, 2, 50, 0)
+                LiveObservedPrice.updated_at < datetime(2026, 12, 1, 6, 30, 0)
             ).delete(synchronize_session=False)
         except Exception:
             pass
@@ -3080,26 +3080,46 @@ def get_fresh_observed_prices(
     return out
 
 
+def _parse_valid_india_coords(lat: Any, lng: Any) -> Optional[tuple[float, float]]:
+    try:
+        la = float(str(lat or "").strip())
+        lo = float(str(lng or "").strip())
+        if 6.0 <= la <= 38.0 and 68.0 <= lo <= 98.0:
+            return (la, lo)
+    except Exception:
+        pass
+    return None
+
+
 async def fetch_blinkit_live_items(
     query: str,
     pincode: str,
     category: str,
     cfg: AppConfig,
     pack_hint: str = "",
+    lat: Any = None,
+    lng: Any = None,
 ) -> list[dict[str, Any]]:
     clean_q = sanitize_store_search_query(query)
     if not clean_q:
         return []
-    cache_key = f"blinkit::{pincode}::{clean_q.lower()}::{pack_hint.lower()}"
+    coords = _parse_valid_india_coords(lat, lng)
+    if coords:
+        resolved_lat, resolved_lon = coords
+        loc_key = f"{resolved_lat:.2f},{resolved_lon:.2f}"
+    else:
+        resolved_lat, resolved_lon = resolve_pincode_coords_live(pincode)
+        loc_key = pincode
+
+    cache_key = f"blinkit::{loc_key}::{clean_q.lower()}::{pack_hint.lower()}"
     cached = LIVE_STORE_PRICE_CACHE.get(cache_key)
     if cached and cached[0] > time.time():
         return [dict(x) for x in cached[1]]
 
-    lat, lon = resolve_pincode_coords_live(pincode)
     url = f"https://blinkit.com/v1/layout/search?q={quote_plus(clean_q)}&search_type=type_to_search"
     headers = {
-        "lat": f"{lat:.4f}",
-        "lon": f"{lon:.4f}",
+        "lat": f"{resolved_lat:.4f}",
+        "lon": f"{resolved_lon:.4f}",
         "app_client": "consumer_web",
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -3340,6 +3360,14 @@ async def report_live_observed_price(request: Request):
     raw_pin = str(body.get("pincode") or "482001").strip()
     clean_pin = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
     raw_platform = str(body.get("platform") or "").strip()
+    report_source = str(body.get("source") or "").strip().lower()
+    if report_source not in ("device_api", "live_blinkit", "live_flipkart"):
+        # Reject unlocated legacy WebView DOM scrapes so default IP dark stores cannot poison pin pricing
+        return {
+            "status": "ignored_legacy_webview",
+            "platform": raw_platform,
+            "pincode": clean_pin,
+        }
     raw_query = sanitize_store_search_query(str(body.get("query") or body.get("product_name") or ""))
     product_name = str(body.get("product_name") or raw_query).strip()[:180]
     pack_size = str(body.get("pack_size") or extract_pack_size_label(product_name, "1 Pack")).strip()[:40]
@@ -4031,6 +4059,8 @@ def get_suggestions(q: str = "", category: str = "all"):
 async def get_trending_feed(
     pincode: str = "482001",
     slot: str = "auto",
+    lat: str = "",
+    lng: str = "",
 ):
     clean_pin = pincode.strip() if PINCODE_PATTERN.match(pincode.strip()) else "482001"
     detected_slot, ist_time = get_ist_time_context()
@@ -4070,6 +4100,8 @@ async def get_trending_feed(
                     matched["category"],
                     cfg,
                     pack_hint=str(matched.get("variant") or ""),
+                    lat=lat,
+                    lng=lng,
                 )
                 for hit in blink_hits:
                     live_rates[hit["platform"].lower()] = (
@@ -4081,16 +4113,14 @@ async def get_trending_feed(
             q_key = normalize_query_text(matched["search_query"])[:150]
             for obs in pin_obs_rows:
                 pkey = (obs.platform or "").strip().lower()
-                if not pkey:
+                if not pkey or pkey in live_rates:
                     continue
                 if obs.query_key == q_key or score_live_product_match(
                     f"{obs.product_name or ''} {obs.pack_size or ''}".strip(),
                     matched["search_query"],
                     str(matched.get("variant") or ""),
                 ) > 0:
-                    recent_obs = obs.updated_at and obs.updated_at >= datetime.utcnow() - timedelta(hours=2)
-                    if pkey not in live_rates or recent_obs:
-                        live_rates[pkey] = (float(obs.selling_price), float(obs.mrp or obs.selling_price), "")
+                    live_rates[pkey] = (float(obs.selling_price), float(obs.mrp or obs.selling_price), "")
 
             live_img = next((img for (_, _, img) in live_rates.values() if is_real_product_packaging_url(img)), "")
             img_url = live_img or await resolve_dynamic_product_image(
@@ -4362,11 +4392,11 @@ async def compare_products(
         inferred_cat = detect_query_category(clean_q, clean_cat)
         pack_hint = str(matched_seed.get("variant") or "") if matched_seed else ""
 
-        # 0. Direct Server-Side Live Store Fetchers (Blinkit PIN-aware API + Flipkart Search State)
+        # 0. Direct Server-Side Live Store Fetchers (Blinkit PIN+GPS API + Flipkart Search State)
         direct_tasks = []
         if clean_cat in ("all", "grocery", "electronics") and inferred_cat in ("grocery", "electronics", "all"):
             direct_tasks.append(
-                fetch_blinkit_live_items(clean_q, clean_pin, clean_cat, cfg, pack_hint=pack_hint)
+                fetch_blinkit_live_items(clean_q, clean_pin, clean_cat, cfg, pack_hint=pack_hint, lat=lat, lng=lng)
             )
         if (
             clean_cat in ("electronics", "fashion")
@@ -4473,7 +4503,8 @@ async def compare_products(
                 obs_mrp = float(round(max(float(obs.selling_price), float(obs.mrp or obs.selling_price)), 2))
                 obs_sell = float(round(float(obs.selling_price), 2))
                 if existing_row:
-                    if obs.updated_at and obs.updated_at >= recent_obs_cutoff:
+                    # Never overwrite direct server-side live store API prices (live_blinkit, live_flipkart, rapidapi)
+                    if existing_row.get("source") not in ("live_blinkit", "live_flipkart", "rapidapi", "custom_feed"):
                         existing_row["selling_price"] = obs_sell
                         existing_row["mrp"] = obs_mrp
                         existing_row["savings"] = float(max(0, round(obs_mrp - obs_sell)))
@@ -4818,6 +4849,8 @@ async def compare_smart_basket(request: Request):
     raw_items = body.get("items") if isinstance(body.get("items"), list) else []
     raw_pin = str(body.get("pincode") or "482001").strip()
     clean_pin = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
+    raw_lat = body.get("lat")
+    raw_lng = body.get("lng")
     device_id = str(body.get("device_id") or "").strip()
 
     cleaned_items: list[dict[str, Any]] = []
@@ -4870,6 +4903,8 @@ async def compare_smart_basket(request: Request):
                     "grocery",
                     cfg,
                     pack_hint=str(seed.get("variant") or "") if seed else "",
+                    lat=raw_lat,
+                    lng=raw_lng,
                 )
                 if not is_food_query(it["name"])
                 else asyncio.sleep(0, result=[])
@@ -4925,8 +4960,7 @@ async def compare_smart_basket(request: Request):
                         str(hit.get("product_name") or item["name"]),
                     )
             for pkey, obs in obs_map.items():
-                recent_obs = obs.updated_at and obs.updated_at >= recent_obs_cutoff
-                if pkey not in live_unit_by_plat or recent_obs:
+                if pkey not in live_unit_by_plat:
                     live_unit_by_plat[pkey] = (
                         float(obs.selling_price),
                         str(obs.product_name or (matched_seed["title"] if matched_seed else item["name"])),

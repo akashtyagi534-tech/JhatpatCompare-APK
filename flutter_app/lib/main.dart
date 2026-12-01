@@ -224,6 +224,7 @@ Future<void> reportObservedLivePrice({
   required num sellingPrice,
   required num mrp,
   String directUrl = '',
+  String source = 'device_api',
 }) async {
   if (sellingPrice < 1 || platform.trim().isEmpty || query.trim().isEmpty) return;
   try {
@@ -239,11 +240,87 @@ Future<void> reportObservedLivePrice({
             'pack_size': packSize.trim(),
             'selling_price': sellingPrice,
             'mrp': mrp > 0 ? mrp : sellingPrice,
+            'source': source,
             if (directUrl.startsWith('http://') || directUrl.startsWith('https://')) 'direct_url': directUrl,
           }),
         )
         .timeout(const Duration(seconds: 4));
   } catch (_) {}
+}
+
+class DeviceLocationState {
+  DeviceLocationState._();
+  static String? gpsPin;
+  static double? gpsLat;
+  static double? gpsLng;
+
+  static Future<void> loadFromPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      gpsPin = prefs.getString('jhatpat_gps_pin');
+      gpsLat = prefs.getDouble('jhatpat_gps_lat');
+      gpsLng = prefs.getDouble('jhatpat_gps_lng');
+    } catch (_) {}
+  }
+
+  static Future<void> saveGps(String pin, double lat, double lng) async {
+    if (!RegExp(r'^\d{6}$').hasMatch(pin.trim())) return;
+    if (lat < 6.0 || lat > 38.0 || lng < 68.0 || lng > 98.0) return;
+    gpsPin = pin.trim();
+    gpsLat = lat;
+    gpsLng = lng;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('jhatpat_gps_pin', gpsPin!);
+      await prefs.setDouble('jhatpat_gps_lat', gpsLat!);
+      await prefs.setDouble('jhatpat_gps_lng', gpsLng!);
+    } catch (_) {}
+  }
+
+  static bool hasCoordsFor(String pincode) {
+    final pin = pincode.trim();
+    return gpsPin == pin && gpsLat != null && gpsLng != null;
+  }
+
+  static List<double> coordsForPincode(String pincode) {
+    if (hasCoordsFor(pincode)) {
+      return [gpsLat!, gpsLng!];
+    }
+    return _resolveDevicePincodeCoords(pincode);
+  }
+
+  static Map<String, String> queryParamsFor(String pincode) {
+    if (!hasCoordsFor(pincode)) return const {};
+    return {
+      'lat': gpsLat!.toStringAsFixed(5),
+      'lng': gpsLng!.toStringAsFixed(5),
+    };
+  }
+}
+
+Future<void> launchStoreUrlDirectly(
+  BuildContext context, {
+  required String url,
+  required String title,
+  String pincode = '482001',
+}) async {
+  final cleanUrl = url.trim();
+  final uri = Uri.tryParse(cleanUrl);
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
+  try {
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (launched) return;
+  } catch (_) {}
+  if (!context.mounted) return;
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => InAppCheckoutScreen(
+        title: title,
+        url: cleanUrl,
+        pincode: pincode,
+      ),
+    ),
+  );
 }
 
 List<double> _resolveDevicePincodeCoords(String pincode) {
@@ -395,12 +472,8 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     }
   }
   if (existingBlinkit == null) return null;
-  if ((existingBlinkit['source'] ?? '').toString() == 'live_observed') {
-    // Respect fresher checkout WebView / user dark-store observation.
-    return null;
-  }
 
-  final coords = _resolveDevicePincodeCoords(pincode);
+  final coords = DeviceLocationState.coordsForPincode(pincode);
   final url = Uri.parse(
     'https://blinkit.com/v1/layout/search?q=${Uri.encodeQueryComponent(cleanQ)}&search_type=type_to_search',
   );
@@ -512,7 +585,9 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     if (bestSell <= 0) return null;
     final prevSell = ((existingBlinkit['selling_price'] ?? 0) as num).round();
     final wasLive = isLiveResultRow(existingBlinkit);
-    if (wasLive && prevSell == bestSell.round() && bestUrl.isEmpty) {
+    final prevSrc = (existingBlinkit['source'] ?? '').toString();
+    final prevUrl = (existingBlinkit['direct_product_url'] ?? existingBlinkit['affiliate_url'] ?? '').toString();
+    if (wasLive && prevSrc == 'live_blinkit' && prevSell == bestSell.round() && (bestUrl.isEmpty || prevUrl == bestUrl)) {
       return null;
     }
 
@@ -525,7 +600,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       preferredStore: preferredStore,
       source: 'live_blinkit',
     );
-    if (!wasLive || prevSell != bestSell.round()) {
+    if (!wasLive || prevSrc != 'live_blinkit' || prevSell != bestSell.round()) {
       unawaited(
         reportObservedLivePrice(
           pincode: pincode,
@@ -536,6 +611,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
           sellingPrice: bestSell,
           mrp: bestMrp,
           directUrl: bestUrl,
+          source: 'device_api',
         ),
       );
     }
@@ -589,9 +665,9 @@ class JhatpatOtaUpdater {
     required String playStoreUrl,
     required String apkUrl,
   }) async {
-    // 1) Try native Google Play Store In-App Update first
+    // 1) Try native Google Play Store In-App Update first (quick timeout for sideloaded builds)
     try {
-      final info = await InAppUpdate.checkForUpdate();
+      final info = await InAppUpdate.checkForUpdate().timeout(const Duration(seconds: 2));
       if (info.updateAvailability == UpdateAvailability.updateAvailable) {
         if (forceUpdate && info.immediateUpdateAllowed) {
           await InAppUpdate.performImmediateUpdate();
@@ -739,8 +815,34 @@ class JhatpatOtaUpdater {
         dialogOpen = false;
         Navigator.of(context, rootNavigator: true).pop();
       }
-      if (cancelled || received < 200000) {
-        return cancelled;
+      if (cancelled) return true;
+
+      // Verify genuine APK ZIP archive ('PK' magic bytes) & non-truncated size before launching installer
+      bool validApk = received >= 5 * 1024 * 1024 && (contentLen <= 0 || received == contentLen);
+      if (validApk) {
+        try {
+          final raf = await outFile.open();
+          final hdr = await raf.read(2);
+          await raf.close();
+          if (hdr.length < 2 || hdr[0] != 0x50 || hdr[1] != 0x4B) {
+            validApk = false;
+          }
+        } catch (_) {
+          validApk = false;
+        }
+      }
+      if (!validApk) {
+        if (await outFile.exists()) {
+          try {
+            await outFile.delete();
+          } catch (_) {}
+        }
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Direct download incomplete — opening browser to install APK.')),
+          );
+        }
+        return false;
       }
 
       final installStatus = await _channel.invokeMethod<String>('installApk', {'path': apkPath});
@@ -750,10 +852,15 @@ class JhatpatOtaUpdater {
           builder: (ctx) => AlertDialog(
             title: const Text('Allow App Installs', style: TextStyle(fontWeight: FontWeight.w800)),
             content: const Text(
-              'Please allow "Install unknown apps" for JhatpatCompare in Android Settings, then tap Install Now.',
+              'Settings me JhatpatCompare ke liye "Allow from this source" ON karein, phir wapas aakar "Install Now" dabayein.',
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Later')),
+              TextButton(
+                onPressed: () async {
+                  await _channel.invokeMethod<bool>('openUnknownAppSourcesSettings');
+                },
+                child: const Text('Open Settings'),
+              ),
               FilledButton(
                 onPressed: () async {
                   Navigator.of(ctx).pop();
@@ -763,6 +870,13 @@ class JhatpatOtaUpdater {
                 child: const Text('Install Now'),
               ),
             ],
+          ),
+        );
+      } else if (installStatus == 'STARTED' && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 4),
+            content: Text('Installer opened — tap Update/Install. (Pre-v2.0.42 builds need one-time uninstall if Android blocks signature.)'),
           ),
         );
       }
@@ -775,6 +889,11 @@ class JhatpatOtaUpdater {
       if (dialogOpen && context.mounted) {
         dialogOpen = false;
         Navigator.of(context, rootNavigator: true).pop();
+      }
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Opening browser to finish APK update download...')),
+        );
       }
       return false;
     } finally {
@@ -3434,6 +3553,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
           'q': 'Amul Taaza Toned Milk 1L',
           'pincode': widget.pincode,
           'category': 'grocery',
+          ...DeviceLocationState.queryParamsFor(widget.pincode),
           if (widget.preferredStore != 'Auto' && widget.preferredStore.isNotEmpty)
             'preferred_store': widget.preferredStore,
         },
@@ -4432,26 +4552,19 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   }
 
   void _openItemCheckoutDirect(Map<String, dynamic> item) {
-    final url = (item['affiliate_url'] ?? '').toString();
-    final uri = Uri.tryParse(url);
+    final directUrl = (item['affiliate_url'] ?? item['direct_product_url'] ?? '').toString().trim();
+    final uri = Uri.tryParse(directUrl);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
-    final platform = (item['platform'] ?? '').toString();
-    final initialSell = ((item['selling_price'] ?? 0) as num).round();
+    final platform = (item['platform'] ?? 'Store').toString();
+    final prodTitle = (item['product_name'] ?? 'Product').toString();
     final saveAmt = (item['cheapest_save_amount'] ?? item['savings'] ?? 0) as num;
     _trackSavingAndLearnStore(saveAmt, platform);
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => SingleProductDirectBuyScreen(
-          item: item,
-          canonicalImageUrl: (item['canonical_image_url'] ?? item['image_url'] ?? '').toString(),
-          pincode: _pincode,
-          onAddToBasket: _addItemToBasket,
-          onLivePriceObserved: (_, newSell, __, ___) {
-            if (mounted && newSell.round() != initialSell) {
-              setState(() => _liveSyncTick += 1);
-            }
-          },
-        ),
+    unawaited(
+      launchStoreUrlDirectly(
+        context,
+        url: directUrl,
+        title: '$platform · $prodTitle',
+        pincode: _pincode,
       ),
     );
   }
@@ -4465,8 +4578,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           authToken: _authToken,
           isHindi: _isHindi,
           onOpenCheckout: (title, url) {
-            Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => InAppCheckoutScreen(title: title, url: url)),
+            unawaited(
+              launchStoreUrlDirectly(
+                context,
+                url: url,
+                title: title,
+                pincode: _pincode,
+              ),
             );
           },
         ),
@@ -4605,6 +4723,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   }
 
   Future<void> _initZeroLoginSession() async {
+    await DeviceLocationState.loadFromPrefs();
     final prefs = await SharedPreferences.getInstance();
     String? savedId = prefs.getString('jhatpat_device_id');
     if (savedId == null || savedId.isEmpty) {
@@ -5413,13 +5532,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
               if (mounted) setState(() => _basketItems = next);
             },
             onOpenCheckout: (title, url) {
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => InAppCheckoutScreen(
-                    title: title,
-                    url: url,
-                    pincode: _pincode,
-                  ),
+              unawaited(
+                launchStoreUrlDirectly(
+                  context,
+                  url: url,
+                  title: title,
+                  pincode: _pincode,
                 ),
               );
             },
@@ -6117,9 +6235,12 @@ class _PincodePickerSheetState extends State<_PincodePickerSheet> {
           city = (placemarks.first.locality ?? placemarks.first.subAdministrativeArea ?? '').trim();
         }
       }
-      if (RegExp(r'^\d{6}$').hasMatch(pin) && mounted) {
-        await widget.onApplyPincode(pin, city);
-        if (mounted) Navigator.of(context).pop();
+      if (RegExp(r'^\d{6}$').hasMatch(pin)) {
+        await DeviceLocationState.saveGps(pin, pos.latitude, pos.longitude);
+        if (mounted) {
+          await widget.onApplyPincode(pin, city);
+          if (mounted) Navigator.of(context).pop();
+        }
       } else if (mounted) {
         setState(() => _err = 'Could not resolve pincode. Enter 6-digit PIN manually.');
       }
@@ -6623,7 +6744,6 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
   num? _livePrice;
   num? _liveMrp;
   String _livePageUrl = '';
-  int? _lastReportedPrice;
   Timer? _inspectTimer1;
   Timer? _inspectTimer2;
   Timer? _inspectTimer3;
@@ -6840,22 +6960,6 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
         });
         _highlightExactProductMatch();
         widget.onLivePriceObserved?.call(plat, sellRound, mrpRound, obsUrl);
-      }
-
-      if (_lastReportedPrice != sellRound) {
-        _lastReportedPrice = sellRound;
-        unawaited(
-          reportObservedLivePrice(
-            pincode: widget.pincode,
-            platform: plat,
-            query: prodTitle,
-            productName: prodTitle,
-            packSize: (widget.packSize ?? '1 Pack').trim(),
-            sellingPrice: sellRound,
-            mrp: mrpRound,
-            directUrl: obsUrl,
-          ),
-        );
       }
     } catch (_) {}
   }
@@ -7680,7 +7784,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     try {
       final res = await liveApiGet(
         '/api/trending-feed',
-        query: {'pincode': pin, 'slot': slot},
+        query: {
+          'pincode': pin,
+          'slot': slot,
+          ...DeviceLocationState.queryParamsFor(pin),
+        },
         timeout: const Duration(seconds: 10),
       );
       if (res.statusCode == 200 && mounted) {
@@ -7758,6 +7866,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         }
       }
       if (RegExp(r'^\d{6}$').hasMatch(pin)) {
+        await DeviceLocationState.saveGps(pin, pos.latitude, pos.longitude);
         _pinCtrl.text = pin;
         if (pin != widget.pincode) {
           widget.onPincodeChanged(pin);
@@ -7826,6 +7935,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         'q': activeQuery,
         'pincode': safePin,
         'category': _selectedCategory,
+        ...DeviceLocationState.queryParamsFor(safePin),
         if (widget.preferredStore != 'Auto' && widget.preferredStore.isNotEmpty)
           'preferred_store': widget.preferredStore,
       };
@@ -7929,36 +8039,21 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   }
 
   void _openInAppCheckout(Map<String, dynamic> item) {
-    final url = (item['affiliate_url'] ?? '').toString();
-    final uri = Uri.tryParse(url);
+    final directUrl = (item['affiliate_url'] ?? item['direct_product_url'] ?? '').toString().trim();
+    final uri = Uri.tryParse(directUrl);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
-    final platform = (item['platform'] ?? '').toString();
+    final platform = (item['platform'] ?? 'Store').toString();
+    final prodTitle = (item['product_name'] ?? 'Product').toString();
     final saveAmt = (item['cheapest_save_amount'] ?? item['savings'] ?? 0) as num;
     widget.onTrackSaving(saveAmt, platform);
     final activePin =
         RegExp(r'^\d{6}$').hasMatch(_pinCtrl.text.trim()) ? _pinCtrl.text.trim() : '482001';
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => SingleProductDirectBuyScreen(
-          item: item,
-          canonicalImageUrl: _canonicalImageUrl,
-          pincode: activePin,
-          onAddToBasket: (title) => widget.onAddToBasket(title),
-          onLivePriceObserved: (plat, newSell, newMrp, obsUrl) {
-            if (!mounted) return;
-            setState(() {
-              _results = applyObservedRateToResultList(
-                _results,
-                platform: plat,
-                sellingPrice: newSell,
-                mrp: newMrp,
-                directUrl: obsUrl,
-                preferredStore: widget.preferredStore,
-                source: 'live_observed',
-              );
-            });
-          },
-        ),
+    unawaited(
+      launchStoreUrlDirectly(
+        context,
+        url: directUrl,
+        title: '$platform · $prodTitle',
+        pincode: activePin,
       ),
     );
   }
@@ -12657,6 +12752,7 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({
               'pincode': widget.pincode,
+              ...DeviceLocationState.queryParamsFor(widget.pincode),
               'items': activeItems,
             }),
           )
