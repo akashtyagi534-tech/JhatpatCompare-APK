@@ -320,6 +320,21 @@ class VoucherOrder(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class LiveObservedPrice(Base):
+    __tablename__ = "live_observed_prices"
+    __table_args__ = (UniqueConstraint("pincode", "platform", "query_key", name="uq_obs_pin_plat_q"),)
+    id = Column(Integer, primary_key=True, index=True)
+    pincode = Column(String(10), index=True, nullable=False)
+    platform = Column(String(40), index=True, nullable=False)
+    query_key = Column(String(160), index=True, nullable=False)
+    product_name = Column(String(180), default="")
+    pack_size = Column(String(40), default="")
+    selling_price = Column(Float, nullable=False)
+    mrp = Column(Float, default=0.0)
+    direct_url = Column(String(500), default="")
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -897,6 +912,27 @@ def apply_price_markup(base_price: float, cfg: AppConfig, store_markup: float = 
     return mrp, selling
 
 
+def apply_catalog_price_accurate(
+    base_price: float,
+    cfg: AppConfig,
+    store_markup: float = 0.0,
+    explicit_mrp: float = 0.0,
+) -> tuple[float, float]:
+    if cfg.markup_type == "percent":
+        raw_selling = base_price + (base_price * (cfg.markup_value / 100.0)) + store_markup
+    else:
+        raw_selling = base_price + cfg.markup_value + store_markup
+    selling = float(max(1, round(raw_selling)))
+    if explicit_mrp > 0:
+        mrp = float(max(selling, round(explicit_mrp)))
+        if cfg.fake_mrp_extra > 0:
+            mrp = float(max(mrp, selling + round(cfg.fake_mrp_extra)))
+        return mrp, selling
+    if cfg.fake_mrp_extra > 0:
+        return float(selling + round(cfg.fake_mrp_extra)), selling
+    return selling, selling
+
+
 def compute_voucher_selling_price(provider_cost: float, actual_value: float, cfg: AppConfig) -> float:
     if cfg.voucher_commission_type == "percentage":
         price = provider_cost + (provider_cost * (cfg.voucher_commission_value / 100.0))
@@ -1054,7 +1090,7 @@ ALL_IN_ONE_CATALOG = [
         "rates": {"Amazon": 1799.0, "Flipkart": 1749.0, "Blinkit": 1899.0},
     },
 
-    # Morning Essentials (Exact Pack Variants)
+    # Morning Essentials (Updated Dec 2026 Retail MRPs & Rates)
     {
         "exact_keywords": ("amul taaza toned milk 1l", "amul milk 1l", "toned milk 1l", "amul taaza 1l"),
         "suggestion_aliases": ("milk", "amul milk", "toned milk", "taaza", "doodh", "dairy"),
@@ -1064,7 +1100,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Taaza Toned Milk 1L",
         "search_query": "Amul Taaza Toned Milk 1L",
         "image_query": "milk glass bottle dairy",
-        "rates": {"Blinkit": 56.0, "Zepto": 57.0, "BigBasket": 55.0, "Flipkart Minutes": 54.0, "Instamart": 56.0},
+        "mrp": 80.0,
+        "rates": {"Blinkit": 80.0, "Zepto": 79.0, "BigBasket": 78.0, "Flipkart Minutes": 78.0, "Instamart": 80.0},
     },
     {
         "exact_keywords": ("amul taaza toned milk 500ml", "amul milk 500ml", "toned milk 500ml", "amul taaza 500ml", "amul milk", "toned milk"),
@@ -1075,7 +1112,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Taaza Toned Milk 500ml",
         "search_query": "Amul Taaza Toned Milk 500ml",
         "image_query": "milk glass bottle dairy",
-        "rates": {"Blinkit": 27.0, "Zepto": 28.0, "BigBasket": 27.5, "Flipkart Minutes": 26.5, "Instamart": 27.5},
+        "mrp": 31.0,
+        "rates": {"Blinkit": 30.0, "Zepto": 31.0, "BigBasket": 30.0, "Flipkart Minutes": 30.0, "Instamart": 31.0},
     },
     {
         "exact_keywords": ("amul gold full cream milk 1l", "amul gold milk 1l", "full cream milk 1l"),
@@ -1086,7 +1124,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Gold Full Cream Milk 1L",
         "search_query": "Amul Gold Full Cream Milk 1L",
         "image_query": "milk glass bottle dairy",
-        "rates": {"Blinkit": 68.0, "Zepto": 69.0, "BigBasket": 67.0, "Flipkart Minutes": 66.0, "Instamart": 68.0},
+        "mrp": 74.0,
+        "rates": {"Blinkit": 74.0, "Zepto": 74.0, "BigBasket": 72.0, "Flipkart Minutes": 72.0, "Instamart": 74.0},
     },
     {
         "exact_keywords": ("harvest gold white bread 400g", "white bread 400g", "harvest gold bread", "white bread"),
@@ -1097,7 +1136,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Harvest Gold White Bread 400g",
         "search_query": "Harvest Gold White Bread 400g",
         "image_query": "sliced white bread loaf",
-        "rates": {"Blinkit": 45.0, "Zepto": 43.0, "BigBasket": 44.0, "Flipkart Minutes": 42.0, "Instamart": 44.0},
+        "mrp": 45.0,
+        "rates": {"Blinkit": 40.0, "Zepto": 42.0, "BigBasket": 42.0, "Flipkart Minutes": 40.0, "Instamart": 43.0},
     },
     {
         "exact_keywords": ("farm fresh white eggs 12 pcs", "farm fresh eggs 12 pcs", "white eggs 12 pcs", "eggs 12 pcs"),
@@ -1108,7 +1148,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Farm Fresh White Eggs 12 pcs",
         "search_query": "Farm Fresh White Eggs 12 pcs",
         "image_query": "Eggs as food",
-        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 88.0, "Flipkart Minutes": 86.0, "Instamart": 90.0},
+        "mrp": 120.0,
+        "rates": {"Blinkit": 96.0, "Zepto": 94.0, "BigBasket": 92.0, "Flipkart Minutes": 90.0, "Instamart": 95.0},
     },
     {
         "exact_keywords": ("amul pasteurised butter 100g", "amul butter 100g", "amul salted butter 100g", "amul butter"),
@@ -1119,7 +1160,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Pasteurised Butter 100g",
         "search_query": "Amul Pasteurised Butter 100g",
         "image_query": "Butter dish",
-        "rates": {"Blinkit": 58.0, "Zepto": 57.0, "BigBasket": 58.0, "Flipkart Minutes": 56.0, "Instamart": 58.0},
+        "mrp": 62.0,
+        "rates": {"Blinkit": 60.0, "Zepto": 59.0, "BigBasket": 60.0, "Flipkart Minutes": 58.0, "Instamart": 60.0},
     },
     {
         "exact_keywords": ("tata tea gold assam leaf tea 250g", "tata tea gold 250g", "tata tea gold"),
@@ -1130,7 +1172,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Tata Tea Gold Assam Leaf Tea 250g",
         "search_query": "Tata Tea Gold 250g",
         "image_query": "Masala chai",
-        "rates": {"Blinkit": 158.0, "Zepto": 152.0, "BigBasket": 149.0, "Flipkart Minutes": 147.0, "Instamart": 154.0, "Amazon": 155.0},
+        "mrp": 165.0,
+        "rates": {"Blinkit": 160.0, "Zepto": 156.0, "BigBasket": 154.0, "Flipkart Minutes": 152.0, "Instamart": 158.0, "Amazon": 157.0},
     },
     {
         "exact_keywords": ("tata sampann thick poha 500g", "thick poha 500g", "tata sampann poha"),
@@ -1141,7 +1184,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Tata Sampann Thick Poha 500g",
         "search_query": "Tata Sampann Thick Poha 500g",
         "image_query": "Poha Indian breakfast dish",
-        "rates": {"Blinkit": 54.0, "Zepto": 51.0, "BigBasket": 49.0, "Flipkart Minutes": 48.0, "Instamart": 52.0, "Amazon": 55.0},
+        "mrp": 59.0,
+        "rates": {"Blinkit": 54.0, "Zepto": 52.0, "BigBasket": 51.0, "Flipkart Minutes": 50.0, "Instamart": 53.0, "Amazon": 55.0},
     },
     {
         "exact_keywords": ("royal gala apple 1kg", "royal gala apples 1kg", "fresh fruits shimla apples", "royal gala apple"),
@@ -1152,6 +1196,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Royal Gala Apple 1kg",
         "search_query": "Royal Gala Apple 1kg",
         "image_query": "fresh red apples fruit",
+        "mrp": 210.0,
         "rates": {"Blinkit": 189.0, "Zepto": 179.0, "BigBasket": 174.0, "Flipkart Minutes": 176.0, "Instamart": 182.0},
     },
     {
@@ -1163,6 +1208,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Shimla Red Apple 1kg",
         "search_query": "Shimla Red Apple 1kg",
         "image_query": "fresh red apples fruit",
+        "mrp": 190.0,
         "rates": {"Blinkit": 169.0, "Zepto": 162.0, "BigBasket": 158.0, "Flipkart Minutes": 164.0, "Instamart": 165.0},
     },
 
@@ -1176,7 +1222,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Tata Sampann Unpolished Toor Dal 1kg",
         "search_query": "Tata Sampann Toor Dal 1kg",
         "image_query": "toor dal yellow lentils",
-        "rates": {"Blinkit": 184.0, "Zepto": 178.0, "BigBasket": 174.0, "Flipkart Minutes": 172.0, "Instamart": 180.0, "Amazon": 189.0},
+        "mrp": 254.0,
+        "rates": {"Blinkit": 200.0, "Zepto": 198.0, "BigBasket": 196.0, "Flipkart Minutes": 194.0, "Instamart": 202.0, "Amazon": 204.0},
     },
     {
         "exact_keywords": ("india gate classic basmati rice 1kg", "basmati rice 1kg", "india gate basmati rice 1kg"),
@@ -1187,7 +1234,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "India Gate Classic Basmati Rice 1kg",
         "search_query": "India Gate Classic Basmati Rice 1kg",
         "image_query": "Basmati",
-        "rates": {"Blinkit": 168.0, "Zepto": 162.0, "BigBasket": 159.0, "Flipkart Minutes": 157.0, "Instamart": 164.0, "Amazon": 165.0},
+        "mrp": 273.0,
+        "rates": {"Blinkit": 241.0, "Zepto": 235.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Instamart": 238.0, "Amazon": 234.0},
     },
     {
         "exact_keywords": ("india gate classic basmati rice 5kg", "basmati rice 5kg", "india gate basmati rice 5kg"),
@@ -1198,7 +1246,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "India Gate Classic Basmati Rice 5kg",
         "search_query": "India Gate Classic Basmati Rice 5kg",
         "image_query": "Basmati",
-        "rates": {"Blinkit": 799.0, "Zepto": 785.0, "BigBasket": 769.0, "Flipkart Minutes": 775.0, "Instamart": 789.0, "Amazon": 789.0},
+        "mrp": 1190.0,
+        "rates": {"Blinkit": 995.0, "Zepto": 985.0, "BigBasket": 969.0, "Flipkart Minutes": 975.0, "Instamart": 989.0, "Amazon": 989.0},
     },
     {
         "exact_keywords": ("aashirvaad shudh chakki atta 5kg", "aashirvaad atta 5kg", "chakki atta 5kg"),
@@ -1209,7 +1258,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Aashirvaad Shudh Chakki Atta 5kg",
         "search_query": "Aashirvaad Shudh Chakki Atta 5kg",
         "image_query": "Atta flour",
-        "rates": {"Blinkit": 238.0, "Zepto": 232.0, "BigBasket": 229.0, "Flipkart Minutes": 225.0, "Instamart": 234.0, "Amazon": 244.0},
+        "mrp": 250.0,
+        "rates": {"Blinkit": 244.0, "Zepto": 242.0, "BigBasket": 239.0, "Flipkart Minutes": 236.0, "Instamart": 245.0, "Amazon": 248.0},
     },
     {
         "exact_keywords": ("aashirvaad shudh chakki atta 10kg", "aashirvaad atta 10kg", "chakki atta 10kg"),
@@ -1220,7 +1270,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Aashirvaad Shudh Chakki Atta 10kg",
         "search_query": "Aashirvaad Shudh Chakki Atta 10kg",
         "image_query": "Atta flour",
-        "rates": {"Blinkit": 458.0, "Zepto": 449.0, "BigBasket": 442.0, "Flipkart Minutes": 439.0, "Instamart": 452.0, "Amazon": 465.0},
+        "mrp": 495.0,
+        "rates": {"Blinkit": 468.0, "Zepto": 462.0, "BigBasket": 456.0, "Flipkart Minutes": 452.0, "Instamart": 465.0, "Amazon": 472.0},
     },
     {
         "exact_keywords": ("fortune chakki fresh atta 5kg", "fortune atta 5kg"),
@@ -1231,7 +1282,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Fortune Chakki Fresh Atta 5kg",
         "search_query": "Fortune Chakki Fresh Atta 5kg",
         "image_query": "Atta flour",
-        "rates": {"Blinkit": 229.0, "Zepto": 224.0, "BigBasket": 219.0, "Flipkart Minutes": 218.0, "Instamart": 225.0, "Amazon": 232.0},
+        "mrp": 245.0,
+        "rates": {"Blinkit": 234.0, "Zepto": 230.0, "BigBasket": 227.0, "Flipkart Minutes": 225.0, "Instamart": 232.0, "Amazon": 236.0},
     },
     {
         "exact_keywords": ("fortune sunlite refined sunflower oil 1l", "fortune sunlite sunflower oil 1l", "fortune cooking oil 1l", "sunflower oil 1l"),
@@ -1242,7 +1294,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Fortune Sunlite Refined Sunflower Oil 1L",
         "search_query": "Fortune Sunlite Sunflower Oil 1L",
         "image_query": "Cooking oil",
-        "rates": {"Blinkit": 138.0, "Zepto": 134.0, "BigBasket": 131.0, "Flipkart Minutes": 133.0, "Instamart": 136.0, "Amazon": 139.0},
+        "mrp": 230.0,
+        "rates": {"Blinkit": 192.0, "Zepto": 188.0, "BigBasket": 185.0, "Flipkart Minutes": 184.0, "Instamart": 190.0, "Amazon": 189.0},
     },
     {
         "exact_keywords": ("amul malai fresh paneer 200g", "fresh paneer 200g", "amul paneer 200g"),
@@ -1253,7 +1306,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Malai Fresh Paneer 200g",
         "search_query": "Amul Malai Fresh Paneer 200g",
         "image_query": "Paneer",
-        "rates": {"Blinkit": 92.0, "Zepto": 89.0, "BigBasket": 90.0, "Flipkart Minutes": 87.0, "Instamart": 91.0},
+        "mrp": 92.0,
+        "rates": {"Blinkit": 92.0, "Zepto": 91.0, "BigBasket": 90.0, "Flipkart Minutes": 89.0, "Instamart": 92.0},
     },
     {
         "exact_keywords": ("amul masti fresh pouch dahi curd 400g", "amul masti dahi curd 400g", "amul dahi curd 400g", "dahi curd 400g"),
@@ -1264,7 +1318,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Masti Fresh Pouch Dahi Curd 400g",
         "search_query": "Amul Masti Dahi Curd 400g",
         "image_query": "Dahi curd",
-        "rates": {"Blinkit": 36.0, "Zepto": 35.0, "BigBasket": 35.0, "Flipkart Minutes": 34.0, "Instamart": 36.0},
+        "mrp": 37.0,
+        "rates": {"Blinkit": 37.0, "Zepto": 36.0, "BigBasket": 36.0, "Flipkart Minutes": 35.0, "Instamart": 37.0},
     },
     {
         "exact_keywords": ("coca-cola original soft drink 750ml", "coca cola soft drink 750ml", "cold drinks coca cola", "coca cola 750ml"),
@@ -1275,7 +1330,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Coca-Cola Original Soft Drink 750ml",
         "search_query": "Coca Cola Soft Drink 750ml",
         "image_query": "Coca-Cola",
-        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 41.0, "Flipkart Minutes": 39.0, "Instamart": 41.0},
+        "mrp": 40.0,
+        "rates": {"Blinkit": 38.0, "Zepto": 39.0, "BigBasket": 38.0, "Flipkart Minutes": 37.0, "Instamart": 40.0},
     },
 
     # Evening Cravings & Snacks
@@ -1288,7 +1344,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Lay's Magic Masala Potato Chips 90g",
         "search_query": "Lays Magic Masala Potato Chips 90g",
         "image_query": "Potato chip",
-        "rates": {"Blinkit": 48.0, "Zepto": 45.0, "BigBasket": 46.0, "Flipkart Minutes": 44.0, "Instamart": 47.0},
+        "mrp": 50.0,
+        "rates": {"Blinkit": 48.0, "Zepto": 46.0, "BigBasket": 47.0, "Flipkart Minutes": 45.0, "Instamart": 48.0},
     },
     {
         "exact_keywords": ("britannia good day butter biscuits 200g", "butter biscuits", "good day butter biscuits"),
@@ -1299,7 +1356,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Britannia Good Day Butter Biscuits 200g",
         "search_query": "Britannia Good Day Butter Biscuits 200g",
         "image_query": "Digestive biscuit",
-        "rates": {"Blinkit": 42.0, "Zepto": 39.0, "BigBasket": 40.0, "Flipkart Minutes": 38.0, "Instamart": 40.0, "Amazon": 41.0},
+        "mrp": 45.0,
+        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 40.0, "Flipkart Minutes": 39.0, "Instamart": 41.0, "Amazon": 41.0},
     },
     {
         "exact_keywords": ("maggi 2-minute masala noodles (pack of 4)", "maggi 2-minute masala noodles pack of 4", "maggi noodles", "maggi masala"),
@@ -1310,7 +1368,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Maggi 2-Minute Masala Noodles (Pack of 4)",
         "search_query": "Maggi 2-Minute Masala Noodles Pack of 4",
         "image_query": "Instant noodles",
-        "rates": {"Blinkit": 56.0, "Zepto": 54.0, "BigBasket": 55.0, "Flipkart Minutes": 52.0, "Instamart": 55.0, "Amazon": 58.0},
+        "mrp": 60.0,
+        "rates": {"Blinkit": 60.0, "Zepto": 58.0, "BigBasket": 59.0, "Flipkart Minutes": 56.0, "Instamart": 60.0, "Amazon": 60.0},
     },
     {
         "exact_keywords": ("haldiram's classic aloo bhujia namkeen 400g", "haldiram aloo bhujia namkeen 400g", "haldiram namkeen bhujia"),
@@ -2609,6 +2668,588 @@ async def fetch_rapidapi_items(
     return extracted
 
 
+PINCODE_ZONE_FALLBACK_COORDS: dict[str, tuple[float, float]] = {
+    "1": (28.6139, 77.2090),
+    "2": (26.8467, 80.9462),
+    "3": (26.9124, 75.7873),
+    "4": (19.0760, 72.8777),
+    "5": (17.3850, 78.4867),
+    "6": (13.0827, 80.2707),
+    "7": (22.5726, 88.3639),
+    "8": (25.5941, 85.1376),
+}
+
+LIVE_STORE_PRICE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+LIVE_STORE_PRICE_TTL_SEC = 120.0
+PACK_UNIT_STRIP_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
+    flags=re.I,
+)
+LIVE_STOP_TOKENS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "of",
+    "in",
+    "pack",
+    "packs",
+    "pcs",
+    "pc",
+    "unit",
+    "combo",
+    "multipack",
+}
+
+
+def resolve_pincode_coords_live(pincode: str) -> tuple[float, float]:
+    pin = (pincode or "").strip()
+    if pin[:2] in PINCODE_PREFIX_COORDS:
+        return PINCODE_PREFIX_COORDS[pin[:2]]
+    if pin[:1] in PINCODE_ZONE_FALLBACK_COORDS:
+        return PINCODE_ZONE_FALLBACK_COORDS[pin[:1]]
+    return resolve_pincode_coords(pin)
+
+
+def parse_price_number(raw: Any) -> float:
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0 else 0.0
+    txt = str(raw or "").replace(",", "")
+    m = re.search(r"(\d+(?:\.\d{1,2})?)", txt)
+    if not m:
+        return 0.0
+    try:
+        val = float(m.group(1))
+        return val if val > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def extract_normalized_pack_units(text: str) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {"wt": [], "vol": [], "data": [], "cnt": []}
+    low = (text or "").lower()
+
+    def _push(unit: str, val: float) -> None:
+        if val <= 0:
+            return
+        if unit in ("kg",):
+            out["wt"].append(val * 1000.0)
+        elif unit in ("g", "gm"):
+            out["wt"].append(val)
+        elif unit in ("l", "ltr"):
+            out["vol"].append(val * 1000.0)
+        elif unit == "ml":
+            out["vol"].append(val)
+        elif unit == "tb":
+            out["data"].append(val * 1024.0)
+        elif unit == "gb":
+            out["data"].append(val)
+        else:
+            out["cnt"].append(val)
+
+    for m in re.finditer(
+        r"\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b",
+        low,
+    ):
+        try:
+            mult = int(m.group(1))
+            single = float(m.group(2))
+            unit = m.group(3)
+            _push(unit, single)
+            _push(unit, mult * single)
+        except ValueError:
+            continue
+
+    for m in re.finditer(
+        r"\b(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
+        low,
+    ):
+        try:
+            _push(m.group(2), float(m.group(1)))
+        except ValueError:
+            continue
+
+    return out
+
+
+def pack_size_matches_query(candidate_text: str, query_text: str) -> bool:
+    q_multi = detect_multi_pack_count(query_text)
+    c_multi = detect_multi_pack_count(candidate_text)
+    if q_multi == 1 and c_multi > 1:
+        return False
+    if q_multi > 1 and c_multi != q_multi:
+        return False
+
+    q_units = extract_normalized_pack_units(query_text)
+    c_units = extract_normalized_pack_units(candidate_text)
+
+    for fam in ("wt", "vol", "data"):
+        q_vals = q_units.get(fam) or []
+        if not q_vals:
+            continue
+        c_vals = c_units.get(fam) or []
+        if not c_vals:
+            return False
+        if not any(abs(cv - qv) <= max(1.0, qv * 0.06) for qv in q_vals for cv in c_vals):
+            return False
+
+    if not (q_units["wt"] or q_units["vol"] or q_units["data"]) and q_units["cnt"]:
+        c_cnt = c_units.get("cnt") or []
+        if c_cnt and not any(abs(cv - qv) <= 0.5 for qv in q_units["cnt"] for cv in c_cnt):
+            return False
+
+    return True
+
+
+def score_live_product_match(title: str, query: str, pack_hint: str = "") -> float:
+    clean_title = (title or "").strip()
+    clean_query = (query or "").strip()
+    if not clean_title or not clean_query:
+        return -1.0
+
+    q_units = extract_normalized_pack_units(clean_query)
+    has_q_pack = any(q_units.values()) or detect_multi_pack_count(clean_query) > 1
+    pack_ref = clean_query if has_q_pack or not pack_hint else f"{clean_query} {pack_hint}"
+    if not pack_size_matches_query(clean_title, pack_ref):
+        return -1.0
+
+    q_stripped = PACK_UNIT_STRIP_RE.sub(" ", clean_query.lower())
+    t_norm = normalize_query_text(clean_title)
+    t_tokens = set(t_norm.split())
+    q_words = [
+        tok
+        for tok in normalize_query_text(q_stripped).split()
+        if len(tok) >= 2 and tok not in LIVE_STOP_TOKENS
+    ]
+    if not q_words:
+        return -1.0
+
+    matched = [w for w in q_words if w in t_tokens or (len(w) >= 4 and w in t_norm)]
+    if len(q_words) <= 2:
+        if len(matched) < len(q_words):
+            return -1.0
+    else:
+        ratio = len(matched) / len(q_words)
+        if ratio < 0.65:
+            return -1.0
+        if len(q_words[0]) >= 3 and q_words[0] not in t_tokens and q_words[0] not in t_norm:
+            return -1.0
+
+    score = (len(matched) / len(q_words)) * 100.0
+    if normalize_query_text(q_stripped) in t_norm:
+        score += 15.0
+    return score
+
+
+def upsert_live_observed_price(
+    db: Any,
+    pincode: str,
+    platform: str,
+    query: str,
+    product_name: str,
+    pack_size: str,
+    selling_price: float,
+    mrp: float = 0.0,
+    direct_url: str = "",
+) -> Optional[LiveObservedPrice]:
+    clean_pin = pincode.strip() if PINCODE_PATTERN.match((pincode or "").strip()) else "482001"
+    q_key = normalize_query_text(query)[:150]
+    plat_clean = (platform or "").strip()[:40]
+    if not q_key or not plat_clean or selling_price < 1.0 or selling_price > 500000.0:
+        return None
+
+    selling_val = float(round(selling_price, 2))
+    mrp_val = float(round(max(selling_val, mrp), 2)) if mrp and mrp > 0 else selling_val
+    safe_url = direct_url.strip()[:500] if is_safe_http_url((direct_url or "").strip()) else ""
+
+    row = (
+        db.query(LiveObservedPrice)
+        .filter(
+            LiveObservedPrice.pincode == clean_pin,
+            LiveObservedPrice.platform == plat_clean,
+            LiveObservedPrice.query_key == q_key,
+        )
+        .first()
+    )
+    if row:
+        row.product_name = (product_name or row.product_name or query)[:180]
+        row.pack_size = (pack_size or row.pack_size or "1 Pack")[:40]
+        row.selling_price = selling_val
+        row.mrp = mrp_val
+        if safe_url:
+            row.direct_url = safe_url
+        row.updated_at = datetime.utcnow()
+    else:
+        row = LiveObservedPrice(
+            pincode=clean_pin,
+            platform=plat_clean,
+            query_key=q_key,
+            product_name=(product_name or query)[:180],
+            pack_size=(pack_size or "1 Pack")[:40],
+            selling_price=selling_val,
+            mrp=mrp_val,
+            direct_url=safe_url,
+            updated_at=datetime.utcnow(),
+        )
+        db.add(row)
+    db.commit()
+    return row
+
+
+def get_fresh_observed_prices(
+    db: Any,
+    pincode: str,
+    query: str,
+    pack_hint: str = "",
+    max_age_hours: int = 12,
+) -> dict[str, LiveObservedPrice]:
+    clean_pin = pincode.strip() if PINCODE_PATTERN.match((pincode or "").strip()) else "482001"
+    q_key = normalize_query_text(query)[:150]
+    cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
+    rows = (
+        db.query(LiveObservedPrice)
+        .filter(
+            LiveObservedPrice.pincode == clean_pin,
+            LiveObservedPrice.updated_at >= cutoff,
+        )
+        .order_by(LiveObservedPrice.updated_at.desc())
+        .limit(120)
+        .all()
+    )
+    out: dict[str, LiveObservedPrice] = {}
+    for row in rows:
+        pkey = (row.platform or "").strip().lower()
+        if not pkey or pkey in out:
+            continue
+        if row.query_key == q_key:
+            out[pkey] = row
+            continue
+        full_title = f"{row.product_name or ''} {row.pack_size or ''}".strip()
+        if score_live_product_match(full_title, query, pack_hint) > 0:
+            out[pkey] = row
+    return out
+
+
+async def fetch_blinkit_live_items(
+    query: str,
+    pincode: str,
+    category: str,
+    cfg: AppConfig,
+    pack_hint: str = "",
+) -> list[dict[str, Any]]:
+    clean_q = sanitize_store_search_query(query)
+    if not clean_q:
+        return []
+    cache_key = f"blinkit::{pincode}::{clean_q.lower()}::{pack_hint.lower()}"
+    cached = LIVE_STORE_PRICE_CACHE.get(cache_key)
+    if cached and cached[0] > time.time():
+        return [dict(x) for x in cached[1]]
+
+    lat, lon = resolve_pincode_coords_live(pincode)
+    url = f"https://blinkit.com/v1/layout/search?q={quote_plus(clean_q)}&search_type=type_to_search"
+    headers = {
+        "lat": f"{lat:.4f}",
+        "lon": f"{lon:.4f}",
+        "app_client": "consumer_web",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        ),
+    }
+
+    best_score = -1.0
+    best_item: Optional[dict[str, Any]] = None
+    try:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=False) as client:
+            resp = await client.post(url, headers=headers, json={})
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        snippets = ((payload.get("response") or {}).get("snippets") or []) if isinstance(payload, dict) else []
+        for snip in snippets[:40]:
+            if not isinstance(snip, dict):
+                continue
+            d = snip.get("data") or {}
+            if not isinstance(d, dict) or d.get("is_sold_out") is True:
+                continue
+            cart_item = ((d.get("atc_action") or {}).get("add_to_cart") or {}).get("cart_item") or {}
+            if not isinstance(cart_item, dict):
+                cart_item = {}
+
+            name = str(((d.get("name") or {}).get("text")) or cart_item.get("product_name") or "").strip()
+            variant = str(
+                ((d.get("variant") or {}).get("text"))
+                or ((d.get("subtitle") or {}).get("text"))
+                or cart_item.get("unit")
+                or ""
+            ).strip()
+            if not name:
+                continue
+            full_title = f"{name} {variant}".strip() if variant and variant.lower() not in name.lower() else name
+
+            selling_raw = parse_price_number(cart_item.get("price") or ((d.get("normal_price") or {}).get("text")))
+            if selling_raw <= 0:
+                continue
+            mrp_raw = parse_price_number(cart_item.get("mrp") or ((d.get("mrp") or {}).get("text")))
+            if mrp_raw < selling_raw:
+                mrp_raw = selling_raw
+
+            score = score_live_product_match(full_title, clean_q, pack_hint)
+            if score < 0:
+                continue
+
+            mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
+            prid = str(cart_item.get("product_id") or d.get("product_id") or "").strip()
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "product"
+            direct_url = (
+                f"https://blinkit.com/prn/{slug}/prid/{prid}"
+                if prid and prid.isdigit()
+                else f"https://blinkit.com/s/?q={quote_plus(clean_q)}"
+            )
+            img_raw = str(((d.get("image") or {}).get("url")) or cart_item.get("image_url") or "").strip()
+            eta_raw = str((((d.get("eta_tag") or {}).get("title") or {}).get("text")) or "").strip() or "10–19 mins"
+            pack_label = variant or extract_pack_size_label(full_title, pack_hint or "1 Pack")
+
+            candidate = {
+                "platform": "Blinkit",
+                "category": category if category != "all" else "grocery",
+                "product_name": full_title[:140],
+                "pack_size": pack_label[:40],
+                "image_url": img_raw if is_safe_http_url(img_raw) else "",
+                "mrp": mrp_val,
+                "selling_price": selling_val,
+                "savings": float(max(0, round(mrp_val - selling_val))),
+                "affiliate_url": wrap_cuelinks_affiliate_url(direct_url, cfg),
+                "delivery_time": eta_raw[:30],
+                "brand_color": "#F8CB46",
+                "source": "live_blinkit",
+                "is_live_price": True,
+            }
+            if score > best_score or (score == best_score and best_item and selling_val < best_item["selling_price"]):
+                best_score = score
+                best_item = candidate
+    except Exception:
+        return []
+
+    if not best_item:
+        return []
+    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(best_item)])
+    return [best_item]
+
+
+def _extract_flipkart_initial_state(html_text: str) -> Optional[dict[str, Any]]:
+    marker = "window.__INITIAL_STATE__"
+    idx = html_text.find(marker)
+    if idx < 0:
+        return None
+    brace_idx = html_text.find("{", idx)
+    if brace_idx < 0:
+        return None
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(html_text[brace_idx:])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _iter_flipkart_product_nodes(node: Any, limit: int = 40) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    stack = [node]
+    while stack and len(found) < limit:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if isinstance(cur.get("titles"), dict) and isinstance(cur.get("pricing"), dict):
+                found.append(cur)
+                continue
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in reversed(cur):
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    return found
+
+
+async def fetch_flipkart_live_items(
+    query: str,
+    category: str,
+    cfg: AppConfig,
+    pack_hint: str = "",
+) -> list[dict[str, Any]]:
+    clean_q = sanitize_store_search_query(query)
+    if not clean_q:
+        return []
+    cache_key = f"flipkart::{clean_q.lower()}::{pack_hint.lower()}"
+    cached = LIVE_STORE_PRICE_CACHE.get(cache_key)
+    if cached and cached[0] > time.time():
+        return [dict(x) for x in cached[1]]
+
+    search_url = f"https://www.flipkart.com/search?q={quote_plus(clean_q)}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+    }
+
+    best_score = -1.0
+    best_item: Optional[dict[str, Any]] = None
+    try:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
+            resp = await client.get(search_url, headers=headers)
+        if resp.status_code != 200 or len(resp.text) < 2000:
+            return []
+        state = _extract_flipkart_initial_state(resp.text)
+        if not state:
+            return []
+
+        for val in _iter_flipkart_product_nodes(state, limit=36):
+            titles = val.get("titles") or {}
+            title = str(titles.get("title") or "").strip()
+            subtitle = str(titles.get("subtitle") or "").strip()
+            full_title = f"{title} {subtitle}".strip() if subtitle and subtitle.lower() not in title.lower() else title
+            if not full_title:
+                continue
+
+            pricing = val.get("pricing") or {}
+            prices = pricing.get("prices") if isinstance(pricing.get("prices"), list) else []
+            selling_raw = 0.0
+            mrp_raw = 0.0
+            for p in prices:
+                if not isinstance(p, dict):
+                    continue
+                pval = parse_price_number(p.get("value"))
+                if pval <= 0:
+                    continue
+                if p.get("strikeOff"):
+                    mrp_raw = max(mrp_raw, pval)
+                elif selling_raw <= 0:
+                    selling_raw = pval
+            if selling_raw <= 0:
+                continue
+            if mrp_raw < selling_raw:
+                mrp_raw = selling_raw
+
+            score = score_live_product_match(full_title, clean_q, pack_hint)
+            if score < 0:
+                continue
+
+            mrp_val, selling_val = apply_catalog_price_accurate(selling_raw, cfg, explicit_mrp=mrp_raw)
+            base_url = str(val.get("baseUrl") or "").strip()
+            direct_url = (
+                f"https://www.flipkart.com{base_url}"
+                if base_url.startswith("/")
+                else search_url
+            )
+            media = val.get("media") or {}
+            imgs = media.get("images") if isinstance(media.get("images"), list) else []
+            raw_img = ""
+            if imgs and isinstance(imgs[0], dict):
+                raw_img = (
+                    str(imgs[0].get("url") or "")
+                    .replace("{@width}", "416")
+                    .replace("{@height}", "416")
+                    .replace("{@quality}", "80")
+                )
+
+            candidate = {
+                "platform": "Flipkart",
+                "category": category if category != "all" else detect_query_category(clean_q, "all"),
+                "product_name": full_title[:140],
+                "pack_size": extract_pack_size_label(full_title, pack_hint or "1 Pack")[:40],
+                "image_url": raw_img if is_safe_http_url(raw_img) else "",
+                "mrp": mrp_val,
+                "selling_price": selling_val,
+                "savings": float(max(0, round(mrp_val - selling_val))),
+                "affiliate_url": wrap_cuelinks_affiliate_url(direct_url, cfg),
+                "delivery_time": "1–3 days",
+                "brand_color": "#2874F0",
+                "source": "live_flipkart",
+                "is_live_price": True,
+            }
+            if score > best_score or (score == best_score and best_item and selling_val < best_item["selling_price"]):
+                best_score = score
+                best_item = candidate
+    except Exception:
+        return []
+
+    if not best_item:
+        return []
+    LIVE_STORE_PRICE_CACHE[cache_key] = (time.time() + LIVE_STORE_PRICE_TTL_SEC, [dict(best_item)])
+    return [best_item]
+
+
+@app.post("/api/prices/report-live")
+async def report_live_observed_price(request: Request):
+    body = await request.json()
+    raw_pin = str(body.get("pincode") or "482001").strip()
+    clean_pin = raw_pin if PINCODE_PATTERN.match(raw_pin) else "482001"
+    raw_platform = str(body.get("platform") or "").strip()
+    raw_query = sanitize_store_search_query(str(body.get("query") or body.get("product_name") or ""))
+    product_name = str(body.get("product_name") or raw_query).strip()[:180]
+    pack_size = str(body.get("pack_size") or extract_pack_size_label(product_name, "1 Pack")).strip()[:40]
+    direct_url = str(body.get("direct_url") or "").strip()
+    try:
+        selling_price = float(body.get("selling_price") or 0)
+    except Exception:
+        selling_price = 0.0
+    try:
+        mrp = float(body.get("mrp") or 0)
+    except Exception:
+        mrp = 0.0
+
+    if not raw_platform or not raw_query or selling_price < 1.0 or selling_price > 500000.0:
+        raise HTTPException(status_code=400, detail="Invalid live price observation payload.")
+
+    db = SessionLocal()
+    try:
+        stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
+        store_map = {s.name.lower(): s.name for s in stores}
+        canonical_platform = store_map.get(raw_platform.lower())
+        if not canonical_platform:
+            raise HTTPException(status_code=400, detail="Unsupported store platform.")
+
+        matched_seed = find_exact_catalog_match(raw_query) or find_exact_catalog_match(product_name)
+        if matched_seed and canonical_platform in matched_seed.get("rates", {}):
+            ref = float(matched_seed["rates"][canonical_platform])
+            if ref > 0 and (selling_price < ref * 0.25 or selling_price > ref * 4.0):
+                raise HTTPException(status_code=422, detail="Reported price outside expected sanity band.")
+
+        row = upsert_live_observed_price(
+            db,
+            pincode=clean_pin,
+            platform=canonical_platform,
+            query=raw_query,
+            product_name=product_name,
+            pack_size=pack_size,
+            selling_price=selling_price,
+            mrp=mrp,
+            direct_url=direct_url,
+        )
+        if not row:
+            raise HTTPException(status_code=400, detail="Could not record live price.")
+
+        stale_prefix = f"{canonical_platform.lower()}::{clean_pin}::"
+        for k in [k for k in LIVE_STORE_PRICE_CACHE if k.startswith(stale_prefix)]:
+            LIVE_STORE_PRICE_CACHE.pop(k, None)
+
+        return {
+            "ok": True,
+            "pincode": clean_pin,
+            "platform": canonical_platform,
+            "selling_price": row.selling_price,
+            "mrp": row.mrp,
+        }
+    finally:
+        db.close()
+
+
 async def fetch_single_food_platform_rapidapi(
     platform: str,
     endpoint_url: str,
@@ -3253,12 +3894,57 @@ async def get_trending_feed(
         cfg = db.query(AppConfig).first()
         stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
         unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+        obs_cutoff = datetime.utcnow() - timedelta(hours=12)
+        pin_obs_rows = (
+            db.query(LiveObservedPrice)
+            .filter(
+                LiveObservedPrice.pincode == clean_pin,
+                LiveObservedPrice.updated_at >= obs_cutoff,
+            )
+            .order_by(LiveObservedPrice.updated_at.desc())
+            .limit(120)
+            .all()
+        )
+        store_by_name_lower = {s.name.lower(): s for s in stores}
 
         async def build_item(chip: dict[str, str]) -> Optional[dict[str, Any]]:
             matched = find_exact_catalog_match(chip["query"])
             if not matched:
                 return None
-            img_url = await resolve_dynamic_product_image(
+
+            live_rates: dict[str, tuple[float, float, str]] = {}
+            is_food = matched["category"] == "food"
+            if not is_food:
+                blink_hits = await fetch_blinkit_live_items(
+                    matched["search_query"],
+                    clean_pin,
+                    matched["category"],
+                    cfg,
+                    pack_hint=str(matched.get("variant") or ""),
+                )
+                for hit in blink_hits:
+                    live_rates[hit["platform"].lower()] = (
+                        float(hit["selling_price"]),
+                        float(hit["mrp"]),
+                        str(hit.get("image_url") or ""),
+                    )
+
+            q_key = normalize_query_text(matched["search_query"])[:150]
+            for obs in pin_obs_rows:
+                pkey = (obs.platform or "").strip().lower()
+                if not pkey:
+                    continue
+                if obs.query_key == q_key or score_live_product_match(
+                    f"{obs.product_name or ''} {obs.pack_size or ''}".strip(),
+                    matched["search_query"],
+                    str(matched.get("variant") or ""),
+                ) > 0:
+                    recent_obs = obs.updated_at and obs.updated_at >= datetime.utcnow() - timedelta(hours=2)
+                    if pkey not in live_rates or recent_obs:
+                        live_rates[pkey] = (float(obs.selling_price), float(obs.mrp or obs.selling_price), "")
+
+            live_img = next((img for (_, _, img) in live_rates.values() if is_real_product_packaging_url(img)), "")
+            img_url = live_img or await resolve_dynamic_product_image(
                 matched["search_query"],
                 matched["category"],
                 rapidapi_key=unified_rapid_key,
@@ -3269,13 +3955,26 @@ async def get_trending_feed(
             cheapest_mrp = 0.0
             cheapest_eta = "10 mins"
             cheapest_color = "#059669"
+            cheapest_is_live = False
             stores_count = 0
 
+            explicit_mrp = float(matched.get("mrp") or 0)
             for store in stores:
-                if store.name not in matched["rates"]:
+                skey = store.name.lower()
+                if skey in live_rates:
+                    selling, mrp, _ = live_rates[skey]
+                    row_is_live = True
+                elif store.name in matched["rates"]:
+                    base_rate = matched["rates"][store.name]
+                    mrp, selling = apply_catalog_price_accurate(
+                        base_rate,
+                        cfg,
+                        store.store_markup,
+                        explicit_mrp=explicit_mrp,
+                    )
+                    row_is_live = False
+                else:
                     continue
-                base_rate = matched["rates"][store.name]
-                mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
                 stores_count += 1
                 if cheapest_price == 0.0 or selling < cheapest_price:
                     cheapest_price = selling
@@ -3283,6 +3982,20 @@ async def get_trending_feed(
                     cheapest_platform = store.name
                     cheapest_eta = store.eta_label
                     cheapest_color = store.brand_color
+                    cheapest_is_live = row_is_live
+
+            for pkey, (selling, mrp, _) in live_rates.items():
+                st = store_by_name_lower.get(pkey)
+                if not st or st.name in matched["rates"]:
+                    continue
+                stores_count += 1
+                if cheapest_price == 0.0 or selling < cheapest_price:
+                    cheapest_price = selling
+                    cheapest_mrp = mrp
+                    cheapest_platform = st.name
+                    cheapest_eta = st.eta_label
+                    cheapest_color = st.brand_color
+                    cheapest_is_live = True
 
             if stores_count == 0:
                 return None
@@ -3300,6 +4013,7 @@ async def get_trending_feed(
                 "delivery_time": cheapest_eta,
                 "brand_color": cheapest_color,
                 "stores_count": stores_count,
+                "is_live_price": cheapest_is_live,
             }
 
         raw_items = await asyncio.gather(*(build_item(c) for c in slot_cfg["chips"]))
@@ -3495,6 +4209,28 @@ async def compare_products(
         stores = query_stores.order_by(MarketplaceStore.id.asc()).all()
 
         results: list[dict[str, Any]] = []
+        matched_seed = find_exact_catalog_match(clean_q)
+        inferred_cat = detect_query_category(clean_q, clean_cat)
+        pack_hint = str(matched_seed.get("variant") or "") if matched_seed else ""
+
+        # 0. Direct Server-Side Live Store Fetchers (Blinkit PIN-aware API + Flipkart Search State)
+        direct_tasks = []
+        if clean_cat in ("all", "grocery", "electronics") and inferred_cat in ("grocery", "electronics", "all"):
+            direct_tasks.append(
+                fetch_blinkit_live_items(clean_q, clean_pin, clean_cat, cfg, pack_hint=pack_hint)
+            )
+        if (
+            clean_cat in ("electronics", "fashion")
+            or inferred_cat in ("electronics", "fashion")
+        ) and not is_food_query(clean_q):
+            direct_tasks.append(
+                fetch_flipkart_live_items(clean_q, clean_cat, cfg, pack_hint=pack_hint)
+            )
+        if direct_tasks:
+            live_batches = await asyncio.gather(*direct_tasks, return_exceptions=True)
+            for batch in live_batches:
+                if isinstance(batch, list):
+                    results.extend(batch)
 
         # 1. Unified RapidAPI Scrapers (Real-Time Product Search / Amazon / Flipkart / Google Shopping India)
         if cfg.enable_rapidapi_scraper and unified_rapid_key:
@@ -3540,7 +4276,7 @@ async def compare_products(
                                 name = str(item.get("name", ""))
                                 price = float(item.get("price", 0))
                                 if title_matches_query_meaningfully(name, clean_q) and price > 0:
-                                    mrp, selling = apply_price_markup(price, cfg)
+                                    mrp, selling = apply_catalog_price_accurate(price, cfg)
                                     raw_url = str(item.get("url", ""))
                                     raw_img = str(item.get("image_url", ""))
                                     feed_cat = str(item.get("category", "grocery"))
@@ -3562,18 +4298,85 @@ async def compare_products(
                                             "delivery_time": str(item.get("eta", "10-15 mins"))[:30],
                                             "brand_color": "#059669",
                                             "source": "custom_feed",
+                                            "is_live_price": True,
                                         }
                                     )
             except Exception:
                 pass
 
-        # 4. Exact Verified Variant Catalog Match ONLY (ZERO fake/random fallback prices!)
-        matched_seed = find_exact_catalog_match(clean_q)
-        inferred_cat = detect_query_category(clean_q, clean_cat)
+        for item in results:
+            if "is_live_price" not in item:
+                item["is_live_price"] = True
+
+        # 3.5 Merge Recent On-Device / Checkout-Verified Live Observed Store Prices
+        observed_map = get_fresh_observed_prices(db, clean_pin, clean_q, pack_hint=pack_hint, max_age_hours=12)
+        if observed_map:
+            all_active_stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
+            store_by_low = {s.name.lower(): s for s in all_active_stores}
+            recent_obs_cutoff = datetime.utcnow() - timedelta(hours=2)
+            for pkey, obs in observed_map.items():
+                st = store_by_low.get(pkey)
+                if not st:
+                    continue
+                if clean_cat != "all" and st.category != clean_cat and st.category != "all":
+                    continue
+                existing_row = next((r for r in results if str(r.get("platform", "")).lower() == pkey), None)
+                obs_mrp = float(round(max(float(obs.selling_price), float(obs.mrp or obs.selling_price)), 2))
+                obs_sell = float(round(float(obs.selling_price), 2))
+                if existing_row:
+                    if obs.updated_at and obs.updated_at >= recent_obs_cutoff:
+                        existing_row["selling_price"] = obs_sell
+                        existing_row["mrp"] = obs_mrp
+                        existing_row["savings"] = float(max(0, round(obs_mrp - obs_sell)))
+                        if obs.direct_url and is_safe_http_url(obs.direct_url):
+                            existing_row["affiliate_url"] = wrap_cuelinks_affiliate_url(obs.direct_url, cfg)
+                        existing_row["source"] = "live_observed"
+                        existing_row["is_live_price"] = True
+                else:
+                    direct_store_url = (
+                        obs.direct_url
+                        if obs.direct_url and is_safe_http_url(obs.direct_url)
+                        else build_store_search_url(
+                            st,
+                            matched_seed["search_query"] if matched_seed else clean_q,
+                            clean_pin,
+                        )
+                    )
+                    obs_img = ""
+                    if matched_seed:
+                        obs_img = await resolve_dynamic_product_image(
+                            matched_seed["title"] or matched_seed["search_query"],
+                            matched_seed["category"],
+                            rapidapi_key=unified_rapid_key,
+                            fallback_visual_query=matched_seed["image_query"],
+                        )
+                    results.append(
+                        {
+                            "platform": st.name,
+                            "category": matched_seed["category"] if matched_seed else st.category,
+                            "product_name": obs.product_name or (matched_seed["title"] if matched_seed else clean_q),
+                            "pack_size": obs.pack_size or pack_hint or extract_pack_size_label(clean_q, "1 Pack"),
+                            "image_url": obs_img,
+                            "mrp": obs_mrp,
+                            "selling_price": obs_sell,
+                            "savings": float(max(0, round(obs_mrp - obs_sell))),
+                            "affiliate_url": wrap_cuelinks_affiliate_url(direct_store_url, cfg),
+                            "delivery_time": st.eta_label,
+                            "brand_color": st.brand_color,
+                            "source": "live_observed",
+                            "is_live_price": True,
+                        }
+                    )
+
+        # 4. Exact Verified Variant Catalog Match Fallback (accurate MRP + Dec 2026 baseline where no live API available)
         if matched_seed:
             existing_platforms = {str(r.get("platform", "")).lower() for r in results}
             rapid_primary_image = next(
-                (str(r.get("image_url") or "") for r in results if r.get("source") == "rapidapi" and is_real_product_packaging_url(str(r.get("image_url") or ""))),
+                (
+                    str(r.get("image_url") or "")
+                    for r in results
+                    if r.get("is_live_price") and is_real_product_packaging_url(str(r.get("image_url") or ""))
+                ),
                 "",
             )
             dynamic_img_for_product = rapid_primary_image or await resolve_dynamic_product_image(
@@ -3588,6 +4391,7 @@ async def compare_products(
                 if any(s.name in matched_seed["rates"] for s in stores)
                 else db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).order_by(MarketplaceStore.id.asc()).all()
             )
+            explicit_mrp = float(matched_seed.get("mrp") or 0)
             for store in candidate_stores:
                 if store.name not in matched_seed["rates"]:
                     continue
@@ -3595,7 +4399,12 @@ async def compare_products(
                     continue
 
                 base_rate = matched_seed["rates"][store.name]
-                mrp, selling = apply_price_markup(base_rate, cfg, store.store_markup)
+                mrp, selling = apply_catalog_price_accurate(
+                    base_rate,
+                    cfg,
+                    store.store_markup,
+                    explicit_mrp=explicit_mrp,
+                )
                 direct_store_url = build_store_search_url(store, matched_seed["search_query"], clean_pin)
                 affiliate_url = wrap_cuelinks_affiliate_url(direct_store_url, cfg)
 
@@ -3612,7 +4421,8 @@ async def compare_products(
                         "affiliate_url": affiliate_url,
                         "delivery_time": store.eta_label,
                         "brand_color": store.brand_color,
-                        "source": "marketplace",
+                        "source": "catalog",
+                        "is_live_price": False,
                     }
                 )
 
@@ -3645,7 +4455,7 @@ async def compare_products(
                     (
                         r
                         for r in results
-                        if r.get("source") == "rapidapi" and is_real_product_packaging_url(str(r.get("image_url") or ""))
+                        if r.get("is_live_price") and is_real_product_packaging_url(str(r.get("image_url") or ""))
                     ),
                     None,
                 )
@@ -3697,8 +4507,14 @@ async def compare_products(
                 item["is_preferred_store"] = bool(
                     clean_preferred and str(item.get("platform", "")).lower() == clean_preferred.lower()
                 )
+                item["is_live_price"] = bool(
+                    item.get("is_live_price")
+                    or item.get("source") in ("rapidapi", "live_blinkit", "live_flipkart", "live_observed", "custom_feed")
+                )
+                item["price_source"] = "live" if item["is_live_price"] else "catalog"
 
         no_exact_match = len(results) == 0
+        live_stores_count = sum(1 for r in results if r.get("is_live_price"))
         return {
             "query": clean_q,
             "matched_product": matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else None),
@@ -3709,7 +4525,12 @@ async def compare_products(
             "pincode": clean_pin,
             "category": inferred_cat if clean_cat == "all" else clean_cat,
             "cuelinks_wrapped": cuelinks_wrapped,
-            "price_note": LIVE_STORE_PRICE_NOTE,
+            "live_stores_count": live_stores_count,
+            "price_note": (
+                LIVE_STORE_PRICE_NOTE
+                if live_stores_count > 0
+                else "Catalog estimate • Live store rate updates on open"
+            ),
             "cache_ttl_seconds": 180,
             "no_exact_match": no_exact_match,
             "message": NO_EXACT_MATCH_MESSAGE if no_exact_match else None,
@@ -3891,8 +4712,28 @@ async def compare_smart_basket(request: Request):
         }
         unmatched: list[str] = []
 
-        for item in cleaned_items:
+        basket_seeds = [find_exact_catalog_match(it["name"]) for it in cleaned_items]
+        blinkit_live_batches = await asyncio.gather(
+            *(
+                fetch_blinkit_live_items(
+                    seed["search_query"] if seed else it["name"],
+                    clean_pin,
+                    "grocery",
+                    cfg,
+                    pack_hint=str(seed.get("variant") or "") if seed else "",
+                )
+                if not is_food_query(it["name"])
+                else asyncio.sleep(0, result=[])
+                for it, seed in zip(cleaned_items, basket_seeds)
+            ),
+            return_exceptions=True,
+        )
+
+        for idx, item in enumerate(cleaned_items):
             matched_any = False
+            matched_seed = basket_seeds[idx]
+            pack_hint = str(matched_seed.get("variant") or "") if matched_seed else ""
+
             if is_food_query(item["name"]) and cfg.enable_rapidapi_scraper and unified_rapid_key:
                 live_food = await fetch_rapidapi_food_listings(unified_rapid_key, item["name"], clean_pin, cfg)
                 best_by_plat: dict[str, dict[str, Any]] = {}
@@ -3912,31 +4753,68 @@ async def compare_smart_basket(request: Request):
                             "unit_price": hit["selling_price"],
                             "line_total": line_total,
                             "available": True,
+                            "is_live_price": True,
                         })
                         bucket["total_price"] = round(bucket["total_price"] + line_total, 2)
                         bucket["matched_count"] += 1
 
-            matched_seed = find_exact_catalog_match(item["name"])
-            if matched_seed:
-                for plat_name, bucket in store_buckets.items():
-                    if plat_name not in matched_seed["rates"]:
-                        continue
-                    if any(x["name"] == item["name"] for x in bucket["items"]):
-                        continue
-                    matched_any = True
+            obs_map = get_fresh_observed_prices(
+                db,
+                clean_pin,
+                matched_seed["search_query"] if matched_seed else item["name"],
+                pack_hint=pack_hint,
+                max_age_hours=12,
+            )
+            recent_obs_cutoff = datetime.utcnow() - timedelta(hours=2)
+            live_unit_by_plat: dict[str, tuple[float, str]] = {}
+
+            live_batch = blinkit_live_batches[idx] if idx < len(blinkit_live_batches) else []
+            if isinstance(live_batch, list):
+                for hit in live_batch:
+                    live_unit_by_plat[hit["platform"].lower()] = (
+                        float(hit["selling_price"]),
+                        str(hit.get("product_name") or item["name"]),
+                    )
+            for pkey, obs in obs_map.items():
+                recent_obs = obs.updated_at and obs.updated_at >= recent_obs_cutoff
+                if pkey not in live_unit_by_plat or recent_obs:
+                    live_unit_by_plat[pkey] = (
+                        float(obs.selling_price),
+                        str(obs.product_name or (matched_seed["title"] if matched_seed else item["name"])),
+                    )
+
+            for plat_name, bucket in store_buckets.items():
+                if any(x["name"] == item["name"] for x in bucket["items"]):
+                    continue
+                pkey = plat_name.lower()
+                if pkey in live_unit_by_plat:
+                    selling, matched_title = live_unit_by_plat[pkey]
+                    is_live = True
+                elif matched_seed and plat_name in matched_seed["rates"]:
                     base_rate = matched_seed["rates"][plat_name]
-                    _, selling = apply_price_markup(base_rate, cfg, bucket["store"].store_markup)
-                    line_total = round(selling * item["qty"], 2)
-                    bucket["items"].append({
-                        "name": item["name"],
-                        "matched_title": matched_seed["title"],
-                        "qty": item["qty"],
-                        "unit_price": selling,
-                        "line_total": line_total,
-                        "available": True,
-                    })
-                    bucket["total_price"] = round(bucket["total_price"] + line_total, 2)
-                    bucket["matched_count"] += 1
+                    _, selling = apply_catalog_price_accurate(
+                        base_rate,
+                        cfg,
+                        bucket["store"].store_markup,
+                        explicit_mrp=float(matched_seed.get("mrp") or 0),
+                    )
+                    matched_title = matched_seed["title"]
+                    is_live = False
+                else:
+                    continue
+                matched_any = True
+                line_total = round(selling * item["qty"], 2)
+                bucket["items"].append({
+                    "name": item["name"],
+                    "matched_title": matched_title,
+                    "qty": item["qty"],
+                    "unit_price": selling,
+                    "line_total": line_total,
+                    "available": True,
+                    "is_live_price": is_live,
+                })
+                bucket["total_price"] = round(bucket["total_price"] + line_total, 2)
+                bucket["matched_count"] += 1
 
             if not matched_any:
                 unmatched.append(item["name"])

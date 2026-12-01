@@ -149,6 +149,376 @@ Future<http.Response> liveApiGet(
   return http.get(uri, headers: mergedHeaders).timeout(timeout);
 }
 
+bool isLiveResultRow(Map<String, dynamic> item) {
+  if (item['is_live_price'] == true) return true;
+  final src = (item['source'] ?? '').toString().toLowerCase();
+  return src == 'live_blinkit' ||
+      src == 'live_flipkart' ||
+      src == 'live_observed' ||
+      src == 'rapidapi' ||
+      src == 'custom_feed';
+}
+
+List<dynamic> applyObservedRateToResultList(
+  List<dynamic> results, {
+  required String platform,
+  required num sellingPrice,
+  required num mrp,
+  String directUrl = '',
+  String preferredStore = '',
+  String source = 'live_observed',
+}) {
+  if (results.isEmpty || sellingPrice <= 0) return results;
+  final updated = results.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  final platLow = platform.trim().toLowerCase();
+  final cleanSell = sellingPrice.round();
+  final cleanMrp = max(cleanSell, mrp > 0 ? mrp.round() : cleanSell);
+  bool matched = false;
+  for (final row in updated) {
+    if ((row['platform'] ?? '').toString().trim().toLowerCase() == platLow) {
+      row['selling_price'] = cleanSell;
+      row['mrp'] = cleanMrp;
+      row['savings'] = max(0, cleanMrp - cleanSell);
+      row['is_live_price'] = true;
+      row['price_source'] = 'live';
+      row['source'] = source;
+      if (directUrl.startsWith('http://') || directUrl.startsWith('https://')) {
+        row['affiliate_url'] = directUrl;
+        row['direct_product_url'] = directUrl;
+      }
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return results;
+
+  updated.sort((a, b) {
+    final ap = (a['selling_price'] ?? 0) as num;
+    final bp = (b['selling_price'] ?? 0) as num;
+    return ap.compareTo(bp);
+  });
+
+  final highest = updated.fold<num>(
+    0,
+    (mx, r) => max(mx, (r['selling_price'] ?? 0) as num),
+  );
+  final prefLow = preferredStore.trim().toLowerCase();
+  for (int i = 0; i < updated.length; i++) {
+    final row = updated[i];
+    final sell = (row['selling_price'] ?? 0) as num;
+    final sav = (row['savings'] ?? 0) as num;
+    row['is_cheapest'] = i == 0;
+    row['cheapest_save_amount'] = i == 0 ? max(sav, highest - sell) : sav;
+    row['is_preferred_store'] =
+        prefLow.isNotEmpty && prefLow != 'auto' && (row['platform'] ?? '').toString().toLowerCase() == prefLow;
+  }
+  return updated;
+}
+
+Future<void> reportObservedLivePrice({
+  required String pincode,
+  required String platform,
+  required String query,
+  required String productName,
+  required String packSize,
+  required num sellingPrice,
+  required num mrp,
+  String directUrl = '',
+}) async {
+  if (sellingPrice < 1 || platform.trim().isEmpty || query.trim().isEmpty) return;
+  try {
+    await http
+        .post(
+          Uri.parse('$kBaseUrl/api/prices/report-live'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'pincode': RegExp(r'^\d{6}$').hasMatch(pincode.trim()) ? pincode.trim() : '482001',
+            'platform': platform.trim(),
+            'query': query.trim(),
+            'product_name': productName.trim(),
+            'pack_size': packSize.trim(),
+            'selling_price': sellingPrice,
+            'mrp': mrp > 0 ? mrp : sellingPrice,
+            if (directUrl.startsWith('http://') || directUrl.startsWith('https://')) 'direct_url': directUrl,
+          }),
+        )
+        .timeout(const Duration(seconds: 4));
+  } catch (_) {}
+}
+
+List<double> _resolveDevicePincodeCoords(String pincode) {
+  const prefixCoords = <String, List<double>>{
+    '11': [28.6139, 77.2090],
+    '12': [28.4595, 77.0266],
+    '20': [28.5355, 77.3910],
+    '30': [26.9124, 75.7873],
+    '38': [23.0225, 72.5714],
+    '40': [19.0760, 72.8777],
+    '41': [18.5204, 73.8567],
+    '45': [22.7196, 75.8577],
+    '46': [23.2599, 77.4126],
+    '48': [23.1815, 79.9864],
+    '50': [17.3850, 78.4867],
+    '56': [12.9716, 77.5946],
+    '60': [13.0827, 80.2707],
+    '70': [22.5726, 88.3639],
+  };
+  const zoneCoords = <String, List<double>>{
+    '1': [28.6139, 77.2090],
+    '2': [26.8467, 80.9462],
+    '3': [26.9124, 75.7873],
+    '4': [19.0760, 72.8777],
+    '5': [17.3850, 78.4867],
+    '6': [13.0827, 80.2707],
+    '7': [22.5726, 88.3639],
+    '8': [25.5941, 85.1376],
+  };
+  final pin = pincode.trim();
+  if (pin.length >= 2 && prefixCoords.containsKey(pin.substring(0, 2))) {
+    return prefixCoords[pin.substring(0, 2)]!;
+  }
+  if (pin.isNotEmpty && zoneCoords.containsKey(pin.substring(0, 1))) {
+    return zoneCoords[pin.substring(0, 1)]!;
+  }
+  return const [23.1815, 79.9864];
+}
+
+int _dartDetectMultiPackCount(String title) {
+  final low = title.toLowerCase();
+  final pats = <RegExp>[
+    RegExp(r'\bpack\s*of\s*(\d{1,2})\b'),
+    RegExp(r'\b(\d{1,2})\s*(?:x|×)\s*\d+(?:\.\d+)?\s*(?:ml|g|gm|kg|l|ltr|pc|pcs|can|cans)\b'),
+    RegExp(r'\b\d+(?:\.\d+)?\s*(?:ml|g|gm|kg|l|ltr)\s*(?:x|×)\s*(\d{1,2})\b'),
+    RegExp(r'\bcombo\s*of\s*(\d{1,2})\b'),
+  ];
+  for (final re in pats) {
+    final m = re.firstMatch(low);
+    if (m != null) {
+      final n = int.tryParse(m.group(1) ?? '');
+      if (n != null && n >= 2 && n <= 24) return n;
+    }
+  }
+  return 1;
+}
+
+Map<String, List<double>> _dartExtractPackUnits(String text) {
+  final out = <String, List<double>>{'wt': [], 'vol': [], 'data': [], 'cnt': []};
+  final low = text.toLowerCase();
+  void push(String u, double v) {
+    if (v <= 0) return;
+    if (u == 'kg') {
+      out['wt']!.add(v * 1000.0);
+    } else if (u == 'g' || u == 'gm') {
+      out['wt']!.add(v);
+    } else if (u == 'l' || u == 'ltr') {
+      out['vol']!.add(v * 1000.0);
+    } else if (u == 'ml') {
+      out['vol']!.add(v);
+    } else if (u == 'tb') {
+      out['data']!.add(v * 1024.0);
+    } else if (u == 'gb') {
+      out['data']!.add(v);
+    } else {
+      out['cnt']!.add(v);
+    }
+  }
+
+  for (final m in RegExp(r'\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b').allMatches(low)) {
+    final mult = int.tryParse(m.group(1) ?? '') ?? 1;
+    final single = double.tryParse(m.group(2) ?? '') ?? 0;
+    final u = m.group(3) ?? '';
+    push(u, single);
+    push(u, mult * single);
+  }
+  for (final m in RegExp(r'\b(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b').allMatches(low)) {
+    final v = double.tryParse(m.group(1) ?? '') ?? 0;
+    final u = m.group(2) ?? '';
+    push(u, v);
+  }
+  return out;
+}
+
+bool _dartPackMatchesQuery(String candidate, String query) {
+  final qMulti = _dartDetectMultiPackCount(query);
+  final cMulti = _dartDetectMultiPackCount(candidate);
+  if (qMulti == 1 && cMulti > 1) return false;
+  if (qMulti > 1 && cMulti != qMulti) return false;
+
+  final qUnits = _dartExtractPackUnits(query);
+  final cUnits = _dartExtractPackUnits(candidate);
+  for (final fam in const ['wt', 'vol', 'data']) {
+    final qvList = qUnits[fam]!;
+    if (qvList.isEmpty) continue;
+    final cvList = cUnits[fam]!;
+    if (cvList.isEmpty) return false;
+    final matched = qvList.any((qv) => cvList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    if (!matched) return false;
+  }
+  return true;
+}
+
+Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
+  required List<dynamic> results,
+  required String query,
+  required String pincode,
+  String preferredStore = '',
+  String fallbackPackSize = '',
+}) async {
+  final cleanQ = query.trim();
+  if (cleanQ.isEmpty || results.isEmpty) return null;
+  if (RegExp(r'\b(biryani|pizza|burger|dosa|idli|momos?|thali|swiggy|zomato)\b', caseSensitive: false).hasMatch(cleanQ)) {
+    return null;
+  }
+
+  Map<String, dynamic>? existingBlinkit;
+  for (final r in results) {
+    final m = r as Map;
+    if ((m['platform'] ?? '').toString().toLowerCase() == 'blinkit') {
+      existingBlinkit = Map<String, dynamic>.from(m);
+      break;
+    }
+  }
+  if (existingBlinkit == null) return null;
+  if ((existingBlinkit['source'] ?? '').toString() == 'live_observed') {
+    // Respect fresher checkout WebView / user dark-store observation.
+    return null;
+  }
+
+  final coords = _resolveDevicePincodeCoords(pincode);
+  final url = Uri.parse(
+    'https://blinkit.com/v1/layout/search?q=${Uri.encodeQueryComponent(cleanQ)}&search_type=type_to_search',
+  );
+  try {
+    final res = await http
+        .post(
+          url,
+          headers: {
+            'lat': coords[0].toStringAsFixed(4),
+            'lon': coords[1].toStringAsFixed(4),
+            'app_client': 'consumer_web',
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent':
+                'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36',
+          },
+          body: '{}',
+        )
+        .timeout(const Duration(seconds: 4));
+    if (res.statusCode != 200) return null;
+
+    final decoded = jsonDecode(res.body);
+    if (decoded is! Map<String, dynamic>) return null;
+    final responseObj = decoded['response'];
+    if (responseObj is! Map) return null;
+    final snippets = responseObj['snippets'];
+    if (snippets is! List) return null;
+
+    final qUnits = _dartExtractPackUnits(cleanQ);
+    final hasQPack = qUnits.values.any((v) => v.isNotEmpty) || _dartDetectMultiPackCount(cleanQ) > 1;
+    final packRef = (hasQPack || fallbackPackSize.trim().isEmpty) ? cleanQ : '$cleanQ $fallbackPackSize';
+    const stopWords = {'the', 'and', 'for', 'with', 'of', 'in', 'pack', 'packs', 'pcs', 'pc', 'unit', 'combo'};
+    final qStripped = cleanQ.toLowerCase().replaceAll(
+      RegExp(r'\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\b'),
+      ' ',
+    );
+    final qWords = qStripped
+        .replaceAll(RegExp(r'[^a-z0-9\s]+'), ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length >= 2 && !stopWords.contains(w))
+        .toList();
+    if (qWords.isEmpty) return null;
+
+    double bestScore = -1;
+    num bestSell = 0;
+    num bestMrp = 0;
+    String bestUrl = '';
+    String bestTitle = '';
+
+    for (final snip in snippets.take(35)) {
+      if (snip is! Map) continue;
+      final d = snip['data'];
+      if (d is! Map || d['is_sold_out'] == true) continue;
+      final atc = d['atc_action'];
+      final Map cartItem = (atc is Map && atc['add_to_cart'] is Map && atc['add_to_cart']['cart_item'] is Map)
+          ? atc['add_to_cart']['cart_item'] as Map
+          : const <dynamic, dynamic>{};
+      final name = ((d['name'] is Map ? d['name']['text'] : null) ?? cartItem['product_name'] ?? '').toString().trim();
+      final variant = ((d['variant'] is Map ? d['variant']['text'] : null) ?? cartItem['unit'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      final fullTitle = (variant.isNotEmpty && !name.toLowerCase().contains(variant.toLowerCase())) ? '$name $variant' : name;
+      if (!_dartPackMatchesQuery(fullTitle, packRef)) continue;
+
+      final tNorm = fullTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
+      final tTokens = tNorm.split(' ').toSet();
+      final matchedCnt = qWords.where((w) => tTokens.contains(w) || (w.length >= 4 && tNorm.contains(w))).length;
+      if (qWords.length <= 2) {
+        if (matchedCnt < qWords.length) continue;
+      } else {
+        if (matchedCnt / qWords.length < 0.65) continue;
+        if (qWords[0].length >= 3 && !tTokens.contains(qWords[0]) && !tNorm.contains(qWords[0])) continue;
+      }
+
+      num parseNum(dynamic raw) {
+        if (raw is num) return raw > 0 ? raw : 0;
+        final m = RegExp(r'(\d+(?:\.\d{1,2})?)').firstMatch((raw ?? '').toString().replaceAll(',', ''));
+        return m != null ? (num.tryParse(m.group(1)!) ?? 0) : 0;
+      }
+
+      final sell = parseNum(cartItem['price'] ?? (d['normal_price'] is Map ? d['normal_price']['text'] : null));
+      if (sell <= 0) continue;
+      var mrp = parseNum(cartItem['mrp'] ?? (d['mrp'] is Map ? d['mrp']['text'] : null));
+      if (mrp < sell) mrp = sell;
+
+      final sc = (matchedCnt / qWords.length) * 100.0 + (tNorm.contains(qWords.join(' ')) ? 15.0 : 0.0);
+      if (sc > bestScore || (sc == bestScore && bestSell > 0 && sell < bestSell)) {
+        bestScore = sc;
+        bestSell = sell;
+        bestMrp = mrp;
+        bestTitle = fullTitle;
+        final prid = (cartItem['product_id'] ?? d['product_id'] ?? '').toString().trim();
+        final slug = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+        bestUrl = prid.isNotEmpty && RegExp(r'^\d+$').hasMatch(prid)
+            ? 'https://blinkit.com/prn/${slug.isEmpty ? 'item' : slug}/prid/$prid'
+            : '';
+      }
+    }
+
+    if (bestSell <= 0) return null;
+    final prevSell = ((existingBlinkit['selling_price'] ?? 0) as num).round();
+    final wasLive = isLiveResultRow(existingBlinkit);
+    if (wasLive && prevSell == bestSell.round() && bestUrl.isEmpty) {
+      return null;
+    }
+
+    final updated = applyObservedRateToResultList(
+      results,
+      platform: 'Blinkit',
+      sellingPrice: bestSell,
+      mrp: bestMrp,
+      directUrl: bestUrl,
+      preferredStore: preferredStore,
+      source: 'live_blinkit',
+    );
+    if (!wasLive || prevSell != bestSell.round()) {
+      unawaited(
+        reportObservedLivePrice(
+          pincode: pincode,
+          platform: 'Blinkit',
+          query: cleanQ,
+          productName: bestTitle.isNotEmpty ? bestTitle : (existingBlinkit['product_name'] ?? cleanQ).toString(),
+          packSize: fallbackPackSize.isNotEmpty ? fallbackPackSize : (existingBlinkit['pack_size'] ?? '1 Pack').toString(),
+          sellingPrice: bestSell,
+          mrp: bestMrp,
+          directUrl: bestUrl,
+        ),
+      );
+    }
+    return updated;
+  } catch (_) {
+    return null;
+  }
+}
+
 bool isVersionOlder(String current, String latest) {
   List<int> parseSemVer(String raw) {
     final cleaned = raw.trim().split('+').first.split('-').first;
@@ -1948,6 +2318,9 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
     final sellingPrice = ((cheapest['selling_price'] ?? 0) as num);
     final mrp = ((cheapest['mrp'] ?? sellingPrice) as num);
     final saveAmt = ((cheapest['cheapest_save_amount'] ?? cheapest['savings'] ?? 0) as num);
+    final liveCount = stores.where(isLiveResultRow).length;
+    final anyLive = liveCount > 0;
+    final cheapestIsLive = isLiveResultRow(cheapest);
     final isWishlisted = widget.wishlist.any(
       (w) => (w['product_name'] ?? '').toString().toLowerCase() == rawTitle.toLowerCase(),
     );
@@ -1984,15 +2357,28 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFECFDF5),
+                    color: anyLive ? const Color(0xFFECFDF5) : const Color(0xFFFEF3C7),
                     borderRadius: BorderRadius.circular(999),
                   ),
-                  child: const Row(
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.circle, color: kEmeraldSave, size: 7),
-                      SizedBox(width: 4),
-                      Text('LIVE MATCH', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w900, color: kEmeraldSave)),
+                      Icon(
+                        Icons.circle,
+                        color: anyLive ? kEmeraldSave : const Color(0xFFD97706),
+                        size: 7,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        anyLive
+                            ? (liveCount == stores.length ? 'LIVE MATCH' : '$liveCount LIVE')
+                            : 'EST. RATES',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w900,
+                          color: anyLive ? kEmeraldSave : const Color(0xFFB45309),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -2166,6 +2552,14 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                         ),
                       ),
                     ),
+                  if (!cheapestIsLive)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Estimated catalog rate • Live store price verifies when opened',
+                        style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 10, fontWeight: FontWeight.w600),
+                      ),
+                    ),
                   const SizedBox(height: 10),
                   Row(
                     children: [
@@ -2249,9 +2643,26 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                             stName,
                             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavyPrimary),
                           ),
-                          Text(
-                            stEta,
-                            style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  stEta,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                isLiveResultRow(st) ? '· LIVE' : '· Est.',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w900,
+                                  color: isLiveResultRow(st) ? kEmeraldSave : const Color(0xFF94A3B8),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -2482,7 +2893,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   }
 
   Future<void> _fetchSpotlight() async {
-    setState(() => _loadingSpotlight = true);
+    if (_spotlightResults.isEmpty) setState(() => _loadingSpotlight = true);
     try {
       final res = await liveApiGet(
         '/api/compare',
@@ -2497,10 +2908,25 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
       );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final rawList = (data['results'] as List<dynamic>? ?? []);
         setState(() {
-          _spotlightResults = (data['results'] as List<dynamic>? ?? []);
+          _spotlightResults = rawList;
           _spotlightImage = (data['canonical_image_url'] ?? '').toString();
         });
+        if (rawList.isNotEmpty) {
+          unawaited(() async {
+            final enriched = await enrichWithDeviceBlinkitLive(
+              results: rawList,
+              query: 'Amul Taaza Toned Milk 1L',
+              pincode: widget.pincode,
+              preferredStore: widget.preferredStore,
+              fallbackPackSize: '1L',
+            );
+            if (enriched != null && mounted) {
+              setState(() => _spotlightResults = enriched);
+            }
+          }());
+        }
       }
     } catch (_) {
     } finally {
@@ -3203,6 +3629,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     final uri = Uri.tryParse(url);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
     final platform = (item['platform'] ?? '').toString();
+    final initialSell = ((item['selling_price'] ?? 0) as num).round();
     final saveAmt = (item['cheapest_save_amount'] ?? item['savings'] ?? 0) as num;
     _trackSavingAndLearnStore(saveAmt, platform);
     Navigator.of(context).push(
@@ -3212,6 +3639,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           canonicalImageUrl: (item['canonical_image_url'] ?? item['image_url'] ?? '').toString(),
           pincode: _pincode,
           onAddToBasket: _addItemToBasket,
+          onLivePriceObserved: (_, newSell, __, ___) {
+            if (mounted && newSell.round() != initialSell) {
+              setState(() => _liveSyncTick += 1);
+            }
+          },
         ),
       ),
     );
@@ -4763,6 +5195,7 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
   final String canonicalImageUrl;
   final String pincode;
   final void Function(String title)? onAddToBasket;
+  final void Function(String platform, num sellingPrice, num mrp, String directUrl)? onLivePriceObserved;
 
   const SingleProductDirectBuyScreen({
     super.key,
@@ -4770,6 +5203,7 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
     required this.canonicalImageUrl,
     this.pincode = '482001',
     this.onAddToBasket,
+    this.onLivePriceObserved,
   });
 
   void _proceedToStoreCheckout(BuildContext context) {
@@ -4790,6 +5224,8 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
           matchedPrice: sellingPrice,
           mrpPrice: mrp,
           platform: platform,
+          pincode: pincode,
+          onLivePriceObserved: onLivePriceObserved,
         ),
       ),
     );
@@ -4989,16 +5425,18 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
                                   color: Color(0xFF047857),
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              Text(
-                                'MRP ₹$mrpNum',
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: Color(0xFF64748B),
-                                  decoration: TextDecoration.lineThrough,
+                              if (saveNum > 0) ...[
+                                const SizedBox(width: 8),
+                                Text(
+                                  'MRP ₹$mrpNum',
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFF64748B),
+                                    decoration: TextDecoration.lineThrough,
+                                  ),
                                 ),
-                              ),
+                              ],
                             ],
                           ),
                         ],
@@ -5010,7 +5448,7 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(
-                          'Save ₹$saveNum ($savePct%)',
+                          saveNum > 0 ? 'Save ₹$saveNum ($savePct%)' : 'Exact MRP Rate',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 11.5,
@@ -5125,6 +5563,8 @@ class InAppCheckoutScreen extends StatefulWidget {
   final String? matchedPrice;
   final String? mrpPrice;
   final String? platform;
+  final String pincode;
+  final void Function(String platform, num sellingPrice, num mrp, String directUrl)? onLivePriceObserved;
 
   const InAppCheckoutScreen({
     super.key,
@@ -5135,6 +5575,8 @@ class InAppCheckoutScreen extends StatefulWidget {
     this.matchedPrice,
     this.mrpPrice,
     this.platform,
+    this.pincode = '482001',
+    this.onLivePriceObserved,
   });
 
   @override
@@ -5145,14 +5587,27 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
   WebViewController? _controller;
   int _progress = 0;
   bool _hasValidUrl = false;
+  num? _livePrice;
+  num? _liveMrp;
+  String _livePageUrl = '';
+  int? _lastReportedPrice;
+  Timer? _inspectTimer1;
+  Timer? _inspectTimer2;
+
+  @override
+  void dispose() {
+    _inspectTimer1?.cancel();
+    _inspectTimer2?.cancel();
+    super.dispose();
+  }
 
   void _highlightExactProductMatch() {
     final ctrl = _controller;
     if (ctrl == null) return;
-    final targetPrice = (widget.matchedPrice ?? '').trim();
+    final activePrice = (_livePrice != null ? _livePrice!.round().toString() : (widget.matchedPrice ?? '')).trim();
     final targetPack = (widget.packSize ?? '').trim().toLowerCase();
-    if (targetPrice.isEmpty && targetPack.isEmpty) return;
-    final priceLit = jsonEncode('₹$targetPrice');
+    if (activePrice.isEmpty && targetPack.isEmpty) return;
+    final priceLit = jsonEncode('₹$activePrice');
     final packLit = jsonEncode(targetPack);
     final js = '''
       (function() {
@@ -5175,6 +5630,174 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
     ctrl.runJavaScript(js);
   }
 
+  void _scheduleLivePriceInspection() {
+    _inspectTimer1?.cancel();
+    _inspectTimer2?.cancel();
+    _inspectTimer1 = Timer(const Duration(milliseconds: 450), _inspectRenderedLivePrice);
+    _inspectTimer2 = Timer(const Duration(milliseconds: 1700), _inspectRenderedLivePrice);
+  }
+
+  Future<void> _inspectRenderedLivePrice() async {
+    final ctrl = _controller;
+    final prodTitle = (widget.productTitle ?? '').trim();
+    final plat = (widget.platform ?? '').trim();
+    if (ctrl == null || prodTitle.isEmpty || plat.isEmpty || !mounted) return;
+
+    final titleLit = jsonEncode(prodTitle.toLowerCase());
+    final packLit = jsonEncode((widget.packSize ?? '').trim().toLowerCase());
+    final js = '''
+      (function() {
+        try {
+          var rawTitle = $titleLit;
+          var rawPack = $packLit;
+          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
+          var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
+          var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
+            return w.length >= 2 && !stop[w];
+          });
+          if (!words.length) return null;
+
+          var packRef = rawPack || rawTitle;
+          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/i);
+          var tFam = null, tVal = 0;
+          if (pm) {
+            tVal = parseFloat(pm[1]);
+            var u = pm[2].toLowerCase();
+            if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
+            else if (u === 'g' || u === 'gm') { tFam = 'wt'; }
+            else if (u === 'l' || u === 'ltr') { tFam = 'vol'; tVal *= 1000; }
+            else if (u === 'ml') { tFam = 'vol'; }
+            else if (u === 'tb') { tFam = 'data'; tVal *= 1024; }
+            else if (u === 'gb') { tFam = 'data'; }
+          }
+
+          function checkPack(txtLow) {
+            if (!tFam || !tVal) return { ok: true, exact: false };
+            var re = /(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/gi;
+            var found = [], m;
+            while ((m = re.exec(txtLow)) !== null) {
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase(), ff = '';
+              if (uu === 'kg') { ff = 'wt'; v *= 1000; }
+              else if (uu === 'g' || uu === 'gm') { ff = 'wt'; }
+              else if (uu === 'l' || uu === 'ltr') { ff = 'vol'; v *= 1000; }
+              else if (uu === 'ml') { ff = 'vol'; }
+              else if (uu === 'tb') { ff = 'data'; v *= 1024; }
+              else if (uu === 'gb') { ff = 'data'; }
+              if (ff === tFam) found.push(v);
+            }
+            if (!found.length) return { ok: false, exact: false };
+            var hit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
+            return { ok: hit, exact: hit };
+          }
+
+          var els = document.querySelectorAll('article, li, section, a, div');
+          var best = null;
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            var txt = (el.innerText || '').trim();
+            if (txt.length < 8 || txt.length > 700) continue;
+            if (txt.indexOf('₹') === -1 && !/rs\\.?\\s*\\d/i.test(txt)) continue;
+            var low = txt.toLowerCase();
+            if (words[0].length >= 3 && low.indexOf(words[0]) === -1) continue;
+
+            var matched = 0;
+            for (var j = 0; j < words.length; j++) {
+              if (low.indexOf(words[j]) !== -1) matched++;
+            }
+            var req = words.length <= 2 ? words.length : Math.ceil(words.length * 0.65);
+            if (matched < req) continue;
+
+            var pk = checkPack(low);
+            if (!pk.ok) continue;
+
+            var cleaned = txt
+              .replace(/save\\s*(?:₹|rs\\.?)\\s*\\d[\\d,]*/gi, ' ')
+              .replace(/(?:₹|rs\\.?)\\s*\\d[\\d,]*\\s*off/gi, ' ')
+              .replace(/(?:above|over|min(?:imum)?|free[^\\n]{0,20})\\s*(?:₹|rs\\.?)\\s*\\d[\\d,]*/gi, ' ');
+            var priceMatches = cleaned.match(/(?:₹|rs\\.?\\s*)(\\d[\\d,]*(?:\\.\\d{1,2})?)/gi);
+            if (!priceMatches || priceMatches.length > 5) continue;
+
+            var nums = [];
+            for (var k = 0; k < priceMatches.length; k++) {
+              var n = parseFloat(priceMatches[k].replace(/[^0-9.]/g, ''));
+              if (n >= 1 && n <= 500000) nums.push(n);
+            }
+            if (!nums.length) continue;
+
+            var struckMrp = 0;
+            var mrpEls = el.querySelectorAll('del, s, [style*="line-through"]');
+            for (var r = 0; r < mrpEls.length; r++) {
+              var mt = (mrpEls[r].innerText || '').replace(/[^0-9.]/g, '');
+              var mv = parseFloat(mt);
+              if (mv >= nums[0] && mv <= 500000) struckMrp = Math.max(struckMrp, mv);
+            }
+
+            var sell = nums[0];
+            var mrp = Math.max(sell, struckMrp || (nums.length > 1 && nums[1] >= sell ? nums[1] : sell));
+            var sc = (matched * 25) + (pk.exact ? 40 : 0) - Math.floor(txt.length / 45);
+            if (!best || sc > best.sc || (sc === best.sc && txt.length < best.len)) {
+              best = { sc: sc, len: txt.length, selling: sell, mrp: mrp, url: window.location.href };
+            }
+          }
+          return best ? JSON.stringify({ selling: best.selling, mrp: best.mrp, url: best.url }) : null;
+        } catch (e) {
+          return null;
+        }
+      })();
+    ''';
+
+    try {
+      dynamic raw = await ctrl.runJavaScriptReturningResult(js);
+      if (!mounted || raw == null || raw == 'null') return;
+      if (raw is String) {
+        raw = raw.trim();
+        if (raw.isEmpty || raw == 'null') return;
+        raw = jsonDecode(raw);
+        if (raw is String) raw = jsonDecode(raw);
+      }
+      if (raw is! Map) return;
+      final sellRaw = raw['selling'];
+      final mrpRaw = raw['mrp'];
+      final num? sell = sellRaw is num ? sellRaw : num.tryParse(sellRaw?.toString() ?? '');
+      final num mrp = (mrpRaw is num ? mrpRaw : num.tryParse(mrpRaw?.toString() ?? '')) ?? (sell ?? 0);
+      if (sell == null || sell < 1 || sell > 500000) return;
+
+      final baseline = num.tryParse((widget.matchedPrice ?? '').replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0;
+      if (baseline > 0 && (sell < baseline * 0.25 || sell > baseline * 4.0)) return;
+
+      final obsUrl = (raw['url'] ?? widget.url).toString();
+      final sellRound = sell.round();
+      final mrpRound = max(sellRound, mrp.round());
+      final changed = _livePrice?.round() != sellRound || _liveMrp?.round() != mrpRound;
+
+      if (changed && mounted) {
+        setState(() {
+          _livePrice = sellRound;
+          _liveMrp = mrpRound;
+          _livePageUrl = obsUrl;
+        });
+        _highlightExactProductMatch();
+        widget.onLivePriceObserved?.call(plat, sellRound, mrpRound, obsUrl);
+      }
+
+      if (_lastReportedPrice != sellRound) {
+        _lastReportedPrice = sellRound;
+        unawaited(
+          reportObservedLivePrice(
+            pincode: widget.pincode,
+            platform: plat,
+            query: prodTitle,
+            productName: prodTitle,
+            packSize: (widget.packSize ?? '1 Pack').trim(),
+            sellingPrice: sellRound,
+            mrp: mrpRound,
+            directUrl: obsUrl,
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
@@ -5191,6 +5814,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
             },
             onPageFinished: (_) {
               _highlightExactProductMatch();
+              _scheduleLivePriceInspection();
             },
             onNavigationRequest: (NavigationRequest req) {
               final uri = Uri.tryParse(req.url);
@@ -5211,15 +5835,44 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hasMatchedInfo = (widget.productTitle ?? '').isNotEmpty && (widget.matchedPrice ?? '').isNotEmpty;
+    final hasMatchedInfo = (widget.productTitle ?? '').isNotEmpty && ((widget.matchedPrice ?? '').isNotEmpty || _livePrice != null);
+    final displaySell = _livePrice != null ? _livePrice!.round().toString() : (widget.matchedPrice ?? '');
+    final packSuffix = (widget.packSize ?? '').trim().isNotEmpty ? ' (${widget.packSize})' : '';
+    final appBarTitle = (_livePrice != null && (widget.platform ?? '').isNotEmpty)
+        ? '${widget.platform} · ₹$displaySell$packSuffix'
+        : widget.title;
+    final storeVerifiedDiffers = _livePrice != null && (widget.matchedPrice ?? '').trim() != displaySell;
+
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0A1E3D),
         foregroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
-        title: Text(
-          widget.title,
-          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: Colors.white),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                appBarTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: Colors.white),
+              ),
+            ),
+            if (_livePrice != null) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF059669),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Text(
+                  'LIVE',
+                  style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w900, color: Colors.white),
+                ),
+              ),
+            ],
+          ],
         ),
         actions: [
           IconButton(
@@ -5240,7 +5893,8 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           IconButton(
             tooltip: 'Open in Store App',
             onPressed: () {
-              final uri = Uri.tryParse(widget.url);
+              final target = _livePageUrl.isNotEmpty ? _livePageUrl : widget.url;
+              final uri = Uri.tryParse(target);
               if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
                 launchUrl(uri, mode: LaunchMode.externalApplication);
               }
@@ -5297,9 +5951,13 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
                             ),
                           ),
                           Text(
-                            'Jhatpat Matched Price: ₹${widget.matchedPrice} on ${widget.platform ?? 'Store'}',
-                            style: const TextStyle(
-                              color: Color(0xFFF7C948),
+                            _livePrice != null
+                                ? (storeVerifiedDiffers
+                                    ? 'Live Store Price: ₹$displaySell on ${widget.platform ?? 'Store'} (synced)'
+                                    : 'Live Verified: ₹$displaySell on ${widget.platform ?? 'Store'}')
+                                : 'Jhatpat Matched Price: ₹$displaySell on ${widget.platform ?? 'Store'}',
+                            style: TextStyle(
+                              color: _livePrice != null ? const Color(0xFF34D399) : const Color(0xFFF7C948),
                               fontSize: 11.5,
                               fontWeight: FontWeight.w800,
                             ),
@@ -5310,7 +5968,8 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
                     const SizedBox(width: 8),
                     FilledButton(
                       onPressed: () {
-                        final uri = Uri.tryParse(widget.url);
+                        final target = _livePageUrl.isNotEmpty ? _livePageUrl : widget.url;
+                        final uri = Uri.tryParse(target);
                         if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
                       },
                       style: FilledButton.styleFrom(
@@ -5451,6 +6110,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   bool _showSuggestions = false;
   Timer? _suggestDebounce;
   String _sharedSourceLabel = '';
+  int _compareGeneration = 0;
 
   static const List<Map<String, String>> _categories = [
     {'id': 'all', 'label': 'All'},
@@ -6151,6 +6811,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           } catch (_) {}
         }
 
+        final myGen = ++_compareGeneration;
         setState(() {
           _results = rawResults;
           _canonicalImageUrl = canonicalImg;
@@ -6160,6 +6821,21 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           _suggestedProducts = rawSuggestions;
           _foodQuickLinks = rawFoodLinks;
         });
+        if (rawResults.isNotEmpty) {
+          final fallbackPack = (decoded['pack_size'] ?? '').toString();
+          unawaited(() async {
+            final enriched = await enrichWithDeviceBlinkitLive(
+              results: rawResults,
+              query: activeQuery,
+              pincode: safePin,
+              preferredStore: widget.preferredStore,
+              fallbackPackSize: fallbackPack,
+            );
+            if (enriched != null && mounted && _compareGeneration == myGen) {
+              setState(() => _results = enriched);
+            }
+          }());
+        }
         if (countForAd && _results.isNotEmpty) {
           widget.onSearchCompleted();
         }
@@ -6204,6 +6880,20 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           canonicalImageUrl: _canonicalImageUrl,
           pincode: activePin,
           onAddToBasket: (title) => widget.onAddToBasket(title),
+          onLivePriceObserved: (plat, newSell, newMrp, obsUrl) {
+            if (!mounted) return;
+            setState(() {
+              _results = applyObservedRateToResultList(
+                _results,
+                platform: plat,
+                sellingPrice: newSell,
+                mrp: newMrp,
+                directUrl: obsUrl,
+                preferredStore: widget.preferredStore,
+                source: 'live_observed',
+              );
+            });
+          },
         ),
       ),
     );
