@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1090393388086",
+    "project_id": "jhatpatcompare",
+    "storage_bucket": "jhatpatcompare.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1090393388086:android:a6eee3da5d2ba54fe39497",
+        "android_client_info": {
+          "package_name": "com.jhatpatcompare.jhatpat_compare"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCDBD1Ygwf12KKvkWNp9MHNjm-0goAM-7M"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

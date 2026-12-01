@@ -1223,8 +1223,23 @@ bool isVersionOlder(String current, String latest) {
   return false;
 }
 
+@pragma('vm:entry-point')
+Future<void> jhatpatFirebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  try {
+    await Firebase.initializeApp();
+  } catch (_) {
+    // Gracefully ignored if Admin build omits google-services.json
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await Firebase.initializeApp();
+    FirebaseMessaging.onBackgroundMessage(jhatpatFirebaseMessagingBackgroundHandler);
+  } catch (_) {
+    // Gracefully ignored when google-services.json is intentionally excluded (Admin APK)
+  }
   runApp(const JhatpatCompareApp());
   AdMobStatusLogger.ensureInitialized();
 }
@@ -5438,6 +5453,16 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       onUpdateNotificationTap: () {
         _checkForAppUpdates(userInitiated: true);
       },
+      onDealNotificationTap: (searchQuery, dealUrl) async {
+        if (searchQuery.trim().isNotEmpty) {
+          _triggerCompareFromHome(searchQuery.trim());
+        } else if (dealUrl.startsWith('http')) {
+          final uri = Uri.tryParse(dealUrl);
+          if (uri != null) {
+            await launchUrl(uri, mode: LaunchMode.externalApplication);
+          }
+        }
+      },
     );
 
     if (_authToken != null) {
@@ -6647,6 +6672,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         liveSyncTick: _liveSyncTick,
         onBeforeVoucherOpen: _handleBeforeVoucherOpen,
         isHindi: _isHindi,
+        pincode: _pincode,
+        onSearchDeal: (q) => _triggerCompareFromHome(q),
         onOpenProfile: () => setState(() => _selectedIndex = 3),
       ),
       ReferralWalletTab(
@@ -6807,8 +6834,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                     Expanded(
                       child: Text(
                         _isHindi
-                            ? '⚡ झटपट वाउचर स्टोर: Blinkit, Zepto और Swiggy कार्ड्स पर बचत!'
-                            : '⚡ Jhatpat Voucher Deals: Instant savings on Blinkit, Zepto & Swiggy!',
+                            ? '⚡ लाइव वेरिफाइड डील्स: Amazon, Flipkart, Myntra, Blinkit व Zepto!'
+                            : '⚡ Verified Live Deals & Coupons: Amazon, Flipkart, Blinkit & Zepto!',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -9919,6 +9946,8 @@ class VoucherStoreTab extends StatefulWidget {
   final int liveSyncTick;
   final void Function(VoidCallback proceed) onBeforeVoucherOpen;
   final bool isHindi;
+  final String pincode;
+  final ValueChanged<String>? onSearchDeal;
   final VoidCallback? onOpenProfile;
 
   const VoucherStoreTab({
@@ -9926,6 +9955,8 @@ class VoucherStoreTab extends StatefulWidget {
     required this.liveSyncTick,
     required this.onBeforeVoucherOpen,
     this.isHindi = false,
+    this.pincode = '482001',
+    this.onSearchDeal,
     this.onOpenProfile,
   });
 
@@ -9936,6 +9967,7 @@ class VoucherStoreTab extends StatefulWidget {
 class _VoucherStoreTabState extends State<VoucherStoreTab> {
   late final Razorpay _razorpay;
   List<dynamic> _vouchers = [];
+  List<Map<String, dynamic>> _verifiedDeals = [];
   bool _loading = true;
   int? _activeVoucherId;
   String _selectedVoucherFilter = 'All Offers';
@@ -9963,17 +9995,60 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
     super.dispose();
   }
 
+  static bool isVerifiedLiveOfferCard(Map<String, dynamic> d) {
+    if (d['verified'] != true || d['in_stock'] != true) return false;
+    final title = (d['title'] ?? '').toString().toLowerCase();
+    final desc = (d['description'] ?? '').toString().toLowerCase();
+    if (title.isEmpty ||
+        title.contains('artibus') ||
+        desc.contains('artibus') ||
+        title.contains('placeholder') ||
+        title.contains('dummy')) {
+      return false;
+    }
+    final store = (d['store'] ?? d['platform'] ?? '').toString().toLowerCase();
+    const allowed = ['amazon', 'flipkart', 'myntra', 'meesho', 'bigbasket', 'blinkit', 'zepto'];
+    if (!allowed.any((s) => store.contains(s))) return false;
+    if ((d['deal_type'] ?? '').toString() == 'price_drop') {
+      final sell = (d['selling_price'] as num?)?.toDouble() ?? 0.0;
+      final mrp = (d['mrp'] as num?)?.toDouble() ?? 0.0;
+      if (d['is_live_price'] != true || sell <= 0 || mrp <= sell) return false;
+    }
+    final url = (d['affiliate_url'] ?? '').toString().trim();
+    return url.startsWith('http://') || url.startsWith('https://');
+  }
+
   Future<void> _loadVouchers() async {
     setState(() => _loading = true);
     try {
-      final res = await liveApiGet('/api/vouchers', timeout: const Duration(seconds: 10));
-      if (res.statusCode == 200) {
-        final decoded = jsonDecode(res.body);
+      final results = await Future.wait([
+        liveApiGet('/api/vouchers', timeout: const Duration(seconds: 10))
+            .catchError((_) => http.Response('{}', 500)),
+        liveApiGet(
+          '/api/deals/live',
+          query: {'pincode': widget.pincode, 'limit': '30'},
+          timeout: const Duration(seconds: 12),
+        ).catchError((_) => http.Response('{}', 500)),
+      ]);
+      final vRes = results[0];
+      final dRes = results[1];
+      if (vRes.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(vRes.body);
         if (decoded is Map<String, dynamic>) {
           setState(() => _vouchers = (decoded['vouchers'] as List<dynamic>? ?? []));
         } else if (decoded is List) {
           setState(() => _vouchers = decoded);
         }
+      }
+      if (dRes.statusCode == 200 && mounted) {
+        final dDecoded = jsonDecode(dRes.body) as Map<String, dynamic>;
+        final rawDeals = (dDecoded['deals'] as List<dynamic>? ?? []);
+        final valid = rawDeals
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where(isVerifiedLiveOfferCard)
+            .toList();
+        setState(() => _verifiedDeals = valid);
       }
     } catch (_) {}
     if (mounted) setState(() => _loading = false);
@@ -10328,6 +10403,244 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                         ),
                       );
                     }),
+
+                  const SizedBox(height: 10),
+                  // VERIFIED LIVE STORE DEALS & CUELINKS COUPONS
+                  Row(
+                    children: [
+                      const Icon(Icons.verified_rounded, color: kEmeraldSave, size: 18),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          widget.isHindi
+                              ? 'वेरिफाइड लाइव डील्स और कूपन्स (7 स्टोर्स)'
+                              : 'Verified Live Deals & Coupons (7 Stores)',
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w900,
+                            color: kNavyPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Builder(
+                    builder: (_) {
+                      final filteredLive = _verifiedDeals.where((d) {
+                        if (_selectedVoucherFilter == 'All Offers') return true;
+                        final cat = (d['category'] ?? '').toString().toLowerCase();
+                        final store = (d['store'] ?? '').toString().toLowerCase();
+                        if (_selectedVoucherFilter == 'Grocery') {
+                          return cat == 'grocery' ||
+                              store.contains('blinkit') ||
+                              store.contains('zepto') ||
+                              store.contains('bigbasket');
+                        }
+                        if (_selectedVoucherFilter == 'Shopping') {
+                          return cat != 'grocery' ||
+                              store.contains('amazon') ||
+                              store.contains('flipkart') ||
+                              store.contains('myntra') ||
+                              store.contains('meesho');
+                        }
+                        return false;
+                      }).toList();
+                      if (filteredLive.isEmpty) {
+                        return Container(
+                          padding: const EdgeInsets.all(14),
+                          margin: const EdgeInsets.only(bottom: 10),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                          ),
+                          child: Text(
+                            widget.isHindi
+                                ? 'इस श्रेणी में अभी कोई वेरिफाइड लाइव डील या कूपन सक्रिय नहीं है। रीफ्रेश करने के लिए नीचे खींचें।'
+                                : 'No verified live price drops or Cuelinks coupons active in this filter right now. Pull down to refresh.',
+                            style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                          ),
+                        );
+                      }
+                      return Column(
+                        children: filteredLive.map((d) {
+                          final store = (d['store'] ?? d['platform'] ?? 'Store').toString();
+                          final title = (d['title'] ?? '').toString();
+                          final desc = (d['description'] ?? '').toString();
+                          final code = (d['code'] ?? d['coupon_code'] ?? '').toString().trim();
+                          final dealType = (d['deal_type'] ?? '').toString();
+                          final affUrl = (d['affiliate_url'] ?? '').toString().trim();
+                          final sell = (d['selling_price'] as num?)?.toDouble() ?? 0.0;
+                          final mrp = (d['mrp'] as num?)?.toDouble() ?? 0.0;
+                          final pct = (d['discount_pct'] as num?)?.toDouble() ?? 0.0;
+                          final searchQ = (d['deep_link_query'] ?? title).toString().trim();
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: const Color(0xFFD1FAE5)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    buildJhatpatStoreBadge(
+                                      store,
+                                      parseHexColor((d['brand_color'] ?? '#059669').toString()),
+                                      size: 36,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            title,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: kNavyPrimary,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '$store · Verified In-Stock',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                              color: kEmeraldSave,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (pct > 0)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: kGoldAccent,
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          '${pct.toStringAsFixed(0)}% OFF',
+                                          style: const TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w900,
+                                            color: kNavyPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                if (dealType == 'price_drop' && sell > 0 && mrp > sell) ...[
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '₹${sell.toStringAsFixed(0)}',
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w900,
+                                          color: kEmeraldSave,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '₹${mrp.toStringAsFixed(0)}',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          decoration: TextDecoration.lineThrough,
+                                          color: Color(0xFF94A3B8),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        'Save ₹${(mrp - sell).toStringAsFixed(0)}',
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800,
+                                          color: kNavyPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ] else if (desc.isNotEmpty) ...[
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    desc,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 11.5, color: Color(0xFF475569)),
+                                  ),
+                                ],
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    if (code.isNotEmpty)
+                                      OutlinedButton.icon(
+                                        onPressed: () {
+                                          Clipboard.setData(ClipboardData(text: code));
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(content: Text('Copied coupon code: $code')),
+                                          );
+                                        },
+                                        style: OutlinedButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                          minimumSize: const Size(0, 30),
+                                        ),
+                                        icon: const Icon(Icons.copy_rounded, size: 14),
+                                        label: Text(
+                                          code,
+                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900),
+                                        ),
+                                      ),
+                                    if (dealType == 'price_drop' && widget.onSearchDeal != null && searchQ.isNotEmpty)
+                                      OutlinedButton(
+                                        onPressed: () => widget.onSearchDeal!(searchQ),
+                                        style: OutlinedButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                          minimumSize: const Size(0, 30),
+                                        ),
+                                        child: const Text(
+                                          'Compare Live',
+                                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                                        ),
+                                      ),
+                                    if (affUrl.startsWith('http'))
+                                      FilledButton(
+                                        onPressed: () {
+                                          final uri = Uri.tryParse(affUrl);
+                                          if (uri != null) {
+                                            launchUrl(uri, mode: LaunchMode.externalApplication);
+                                          }
+                                        },
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: kNavyPrimary,
+                                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                                          minimumSize: const Size(0, 30),
+                                        ),
+                                        child: const Text(
+                                          'Grab Deal →',
+                                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                      );
+                    },
+                  ),
 
                   const SizedBox(height: 6),
                   // Bottom Pro Upsell Navy Card (Matches Bottom of Screen 3)
@@ -11231,6 +11544,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   final TextEditingController _rapidKeyCtrl = TextEditingController();
   final TextEditingController _cuelinksPubCtrl = TextEditingController();
   final TextEditingController _cuelinksKeyCtrl = TextEditingController();
+  final TextEditingController _firebaseSaCtrl = TextEditingController();
   final TextEditingController _markupValCtrl = TextEditingController(text: '0');
   final TextEditingController _mrpExtraCtrl = TextEditingController(text: '0');
 
@@ -11317,6 +11631,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _rapidKeyCtrl.dispose();
     _cuelinksPubCtrl.dispose();
     _cuelinksKeyCtrl.dispose();
+    _firebaseSaCtrl.dispose();
     _markupValCtrl.dispose();
     _mrpExtraCtrl.dispose();
     _rzpKeyIdCtrl.dispose();
@@ -11842,6 +12157,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           'Update Cuelinks API Key (Status: ${secrets['cuelinks'] ?? 'none'})',
           obscure: true,
         ),
+        _buildField(
+          _firebaseSaCtrl,
+          'Update Firebase Service Account JSON (Status: ${secrets['firebase_fcm'] ?? 'none'})',
+          obscure: true,
+        ),
         _buildChoiceRow(
           'Price Markup Mode',
           const [MapEntry('flat', 'Flat ₹ Add'), MapEntry('percent', 'Percent % Add')],
@@ -11861,6 +12181,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                       'cuelinks_pub_id': _cuelinksPubCtrl.text.trim(),
                       'rapidapi_key': _rapidKeyCtrl.text.trim(),
                       'cuelinks_api_key': _cuelinksKeyCtrl.text.trim(),
+                      'firebase_sa_json': _firebaseSaCtrl.text.trim(),
                       'markup_type': _markupType,
                       'markup_value': double.tryParse(_markupValCtrl.text.trim()) ?? 0.0,
                       'fake_mrp_extra': double.tryParse(_mrpExtraCtrl.text.trim()) ?? 0.0,
@@ -11871,6 +12192,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                   );
                   _rapidKeyCtrl.clear();
                   _cuelinksKeyCtrl.clear();
+                  _firebaseSaCtrl.clear();
                 },
           style: FilledButton.styleFrom(
             backgroundColor: const Color(0xFF059669),
@@ -12563,15 +12885,55 @@ class JhatpatNotificationService {
   final FlutterLocalNotificationsPlugin _local = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
   VoidCallback? _onUpdateNotificationTap;
+  void Function(String searchQuery, String dealUrl)? _onDealNotificationTap;
   String? fcmToken;
+
+  Future<void> _syncFcmTokenToBackend({
+    required String baseUrl,
+    required String deviceId,
+    required String pincode,
+    required String token,
+  }) async {
+    if (token.trim().isEmpty) return;
+    fcmToken = token.trim();
+    try {
+      await http
+          .post(
+            Uri.parse('$baseUrl/api/notifications/register-token'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'device_id': deviceId,
+              'fcm_token': fcmToken,
+              'pincode': pincode,
+              'platform': 'android',
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {}
+  }
+
+  void _dispatchNotificationTapPayload(Map<String, dynamic> data) {
+    final msgType = (data['type'] ?? '').toString().trim();
+    final query = (data['deep_link_query'] ?? data['search_query'] ?? '').toString().trim();
+    final dealUrl = (data['deep_link_url'] ?? data['deal_url'] ?? '').toString().trim();
+    if (msgType == 'app_update' || query == '__APP_UPDATE__') {
+      _onUpdateNotificationTap?.call();
+      return;
+    }
+    if (query.isNotEmpty || dealUrl.startsWith('http')) {
+      _onDealNotificationTap?.call(query, dealUrl);
+    }
+  }
 
   Future<void> init({
     required String baseUrl,
     required String deviceId,
     String pincode = '482001',
     VoidCallback? onUpdateNotificationTap,
+    void Function(String searchQuery, String dealUrl)? onDealNotificationTap,
   }) async {
     _onUpdateNotificationTap = onUpdateNotificationTap;
+    _onDealNotificationTap = onDealNotificationTap;
     if (_initialized) return;
     _initialized = true;
 
@@ -12581,74 +12943,99 @@ class JhatpatNotificationService {
       await _local.initialize(
         initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse resp) {
-          if (resp.payload == '__APP_UPDATE__') {
+          final rawPayload = (resp.payload ?? '').trim();
+          if (rawPayload == '__APP_UPDATE__') {
             _onUpdateNotificationTap?.call();
+            return;
+          }
+          if (rawPayload.startsWith('{')) {
+            try {
+              final decoded = jsonDecode(rawPayload) as Map<String, dynamic>;
+              _dispatchNotificationTapPayload(decoded);
+            } catch (_) {}
           }
         },
       );
       final androidPlugin =
           _local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       await androidPlugin?.requestNotificationsPermission();
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          'jhatpat_deals_channel',
+          'JhatpatCompare Deal Alerts',
+          description: 'Live price drops, app updates, and daily deal broadcasts',
+          importance: Importance.high,
+          playSound: true,
+        ),
+      );
     } catch (_) {}
 
-    // Safe Firebase init — never crashes if google-services.json is absent
+    // Safe Firebase init — never crashes when google-services.json is absent (Admin APK)
     try {
-      await Firebase.initializeApp();
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp();
+      }
       final messaging = FirebaseMessaging.instance;
       await messaging.requestPermission(alert: true, badge: true, sound: true);
+      await messaging.setForegroundNotificationPresentationOptions(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
       try {
         await messaging.subscribeToTopic('jhatpat_deals');
       } catch (_) {}
 
       final token = await messaging.getToken();
       if (token != null && token.isNotEmpty) {
-        fcmToken = token;
-        try {
-          await http
-              .post(
-                Uri.parse('$baseUrl/api/notifications/register-token'),
-                headers: {'Content-Type': 'application/json'},
-                body: jsonEncode({
-                  'device_id': deviceId,
-                  'fcm_token': token,
-                  'pincode': pincode,
-                  'platform': 'android',
-                }),
-              )
-              .timeout(const Duration(seconds: 8));
-        } catch (_) {}
+        await _syncFcmTokenToBackend(
+          baseUrl: baseUrl,
+          deviceId: deviceId,
+          pincode: pincode,
+          token: token,
+        );
       }
+
+      messaging.onTokenRefresh.listen((newToken) {
+        _syncFcmTokenToBackend(
+          baseUrl: baseUrl,
+          deviceId: deviceId,
+          pincode: pincode,
+          token: newToken,
+        );
+      });
 
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
         final msgType = (message.data['type'] ?? '').toString();
         final title = message.notification?.title ?? 'JhatpatCompare Deal Alert ⚡';
-        final body = message.notification?.body ?? 'Fresh price drop available near you!';
+        final body = message.notification?.body ?? 'Fresh verified price drop available!';
         if (msgType == 'app_update' || message.data['deep_link_query'] == '__APP_UPDATE__') {
           showLocalAlert(title: title, body: body, payload: '__APP_UPDATE__');
           _onUpdateNotificationTap?.call();
         } else {
-          showLocalAlert(title: title, body: body);
+          showLocalAlert(
+            title: title,
+            body: body,
+            payload: jsonEncode(message.data),
+          );
         }
       });
 
       FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-        if (message.data['type'] == 'app_update' || message.data['deep_link_query'] == '__APP_UPDATE__') {
-          _onUpdateNotificationTap?.call();
-        }
+        _dispatchNotificationTapPayload(Map<String, dynamic>.from(message.data));
       });
 
       final initialMsg = await messaging.getInitialMessage();
-      if (initialMsg != null &&
-          (initialMsg.data['type'] == 'app_update' || initialMsg.data['deep_link_query'] == '__APP_UPDATE__')) {
+      if (initialMsg != null) {
         Future.delayed(const Duration(milliseconds: 500), () {
-          _onUpdateNotificationTap?.call();
+          _dispatchNotificationTapPayload(Map<String, dynamic>.from(initialMsg.data));
         });
       }
     } catch (_) {
-      // Gracefully ignore when google-services.json is not yet configured
+      // Gracefully ignore when google-services.json is not configured (Admin APK)
     }
 
-    // Fallback poll of latest backend notification broadcast so users get alerts even without FCM
+    // Fallback poll of latest backend notification broadcast so users get alerts reliably
     _checkLatestBackendBroadcast(baseUrl);
   }
 
@@ -12941,7 +13328,9 @@ class DealsNotificationsScreen extends StatefulWidget {
 
 class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
   bool _loading = true;
+  bool _showLiveVerifiedTab = true;
   List<Map<String, dynamic>> _items = [];
+  List<Map<String, dynamic>> _liveDeals = [];
 
   @override
   void initState() {
@@ -12952,14 +13341,41 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final res = await http
-          .get(Uri.parse('${widget.baseUrl}/api/notifications'))
-          .timeout(const Duration(seconds: 10));
+      final results = await Future.wait([
+        http
+            .get(Uri.parse('${widget.baseUrl}/api/notifications'))
+            .timeout(const Duration(seconds: 10))
+            .catchError((_) => http.Response('{}', 500)),
+        http
+            .get(Uri.parse('${widget.baseUrl}/api/deals/live?limit=40'))
+            .timeout(const Duration(seconds: 12))
+            .catchError((_) => http.Response('{}', 500)),
+      ]);
+      final res = results[0];
+      final liveRes = results[1];
       if (res.statusCode == 200 && mounted) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         final raw = (decoded['notifications'] as List<dynamic>? ?? []);
         setState(() {
-          _items = raw.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+          _items = raw
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .where((e) => !(e['title'] ?? '').toString().toLowerCase().contains('artibus'))
+              .toList();
+        });
+      }
+      if (liveRes.statusCode == 200 && mounted) {
+        final decoded = jsonDecode(liveRes.body) as Map<String, dynamic>;
+        final rawDeals = (decoded['deals'] as List<dynamic>? ?? []);
+        setState(() {
+          _liveDeals = rawDeals
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .where(_VoucherStoreTabState.isVerifiedLiveOfferCard)
+              .toList();
+          if (_liveDeals.isEmpty && _items.isNotEmpty) {
+            _showLiveVerifiedTab = false;
+          }
         });
       }
     } catch (_) {
@@ -12970,13 +13386,15 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final activeList = _showLiveVerifiedTab ? _liveDeals : _items;
     return Scaffold(
+      backgroundColor: kScaffoldBg,
       appBar: AppBar(
         backgroundColor: kNavyPrimary,
         foregroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
         title: Text(
-          widget.isHindi ? 'डील अलर्ट्स और ऑफर' : 'Deal Alerts & Broadcasts',
+          widget.isHindi ? 'डील अलर्ट्स और लाइव ऑफ़र' : 'Deal Alerts & Live Offers',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
         ),
         actions: [
@@ -12997,140 +13415,289 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator(color: Color(0xFF059669)))
-          : _items.isEmpty
-              ? Center(
-                  child: Text(
-                    widget.isHindi ? 'अभी कोई नया अलर्ट नहीं है।' : 'No deal alerts right now.',
-                    style: const TextStyle(color: Color(0xFF64748B)),
-                  ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.all(14),
-                  itemCount: _items.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (_, idx) {
-                    final n = _items[idx];
-                    final title = (n['title'] ?? 'Hot Deal').toString();
-                    final body = (n['message'] ?? n['body'] ?? '').toString();
-                    final searchQ = (n['deep_link_query'] ?? n['search_query'] ?? '').toString().trim();
-                    final dealUrl = (n['deep_link_url'] ?? n['deal_url'] ?? '').toString().trim();
-                    void handleNotificationTap() {
-                      if (searchQ == '__APP_UPDATE__') {
-                        Navigator.of(context).pop();
-                        if (widget.onTriggerUpdate != null) {
-                          widget.onTriggerUpdate!();
-                        } else if (dealUrl.startsWith('http')) {
-                          final uri = Uri.tryParse(dealUrl);
-                          if (uri != null) {
-                            launchUrl(uri, mode: LaunchMode.externalApplication);
-                          }
-                        }
-                      } else if (searchQ.isNotEmpty) {
-                        Navigator.of(context).pop();
-                        widget.onSearchDeal(searchQ);
-                      } else if (dealUrl.startsWith('http')) {
-                        final uri = Uri.tryParse(dealUrl);
-                        if (uri != null) {
-                          launchUrl(uri, mode: LaunchMode.externalApplication);
-                        }
-                      } else {
-                        Navigator.of(context).pop();
-                        widget.onSearchDeal(title);
-                      }
-                    }
-
-                    return Material(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                      child: InkWell(
-                        onTap: handleNotificationTap,
-                        borderRadius: BorderRadius.circular(14),
-                        child: Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: const Color(0xFFE2E8F0)),
+          : Column(
+              children: [
+                Container(
+                  color: Colors.white,
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: ChoiceChip(
+                          label: Center(
+                            child: Text(
+                              widget.isHindi
+                                  ? 'वेरिफाइड डील्स (${_liveDeals.length})'
+                                  : 'Verified Live Deals (${_liveDeals.length})',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                            ),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.all(7),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFECFDF5),
-                                      borderRadius: BorderRadius.circular(9),
-                                    ),
-                                    child: const Icon(
-                                      Icons.notifications_active_rounded,
-                                      color: Color(0xFF059669),
-                                      size: 18,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      title,
-                                      style: const TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w800,
-                                        color: Color(0xFF0F172A),
-                                      ),
-                                    ),
-                                  ),
-                                  const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8), size: 20),
-                                ],
-                              ),
-                              if (body.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Text(
-                                  body,
-                                  style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
-                                ),
-                              ],
-                              const SizedBox(height: 10),
-                              Row(
-                                children: [
-                                  FilledButton.icon(
-                                    onPressed: handleNotificationTap,
-                                    style: FilledButton.styleFrom(
-                                      backgroundColor: const Color(0xFF059669),
-                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                    ),
-                                    icon: Icon(searchQ == '__APP_UPDATE__' ? Icons.system_update_rounded : Icons.search, size: 16),
-                                    label: Text(
-                                      searchQ == '__APP_UPDATE__'
-                                          ? (widget.isHindi ? 'अभी अपडेट करें' : 'Update App')
-                                          : (widget.isHindi ? 'डील तुलना करें' : 'Compare Deal'),
-                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                                    ),
-                                  ),
-                                  if (dealUrl.startsWith('http')) ...[
-                                    const SizedBox(width: 8),
-                                    OutlinedButton.icon(
-                                      onPressed: () {
-                                        final uri = Uri.tryParse(dealUrl);
-                                        if (uri != null) {
-                                          launchUrl(uri, mode: LaunchMode.externalApplication);
-                                        }
-                                      },
-                                      icon: const Icon(Icons.open_in_new, size: 15),
-                                      label: Text(
-                                        widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
-                                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ],
-                          ),
+                          selected: _showLiveVerifiedTab,
+                          selectedColor: kGoldAccent,
+                          onSelected: (_) => setState(() => _showLiveVerifiedTab = true),
                         ),
                       ),
-                    );
-                  },
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ChoiceChip(
+                          label: Center(
+                            child: Text(
+                              widget.isHindi
+                                  ? 'अलर्ट इनबॉक्स (${_items.length})'
+                                  : 'Alerts Inbox (${_items.length})',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                          selected: !_showLiveVerifiedTab,
+                          selectedColor: kGoldAccent,
+                          onSelected: (_) => setState(() => _showLiveVerifiedTab = false),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
+                Expanded(
+                  child: activeList.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              _showLiveVerifiedTab
+                                  ? (widget.isHindi
+                                      ? 'अभी कोई वेरिफाइड लाइव डील या कूपन सक्रिय नहीं है।'
+                                      : 'No verified live deals or active store coupons right now. Tap refresh to check again.')
+                                  : (widget.isHindi
+                                      ? 'अभी कोई नया अलर्ट नहीं है।'
+                                      : 'No deal alerts right now.'),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Color(0xFF64748B)),
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.all(14),
+                          itemCount: activeList.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 10),
+                          itemBuilder: (_, idx) {
+                            final n = activeList[idx];
+                            final title = (n['title'] ?? 'Verified Deal').toString();
+                            final body = (n['message'] ?? n['body'] ?? n['description'] ?? '').toString();
+                            final searchQ = (n['deep_link_query'] ?? n['search_query'] ?? '').toString().trim();
+                            final dealUrl = (n['deep_link_url'] ?? n['deal_url'] ?? n['affiliate_url'] ?? '').toString().trim();
+                            final couponCode = (n['code'] ?? n['coupon_code'] ?? '').toString().trim();
+                            final storeName = (n['store'] ?? n['platform'] ?? '').toString().trim();
+                            final sell = (n['selling_price'] as num?)?.toDouble() ?? 0.0;
+                            final mrp = (n['mrp'] as num?)?.toDouble() ?? 0.0;
+                            final pct = (n['discount_pct'] as num?)?.toDouble() ?? 0.0;
+
+                            void handleNotificationTap() {
+                              if (searchQ == '__APP_UPDATE__') {
+                                Navigator.of(context).pop();
+                                if (widget.onTriggerUpdate != null) {
+                                  widget.onTriggerUpdate!();
+                                } else if (dealUrl.startsWith('http')) {
+                                  final uri = Uri.tryParse(dealUrl);
+                                  if (uri != null) {
+                                    launchUrl(uri, mode: LaunchMode.externalApplication);
+                                  }
+                                }
+                              } else if (_showLiveVerifiedTab && dealUrl.startsWith('http')) {
+                                final uri = Uri.tryParse(dealUrl);
+                                if (uri != null) {
+                                  launchUrl(uri, mode: LaunchMode.externalApplication);
+                                }
+                              } else if (searchQ.isNotEmpty) {
+                                Navigator.of(context).pop();
+                                widget.onSearchDeal(searchQ);
+                              } else if (dealUrl.startsWith('http')) {
+                                final uri = Uri.tryParse(dealUrl);
+                                if (uri != null) {
+                                  launchUrl(uri, mode: LaunchMode.externalApplication);
+                                }
+                              } else {
+                                Navigator.of(context).pop();
+                                widget.onSearchDeal(title);
+                              }
+                            }
+
+                            return Material(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(14),
+                              child: InkWell(
+                                onTap: handleNotificationTap,
+                                borderRadius: BorderRadius.circular(14),
+                                child: Container(
+                                  padding: const EdgeInsets.all(14),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: _showLiveVerifiedTab
+                                          ? const Color(0xFFD1FAE5)
+                                          : const Color(0xFFE2E8F0),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          if (storeName.isNotEmpty)
+                                            buildJhatpatStoreBadge(storeName, kEmeraldSave, size: 36)
+                                          else
+                                            Container(
+                                              padding: const EdgeInsets.all(7),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFFECFDF5),
+                                                borderRadius: BorderRadius.circular(9),
+                                              ),
+                                              child: const Icon(
+                                                Icons.notifications_active_rounded,
+                                                color: Color(0xFF059669),
+                                                size: 18,
+                                              ),
+                                            ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  title,
+                                                  style: const TextStyle(
+                                                    fontSize: 14,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Color(0xFF0F172A),
+                                                  ),
+                                                ),
+                                                if (storeName.isNotEmpty)
+                                                  Text(
+                                                    '$storeName · Verified Live In-Stock',
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: kEmeraldSave,
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                          if (pct > 0)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                              decoration: BoxDecoration(
+                                                color: kGoldAccent,
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                '${pct.toStringAsFixed(0)}% OFF',
+                                                style: const TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w900,
+                                                  color: kNavyPrimary,
+                                                ),
+                                              ),
+                                            )
+                                          else
+                                            const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8), size: 20),
+                                        ],
+                                      ),
+                                      if (sell > 0 && mrp > sell) ...[
+                                        const SizedBox(height: 6),
+                                        Row(
+                                          children: [
+                                            Text(
+                                              '₹${sell.toStringAsFixed(0)}',
+                                              style: const TextStyle(
+                                                fontSize: 15,
+                                                fontWeight: FontWeight.w900,
+                                                color: kEmeraldSave,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '₹${mrp.toStringAsFixed(0)}',
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                                decoration: TextDecoration.lineThrough,
+                                                color: Color(0xFF94A3B8),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ] else if (body.isNotEmpty) ...[
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          body,
+                                          style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+                                        ),
+                                      ],
+                                      const SizedBox(height: 10),
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 6,
+                                        children: [
+                                          if (couponCode.isNotEmpty)
+                                            OutlinedButton.icon(
+                                              onPressed: () {
+                                                Clipboard.setData(ClipboardData(text: couponCode));
+                                                ScaffoldMessenger.of(context).showSnackBar(
+                                                  SnackBar(content: Text('Copied coupon code: $couponCode')),
+                                                );
+                                              },
+                                              icon: const Icon(Icons.copy_rounded, size: 14),
+                                              label: Text(
+                                                couponCode,
+                                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
+                                              ),
+                                            ),
+                                          if (searchQ.isNotEmpty)
+                                            FilledButton.icon(
+                                              onPressed: () {
+                                                if (searchQ == '__APP_UPDATE__') {
+                                                  handleNotificationTap();
+                                                } else {
+                                                  Navigator.of(context).pop();
+                                                  widget.onSearchDeal(searchQ);
+                                                }
+                                              },
+                                              style: FilledButton.styleFrom(
+                                                backgroundColor: const Color(0xFF059669),
+                                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                              ),
+                                              icon: Icon(searchQ == '__APP_UPDATE__' ? Icons.system_update_rounded : Icons.search, size: 16),
+                                              label: Text(
+                                                searchQ == '__APP_UPDATE__'
+                                                    ? (widget.isHindi ? 'अभी अपडेट करें' : 'Update App')
+                                                    : (widget.isHindi ? 'डील तुलना करें' : 'Compare Deal'),
+                                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                              ),
+                                            ),
+                                          if (dealUrl.startsWith('http'))
+                                            OutlinedButton.icon(
+                                              onPressed: () {
+                                                final uri = Uri.tryParse(dealUrl);
+                                                if (uri != null) {
+                                                  launchUrl(uri, mode: LaunchMode.externalApplication);
+                                                }
+                                              },
+                                              icon: const Icon(Icons.open_in_new, size: 15),
+                                              label: Text(
+                                                widget.isHindi ? 'ऑफर खोलें' : 'Open Offer',
+                                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
     );
   }
 }
@@ -14299,7 +14866,31 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
   final TextEditingController _queryCtrl = TextEditingController();
   final TextEditingController _urlCtrl = TextEditingController();
   bool _sending = false;
+  bool _syncingDeals = false;
   List<Map<String, dynamic>> _list = [];
+
+  Future<void> _syncAndPushVerifiedDeals() async {
+    setState(() => _syncingDeals = true);
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.baseUrl}/api/admin/deals/sync-and-push'),
+        headers: {'Authorization': widget.authHeader},
+      );
+      if (res.statusCode == 200) {
+        final d = jsonDecode(res.body) as Map<String, dynamic>;
+        widget.onMessage(
+          'Verified Deals: ${d['verified_deals_count'] ?? 0} live · Pushed ${d['fcm_pushed'] ?? 0} alerts!',
+        );
+        await _load();
+      } else {
+        widget.onMessage('Deal sync failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      widget.onMessage('Network error syncing verified deals.');
+    } finally {
+      if (mounted) setState(() => _syncingDeals = false);
+    }
+  }
 
   @override
   void initState() {
@@ -14400,6 +14991,12 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
           style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
           icon: const Icon(Icons.campaign_rounded),
           label: Text(_sending ? 'Sending...' : 'Broadcast Deal Alert'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _syncingDeals ? null : _syncAndPushVerifiedDeals,
+          icon: const Icon(Icons.verified_rounded),
+          label: Text(_syncingDeals ? 'Scanning Live Stores...' : 'Sync & Push Verified Live Deals Now'),
         ),
         const SizedBox(height: 18),
         Text('Recent Broadcasts (${_list.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),

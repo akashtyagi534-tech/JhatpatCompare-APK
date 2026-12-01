@@ -54,6 +54,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
+          if [ -f android/app/google-services.json ]; then cp android/app/google-services.json /tmp/JhatpatGoogleServices.json; fi
           mkdir -p /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
           if [ -d android/app/src/main/res/drawable ]; then cp -r android/app/src/main/res/drawable /tmp/JhatpatSplashRes/; fi
           if [ -d android/app/src/main/res/drawable-v21 ]; then cp -r android/app/src/main/res/drawable-v21 /tmp/JhatpatSplashRes/; fi
@@ -61,6 +62,7 @@ jobs:
           if [ -d android/app/src/main/kotlin ]; then cp -r android/app/src/main/kotlin/* /tmp/JhatpatKotlin/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          if [ -f /tmp/JhatpatGoogleServices.json ]; then cp /tmp/JhatpatGoogleServices.json android/app/google-services.json; fi
           mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21 android/app/src/main/res/xml
           if [ -d /tmp/JhatpatSplashRes/drawable ]; then cp -rf /tmp/JhatpatSplashRes/drawable/* android/app/src/main/res/drawable/; fi
           if [ -d /tmp/JhatpatSplashRes/drawable-v21 ]; then cp -rf /tmp/JhatpatSplashRes/drawable-v21/* android/app/src/main/res/drawable-v21/; fi
@@ -276,7 +278,7 @@ jobs:
                       txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"\n}\n'
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
-          # Disable lintVital tasks across all plugin subprojects
+          # Disable lintVital tasks across all plugin subprojects & wire Google Services (Firebase FCM) for Client APK
           kts_root = "android/build.gradle.kts"
           groovy_root = "android/build.gradle"
           if os.path.exists(kts_root):
@@ -285,6 +287,70 @@ jobs:
           elif os.path.exists(groovy_root):
               with open(groovy_root, "a", encoding="utf-8") as f:
                   f.write('\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n')
+
+          # Register Google Services Gradle plugin if google-services.json exists for Client APK
+          if os.path.exists("android/app/google-services.json"):
+              settings_kts = "android/settings.gradle.kts"
+              settings_groovy = "android/settings.gradle"
+              if os.path.exists(settings_kts):
+                  s_txt = open(settings_kts, encoding="utf-8").read()
+                  if "com.google.gms.google-services" not in s_txt and re.search(r'plugins\s*\{', s_txt):
+                      s_txt = re.sub(
+                          r'(plugins\s*\{)',
+                          '\\1\n    id("com.google.gms.google-services") version "4.4.2" apply false',
+                          s_txt,
+                          count=1,
+                      )
+                      open(settings_kts, "w", encoding="utf-8").write(s_txt)
+              elif os.path.exists(settings_groovy):
+                  s_txt = open(settings_groovy, encoding="utf-8").read()
+                  if "com.google.gms.google-services" not in s_txt and re.search(r'plugins\s*\{', s_txt):
+                      s_txt = re.sub(
+                          r'(plugins\s*\{)',
+                          '\\1\n    id "com.google.gms.google-services" version "4.4.2" apply false',
+                          s_txt,
+                          count=1,
+                      )
+                      open(settings_groovy, "w", encoding="utf-8").write(s_txt)
+              elif os.path.exists(groovy_root):
+                  r_txt = open(groovy_root, encoding="utf-8").read()
+                  if "google-services" not in r_txt and re.search(r'dependencies\s*\{', r_txt):
+                      r_txt = re.sub(
+                          r'(dependencies\s*\{)',
+                          '\\1\n        classpath "com.google.gms:google-services:4.4.2"',
+                          r_txt,
+                          count=1,
+                      )
+                      open(groovy_root, "w", encoding="utf-8").write(r_txt)
+
+              if os.path.exists(kts_app):
+                  a_txt = open(kts_app, encoding="utf-8").read()
+                  if "com.google.gms.google-services" not in a_txt:
+                      if re.search(r'(plugins\s*\{[^}]*\})', a_txt, flags=re.S):
+                          a_txt = re.sub(
+                              r'(plugins\s*\{[^}]*)(\})',
+                              '\\1    id("com.google.gms.google-services")\n\\2',
+                              a_txt,
+                              count=1,
+                              flags=re.S,
+                          )
+                      else:
+                          a_txt += '\napply(plugin = "com.google.gms.google-services")\n'
+                      open(kts_app, "w", encoding="utf-8").write(a_txt)
+              elif os.path.exists(groovy_app):
+                  a_txt = open(groovy_app, encoding="utf-8").read()
+                  if "com.google.gms.google-services" not in a_txt:
+                      if re.search(r'(plugins\s*\{[^}]*\})', a_txt, flags=re.S):
+                          a_txt = re.sub(
+                              r'(plugins\s*\{[^}]*)(\})',
+                              '\\1    id "com.google.gms.google-services"\n\\2',
+                              a_txt,
+                              count=1,
+                              flags=re.S,
+                          )
+                      else:
+                          a_txt += '\napply plugin: "com.google.gms.google-services"\n'
+                      open(groovy_app, "w", encoding="utf-8").write(a_txt)
           PY
 
           if [ -f android/gradle.properties ]; then
@@ -371,6 +437,9 @@ jobs:
               open(manifest, "w", encoding="utf-8").write(m_txt)
 
           # Only change applicationId (keep namespace intact so MainActivity.kt resolves cleanly)
+          # Remove Client-only google-services.json & plugin before building Admin APK (different packageName)
+          if os.path.exists("android/app/google-services.json"):
+              os.remove("android/app/google-services.json")
           kts_app = "android/app/build.gradle.kts"
           groovy_app = "android/app/build.gradle"
           if os.path.exists(kts_app):
@@ -381,6 +450,8 @@ jobs:
                   g_txt,
                   count=1,
               )
+              g_txt = re.sub(r'^\s*id\("com\.google\.gms\.google-services"\)\s*\n?', '', g_txt, flags=re.M)
+              g_txt = re.sub(r'^\s*apply\(plugin\s*=\s*"com\.google\.gms\.google-services"\)\s*\n?', '', g_txt, flags=re.M)
               open(kts_app, "w", encoding="utf-8").write(g_txt)
           elif os.path.exists(groovy_app):
               g_txt = open(groovy_app, encoding="utf-8").read()
@@ -390,9 +461,11 @@ jobs:
                   g_txt,
                   count=1,
               )
+              g_txt = re.sub(r'^\s*id\s+["\']com\.google\.gms\.google-services["\']\s*\n?', '', g_txt, flags=re.M)
+              g_txt = re.sub(r'^\s*apply\s+plugin:\s*["\']com\.google\.gms\.google-services["\']\s*\n?', '', g_txt, flags=re.M)
               open(groovy_app, "w", encoding="utf-8").write(g_txt)
           PY
-          rm -rf build/app/intermediates/merged_manifest* build/app/intermediates/packaged_manifests* build/app/intermediates/manifest_merge_blame_file* build/app/outputs/flutter-apk/app-release.apk
+          rm -rf build/app/intermediates/merged_manifest* build/app/intermediates/packaged_manifests* build/app/intermediates/manifest_merge_blame_file* build/app/generated/res/google-services* build/app/intermediates/google-services* build/app/outputs/flutter-apk/app-release.apk
           flutter build apk --release --target-platform android-arm64 \
             --build-name="${AUTO_VERSION}" \
             --build-number="${AUTO_BUILD_NUM}" \

@@ -166,6 +166,7 @@ class AppConfig(Base):
     # Write-Only Admin Key Overrides (Server Env Variables always take priority if set)
     rapidapi_key_db = Column(String(256), default="")
     cuelinks_api_key_db = Column(String(256), default="")
+    firebase_sa_json_db = Column(Text, default="")
     razorpay_key_secret_db = Column(String(256), default="")
     woohoo_api_key_db = Column(String(256), default="")
     xoxoday_api_key_db = Column(String(256), default="")
@@ -410,6 +411,7 @@ def ensure_schema_migrations() -> None:
                 "update_message",
                 "ALTER TABLE app_config ADD COLUMN update_message VARCHAR(300) DEFAULT 'A new version of JhatpatCompare is available with faster live price comparisons and improved deals.'",
             ),
+            ("firebase_sa_json_db", "ALTER TABLE app_config ADD COLUMN firebase_sa_json_db TEXT DEFAULT ''"),
         ]
         for col_name, ddl in migrations:
             if col_name not in cols:
@@ -706,31 +708,16 @@ def init_db() -> None:
                         )
                     )
 
-        if db.query(PromoCoupon).count() == 0:
-            db.add_all(
-                [
-                    PromoCoupon(platform="Blinkit", code="BLINKUPI50", title="Flat ₹50 off via UPI", description="Valid on Blinkit grocery orders ₹499+", min_order=499, brand_color="#F8CB46"),
-                    PromoCoupon(platform="Zepto", code="ZEPTOFREE", title="Free Delivery + ₹40 off", description="Valid on Zepto Super Saver cart ₹299+", min_order=299, brand_color="#7C3AED"),
-                    PromoCoupon(platform="Flipkart Minutes", code="FKMIN50", title="₹50 Instant Off", description="Valid on Flipkart Minutes 10-min delivery", min_order=399, brand_color="#2874F0"),
-                    PromoCoupon(platform="Instamart", code="INSTA75", title="₹75 off on Monthly Staples", description="Valid on Swiggy Instamart ₹599+", min_order=599, brand_color="#FC8019"),
-                    PromoCoupon(platform="BigBasket", code="BBSAVE100", title="₹100 Bank/UPI Discount", description="Valid on BigBasket orders ₹999+", min_order=999, brand_color="#65A30D"),
-                    PromoCoupon(platform="Swiggy", code="TRYNEW", title="Up to 60% off + Free Delivery", description="Valid on select Swiggy restaurants ₹159+", min_order=159, brand_color="#FC8019"),
-                    PromoCoupon(platform="Zomato", code="ZOMATO50", title="Flat ₹100 off on Dining & Delivery", description="Valid on Zomato orders ₹249+ with UPI", min_order=249, brand_color="#E23744"),
-                    PromoCoupon(platform="Amazon", code="AMZPAY5", title="5% Unlimited Cashback", description="Amazon Pay ICICI & UPI instant cashback", min_order=500, brand_color="#EA580C"),
-                    PromoCoupon(platform="Flipkart", code="SUPERCOIN10", title="Extra ₹100 off with SuperCoins", description="Apply at Flipkart payment screen", min_order=799, brand_color="#1D4ED8"),
-                ]
-            )
-
-        if db.query(DealNotification).count() == 0:
-            db.add(
-                DealNotification(
-                    title="⚡ Flash Deal: Aashirvaad Atta 5kg",
-                    message="Compare live rates on Flipkart Minutes, Blinkit, Zepto & Instamart and save up to ₹45 instantly!",
-                    deep_link_query="Aashirvaad Shudh Chakki Atta 5kg",
-                    deep_link_url="",
-                    category="grocery",
-                )
-            )
+        # Purge legacy placeholder/fake promo coupons & fake flash deal seeds so only verified live offers appear
+        try:
+            db.query(PromoCoupon).filter(
+                PromoCoupon.code.in_(list(SEEDED_FAKE_COUPON_CODES))
+            ).delete(synchronize_session=False)
+            db.query(DealNotification).filter(
+                DealNotification.title == "⚡ Flash Deal: Aashirvaad Atta 5kg"
+            ).delete(synchronize_session=False)
+        except Exception:
+            pass
 
         db.commit()
     finally:
@@ -3682,27 +3669,624 @@ def health_check():
     return {"status": "ok", "app": "JhatpatCompare", "repo": "akashtyagi534-tech/JhatpatCompare-APK"}
 
 
+TARGET_DEAL_STORES = ("Amazon", "Flipkart", "Myntra", "Meesho", "BigBasket", "Blinkit", "Zepto")
+TARGET_DEAL_STORE_BRAND_COLORS = {
+    "Amazon": "#EA580C",
+    "Flipkart": "#1D4ED8",
+    "Myntra": "#DB2777",
+    "Meesho": "#9333EA",
+    "BigBasket": "#65A30D",
+    "Blinkit": "#F8CB46",
+    "Zepto": "#7C3AED",
+}
+TARGET_DEAL_STORE_URLS = {
+    "Amazon": "https://www.amazon.in",
+    "Flipkart": "https://www.flipkart.com",
+    "Myntra": "https://www.myntra.com",
+    "Meesho": "https://www.meesho.com",
+    "BigBasket": "https://www.bigbasket.com",
+    "Blinkit": "https://blinkit.com",
+    "Zepto": "https://www.zeptonow.com",
+}
+SEEDED_FAKE_COUPON_CODES = {
+    "BLINKUPI50",
+    "ZEPTOFREE",
+    "FKMIN50",
+    "INSTA75",
+    "BBSAVE100",
+    "TRYNEW",
+    "ZOMATO50",
+    "AMZPAY5",
+    "SUPERCOIN10",
+}
+_CUELINKS_LIVE_CACHE: dict[str, Any] = {"ts": 0.0, "offers": [], "coupons": []}
+_VERIFIED_LIVE_DEALS_CACHE: dict[str, dict[str, Any]] = {}
+_NOTIFIED_DEAL_KEYS: dict[str, float] = {}
+_LIVE_DEAL_SCAN_QUERIES = [
+    ("Aashirvaad Shudh Chakki Atta 5kg", "grocery", "5kg"),
+    ("Amul Taaza Toned Milk 1L", "grocery", "1L"),
+    ("Fortune Sunlite Refined Sunflower Oil 1L", "grocery", "1L"),
+    ("Tata Sampann Toor Dal 1kg", "grocery", "1kg"),
+    ("boAt Airdopes", "electronics", ""),
+    ("Nike Running Shoes", "fashion", ""),
+]
+
+
+def _match_store_token(s: str) -> str:
+    low = (s or "").strip().lower()
+    if not low:
+        return ""
+    if any(k in low for k in ("blinkit", "grofers")):
+        return "Blinkit"
+    if any(k in low for k in ("zeptonow", "zepto")):
+        return "Zepto"
+    if any(k in low for k in ("bigbasket", "big basket", "bbnow", "bigbasket.com")):
+        return "BigBasket"
+    if any(k in low for k in ("flipkart", "flipkart.com", "fkrt")):
+        return "Flipkart"
+    if any(k in low for k in ("myntra", "myntra.com")):
+        return "Myntra"
+    if any(k in low for k in ("meesho", "meesho.com")):
+        return "Meesho"
+    if any(k in low for k in ("amazon.in", "amazon", "amzn")):
+        return "Amazon"
+    return ""
+
+
+def _canonical_target_deal_store(raw_store: Any, url: str = "", text: str = "") -> str:
+    for candidate in (str(raw_store or ""), str(url or "")):
+        hit = _match_store_token(candidate)
+        if hit:
+            return hit
+    text_low = (text or "").strip().lower()
+    for store in TARGET_DEAL_STORES:
+        if re.search(rf"\b{re.escape(store.lower())}\b", text_low):
+            return store
+    return ""
+
+
+def _contains_placeholder_or_mock_text(*parts: Any) -> bool:
+    joined = " ".join(str(p or "") for p in parts).strip().lower()
+    if not joined:
+        return False
+    return any(
+        bad in joined
+        for bad in ("artibus", "lorem ipsum", "dummy", "mock deal", "fake deal", "placeholder", "test deal")
+    )
+
+
+def _parse_offer_dt(raw: Any) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    s_clean = s.replace("Z", "+00:00")
+    for candidate in (s_clean, s_clean.split("T")[0], s_clean.split(" ")[0]):
+        for fmt in (None, "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+            try:
+                dt = datetime.fromisoformat(candidate) if fmt is None else datetime.strptime(candidate, fmt)
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+                return dt
+            except Exception:
+                continue
+    return None
+
+
+def _is_offer_date_active(start_raw: Any, end_raw: Any) -> bool:
+    now = datetime.utcnow()
+    end_dt = _parse_offer_dt(end_raw)
+    if end_dt is not None:
+        # Treat date-only end_date as valid until end of that day UTC
+        if end_dt.hour == 0 and end_dt.minute == 0 and end_dt.second == 0:
+            end_dt = end_dt + timedelta(hours=23, minutes=59, seconds=59)
+        if end_dt < now:
+            return False
+    start_dt = _parse_offer_dt(start_raw)
+    if start_dt is not None and start_dt > now + timedelta(days=1):
+        return False
+    return True
+
+
+def validate_verified_live_deal(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Strictly validates a live product price drop before showing or notifying."""
+    if not isinstance(item, dict):
+        return None
+    title = str(item.get("product_name") or item.get("title") or "").strip()
+    raw_store = str(item.get("platform") or item.get("store") or "").strip()
+    raw_url = str(item.get("affiliate_url") or item.get("direct_url") or item.get("url") or "").strip()
+    if not title or not is_safe_http_url(raw_url):
+        return None
+    if _contains_placeholder_or_mock_text(title, raw_store, raw_url):
+        return None
+
+    store = _canonical_target_deal_store(raw_store, raw_url, title)
+    if not store:
+        return None
+
+    # Reject out-of-stock / Notify Me items strictly
+    if item.get("in_stock") is not True:
+        return None
+    avail_str = f"{item.get('availability_status') or ''} {item.get('delivery_time') or ''}".strip().lower()
+    if any(oos in avail_str for oos in ("notify", "out of stock", "sold out", "unavailable", "coming soon")):
+        return None
+
+    # Reject static catalog / unverified estimated prices strictly
+    source = str(item.get("source") or "").strip().lower()
+    price_source = str(item.get("price_source") or "").strip().lower()
+    is_live = bool(item.get("is_live_price") is True or source in ("live_blinkit", "live_flipkart", "rapidapi", "live_observed", "custom_feed"))
+    if not is_live or "catalog" in source or "catalog" in price_source or "estimated" in source:
+        return None
+
+    try:
+        selling = round(float(item.get("selling_price") or 0.0), 2)
+        mrp = round(float(item.get("mrp") or 0.0), 2)
+    except Exception:
+        return None
+    if selling < 1.0 or mrp <= selling or (mrp - selling) < 1.0:
+        return None
+    discount_pct = round(((mrp - selling) / mrp) * 100.0, 1)
+    if discount_pct <= 0.0 or discount_pct >= 90.0:
+        return None
+
+    savings = round(mrp - selling, 2)
+    cat = str(item.get("category") or "grocery").strip().lower() or "grocery"
+    if cat not in ("grocery", "electronics", "fashion", "all"):
+        cat = detect_query_category(title, "all")
+    if cat == "food":
+        return None
+
+    raw_img = str(item.get("image_url") or "").strip()
+    return {
+        "deal_id": f"drop::{store.lower()}::{re.sub(r'[^a-z0-9]+', '_', title.lower())[:50]}",
+        "deal_type": "price_drop",
+        "store": store,
+        "platform": store,
+        "title": title[:140],
+        "description": f"Live verified ₹{int(round(savings))} ({int(round(discount_pct))}% OFF) price drop on {store} · In Stock",
+        "category": cat,
+        "pack_size": str(item.get("pack_size") or "")[:40],
+        "mrp": mrp,
+        "selling_price": selling,
+        "savings": savings,
+        "discount_pct": discount_pct,
+        "in_stock": True,
+        "is_live_price": True,
+        "coupon_code": "",
+        "affiliate_url": raw_url,
+        "image_url": raw_img if is_safe_http_url(raw_img) else "",
+        "delivery_time": str(item.get("delivery_time") or "")[:30],
+        "brand_color": TARGET_DEAL_STORE_BRAND_COLORS.get(store, "#059669"),
+        "source": source or "live_verified",
+        "verified": True,
+        "deep_link_query": title[:120],
+    }
+
+
+def validate_verified_live_coupon(offer: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Strictly validates live Cuelinks offers/campaigns or verified coupons across 7 target stores."""
+    if not isinstance(offer, dict):
+        return None
+    status_val = str(offer.get("status") or "active").strip().lower()
+    if status_val in ("inactive", "expired", "paused", "disabled", "deleted"):
+        return None
+    title = str(offer.get("title") or offer.get("name") or "").strip()
+    desc = str(offer.get("description") or offer.get("offer_description") or "").strip()
+    code = str(offer.get("code") or offer.get("coupon_code") or "").strip().upper()[:40]
+    raw_store = str(
+        offer.get("platform")
+        or offer.get("store")
+        or offer.get("merchant")
+        or offer.get("campaign_name")
+        or offer.get("advertiser")
+        or ""
+    ).strip()
+    raw_url = str(
+        offer.get("affiliate_url")
+        or offer.get("url")
+        or offer.get("tracking_url")
+        or offer.get("landing_page")
+        or TARGET_DEAL_STORE_URLS.get(_canonical_target_deal_store(raw_store, "", title), "")
+    ).strip()
+    if not title or not is_safe_http_url(raw_url):
+        return None
+    if code and code in SEEDED_FAKE_COUPON_CODES:
+        return None
+    if _contains_placeholder_or_mock_text(title, desc, code, raw_store, raw_url):
+        return None
+    if not _is_offer_date_active(offer.get("start_date"), offer.get("end_date")):
+        return None
+
+    store = _canonical_target_deal_store(raw_store, raw_url, f"{title} {desc}")
+    if not store:
+        return None
+
+    cat = "grocery" if store in ("BigBasket", "Blinkit", "Zepto") else "shopping"
+    raw_min = offer.get("min_order") or offer.get("minimum_order") or 0
+    try:
+        min_order = max(0, int(float(raw_min or 0)))
+    except Exception:
+        min_order = 0
+
+    return {
+        "id": offer.get("id") or f"cue::{store.lower()}::{re.sub(r'[^a-z0-9]+', '_', (code or title).lower())[:40]}",
+        "deal_id": f"offer::{store.lower()}::{re.sub(r'[^a-z0-9]+', '_', (code or title).lower())[:45]}",
+        "deal_type": "coupon" if code else "offer",
+        "platform": store,
+        "store": store,
+        "code": code,
+        "title": title[:160],
+        "description": (desc or f"Verified active {store} offer via Cuelinks")[:280],
+        "min_order": min_order,
+        "brand_color": TARGET_DEAL_STORE_BRAND_COLORS.get(store, "#059669"),
+        "affiliate_url": raw_url,
+        "start_date": str(offer.get("start_date") or "")[:32],
+        "end_date": str(offer.get("end_date") or "")[:32],
+        "category": cat,
+        "in_stock": True,
+        "is_live_price": True,
+        "verified": True,
+        "source": str(offer.get("source") or "cuelinks_live"),
+        "deep_link_query": store if not code else f"{store} {code}",
+    }
+
+
+def _extract_cuelinks_records(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if not isinstance(payload, dict):
+        return []
+    for key in ("offers", "campaigns", "data", "results"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _parse_cuelinks_raw_item(raw: dict[str, Any], cfg: AppConfig, is_campaign: bool = False) -> Optional[dict[str, Any]]:
+    title = str(
+        raw.get("title")
+        or raw.get("offer_title")
+        or raw.get("campaign_name")
+        or raw.get("name")
+        or ""
+    ).strip()
+    campaign_obj = raw.get("campaign") if isinstance(raw.get("campaign"), dict) else {}
+    merchant = str(
+        raw.get("campaign_name")
+        or raw.get("merchant")
+        or raw.get("advertiser_name")
+        or campaign_obj.get("name")
+        or raw.get("domain")
+        or raw.get("name")
+        or ""
+    ).strip()
+    desc = str(raw.get("description") or raw.get("offer_description") or raw.get("payout_text") or "").strip()
+    code = str(raw.get("coupon_code") or raw.get("code") or raw.get("promo_code") or "").strip().upper()
+    raw_url = str(
+        raw.get("affiliate_url")
+        or raw.get("url")
+        or raw.get("tracking_url")
+        or raw.get("campaign_url")
+        or raw.get("domain")
+        or ""
+    ).strip()
+    if raw_url and not raw_url.startswith(("http://", "https://")) and "." in raw_url:
+        raw_url = f"https://{raw_url}"
+    aff_url = wrap_cuelinks_affiliate_url(raw_url, cfg) if is_safe_http_url(raw_url) else ""
+    if is_campaign and not code and not desc and title:
+        payout = str(raw.get("payout") or raw.get("payout_type") or "").strip()
+        desc = f"Verified active {merchant or title} partner store offer" + (f" · {payout}" if payout else "")
+    return validate_verified_live_coupon(
+        {
+            "id": raw.get("id"),
+            "platform": merchant or title,
+            "code": code,
+            "title": title,
+            "description": desc,
+            "url": raw_url,
+            "affiliate_url": aff_url or raw_url,
+            "start_date": raw.get("start_date") or raw.get("starts_at") or "",
+            "end_date": raw.get("end_date") or raw.get("ends_at") or raw.get("expiry_date") or "",
+            "status": raw.get("status") or ("active" if raw.get("is_active", True) else "inactive"),
+            "source": "cuelinks_live",
+        }
+    )
+
+
+async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetches real, verified active offers and coupon codes from Cuelinks Campaigns & Offers APIs."""
+    api_key = (os.getenv("CUELINKS_API_KEY", "").strip() or (cfg.cuelinks_api_key_db or "").strip())
+    if not api_key:
+        _CUELINKS_LIVE_CACHE.update({"ts": time.time(), "offers": [], "coupons": []})
+        return ([], [])
+
+    now_ts = time.time()
+    if not force_refresh and (now_ts - float(_CUELINKS_LIVE_CACHE.get("ts") or 0.0)) < 600:
+        return (
+            [dict(x) for x in _CUELINKS_LIVE_CACHE.get("offers", [])],
+            [dict(x) for x in _CUELINKS_LIVE_CACHE.get("coupons", [])],
+        )
+
+    endpoints = [
+        ("https://www.cuelinks.com/api/v2/offers.json?per_page=100", {"Authorization": f'Token token="{api_key}"', "Accept": "application/json"}, False),
+        ("https://developers.cuelinks.com/pub_api/v3/offers?per_page=100", {"Authorization": f"Token {api_key}", "Accept": "application/json"}, False),
+        ("https://www.cuelinks.com/api/v2/campaigns.json?per_page=100", {"Authorization": f'Token token="{api_key}"', "Accept": "application/json"}, True),
+    ]
+    verified_offers: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+        for url, hdrs, is_campaign in endpoints:
+            try:
+                resp = await client.get(url, headers=hdrs)
+                if resp.status_code != 200 or len(resp.content) > 2_000_000:
+                    continue
+                records = _extract_cuelinks_records(resp.json())
+                for rec in records:
+                    parsed = _parse_cuelinks_raw_item(rec, cfg, is_campaign=is_campaign)
+                    if not parsed:
+                        continue
+                    dedup_key = f"{parsed['store'].lower()}::{(parsed['code'] or parsed['title']).lower()}"
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    verified_offers.append(parsed)
+            except Exception:
+                continue
+
+    verified_coupons = [o for o in verified_offers if o.get("code")]
+    _CUELINKS_LIVE_CACHE.update(
+        {"ts": time.time(), "offers": verified_offers, "coupons": verified_coupons}
+    )
+    return (verified_offers, verified_coupons)
+
+
+async def fetch_verified_live_price_drops(
+    db: Any,
+    cfg: AppConfig,
+    pincode: str = "482001",
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Collects strictly validated live in-stock price drops (never catalog estimates or out-of-stock items)."""
+    clean_pin = pincode.strip() if PINCODE_PATTERN.match((pincode or "").strip()) else "482001"
+    cache_bucket = _VERIFIED_LIVE_DEALS_CACHE.get(clean_pin)
+    if not force_refresh and cache_bucket and (time.time() - float(cache_bucket.get("ts") or 0.0)) < 600:
+        return [dict(x) for x in cache_bucket.get("items", [])]
+
+    candidates: list[dict[str, Any]] = []
+    # 1. Recent live verified store observations reported in the last 3 hours where MRP > selling_price
+    cutoff = datetime.utcnow() - timedelta(hours=3)
+    try:
+        obs_rows = (
+            db.query(LiveObservedPrice)
+            .filter(
+                LiveObservedPrice.pincode == clean_pin,
+                LiveObservedPrice.updated_at >= cutoff,
+                LiveObservedPrice.mrp > LiveObservedPrice.selling_price,
+                LiveObservedPrice.selling_price > 0,
+            )
+            .order_by(LiveObservedPrice.updated_at.desc())
+            .limit(40)
+            .all()
+        )
+        for row in obs_rows:
+            store_norm = _canonical_target_deal_store(row.platform, row.direct_url or "", row.product_name or "")
+            if not store_norm:
+                continue
+            direct_u = (row.direct_url or "").strip() or TARGET_DEAL_STORE_URLS.get(store_norm, "")
+            candidates.append(
+                {
+                    "platform": store_norm,
+                    "product_name": row.product_name or row.query_key,
+                    "pack_size": row.pack_size or "",
+                    "mrp": row.mrp,
+                    "selling_price": row.selling_price,
+                    "affiliate_url": wrap_cuelinks_affiliate_url(direct_u, cfg) if is_safe_http_url(direct_u) else "",
+                    "in_stock": True,
+                    "is_live_price": True,
+                    "source": "live_observed",
+                }
+            )
+    except Exception:
+        pass
+
+    # 2. Direct live store API scans across Blinkit, Flipkart, and configured RapidAPI / Custom Feeds
+    unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+    tasks = []
+    for query, cat, pack_hint in _LIVE_DEAL_SCAN_QUERIES[:4]:
+        if cat == "grocery":
+            tasks.append(fetch_blinkit_live_items(query, clean_pin, cat, cfg, pack_hint=pack_hint, lat=lat, lng=lng))
+        tasks.append(fetch_flipkart_live_items(query, cat, cfg, pack_hint=pack_hint))
+        if cfg.enable_rapidapi_scraper and unified_rapid_key:
+            api_url = (
+                cfg.grocery_scraper_url
+                if cat == "grocery"
+                else (cfg.fashion_scraper_url if cat == "fashion" else cfg.ecommerce_scraper_url)
+            )
+            if api_url:
+                tasks.append(fetch_rapidapi_items(api_url, unified_rapid_key, query, clean_pin, cat, cfg))
+
+    if tasks:
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        for batch in batches:
+            if isinstance(batch, list):
+                for item in batch:
+                    if isinstance(item, dict):
+                        # RapidAPI live items are live responses unless explicitly flagged unavailable
+                        if item.get("source") == "rapidapi" and "in_stock" not in item:
+                            item["in_stock"] = True
+                            item["is_live_price"] = True
+                        candidates.append(item)
+
+    if cfg.enable_custom_json_feed and cfg.custom_json_feed_url and is_safe_public_https_url(cfg.custom_json_feed_url):
+        try:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                resp = await client.get(cfg.custom_json_feed_url, headers={"Accept": "application/json"})
+                if resp.status_code == 200 and len(resp.content) <= 512_000:
+                    feed_items = resp.json()
+                    if isinstance(feed_items, list):
+                        for fi in feed_items[:60]:
+                            if isinstance(fi, dict):
+                                candidates.append(
+                                    {
+                                        "platform": fi.get("platform") or fi.get("store") or "",
+                                        "product_name": fi.get("name") or fi.get("title") or "",
+                                        "mrp": fi.get("mrp") or 0,
+                                        "selling_price": fi.get("price") or fi.get("selling_price") or 0,
+                                        "affiliate_url": wrap_cuelinks_affiliate_url(str(fi.get("url") or ""), cfg),
+                                        "image_url": fi.get("image_url") or "",
+                                        "in_stock": fi.get("in_stock", True) is True,
+                                        "is_live_price": True,
+                                        "source": "custom_feed",
+                                    }
+                                )
+        except Exception:
+            pass
+
+    validated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for cand in candidates:
+        v = validate_verified_live_deal(cand)
+        if not v:
+            continue
+        if v["deal_id"] in seen_ids:
+            continue
+        seen_ids.add(v["deal_id"])
+        validated.append(v)
+
+    validated.sort(key=lambda d: (float(d.get("discount_pct") or 0.0), float(d.get("savings") or 0.0)), reverse=True)
+    _VERIFIED_LIVE_DEALS_CACHE[clean_pin] = {"ts": time.time(), "items": validated[:40]}
+    return [dict(x) for x in validated[:40]]
+
+
+async def get_verified_live_deals_and_coupons(
+    db: Any,
+    cfg: AppConfig,
+    pincode: str = "482001",
+    store_filter: str = "",
+    category: str = "all",
+    limit: int = 40,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    cuelinks_offers, cuelinks_coupons = await fetch_cuelinks_live_offers(cfg, force_refresh=force_refresh)
+    live_drops = await fetch_verified_live_price_drops(db, cfg, pincode=pincode, lat=lat, lng=lng, force_refresh=force_refresh)
+
+    db_coupons = get_active_coupons_list(db)
+    merged_coupons: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    for c in cuelinks_coupons + db_coupons:
+        code = str(c.get("code") or "").strip().upper()
+        if not code or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        merged_coupons.append(c)
+
+    deals: list[dict[str, Any]] = []
+    seen_deal_ids: set[str] = set()
+    for d in live_drops + cuelinks_offers:
+        did = str(d.get("deal_id") or "")
+        if not did or did in seen_deal_ids:
+            continue
+        seen_deal_ids.add(did)
+        deals.append(d)
+
+    clean_store = store_filter.strip().lower()
+    if clean_store and clean_store != "all":
+        deals = [d for d in deals if str(d.get("store") or "").lower() == clean_store]
+        merged_coupons = [c for c in merged_coupons if str(c.get("platform") or "").lower() == clean_store]
+
+    clean_cat = category.strip().lower()
+    if clean_cat and clean_cat != "all":
+        deals = [d for d in deals if str(d.get("category") or "all").lower() in (clean_cat, "all")]
+
+    safe_limit = max(1, min(100, limit))
+    cuelinks_configured = bool(os.getenv("CUELINKS_API_KEY", "").strip() or (cfg.cuelinks_api_key_db or "").strip())
+    return {
+        "deals": deals[:safe_limit],
+        "coupons": merged_coupons[:safe_limit],
+        "stores_covered": list(TARGET_DEAL_STORES),
+        "cuelinks_configured": cuelinks_configured,
+        "verified_only": True,
+        "pincode": pincode.strip() if PINCODE_PATTERN.match((pincode or "").strip()) else "482001",
+    }
+
+
 def get_active_coupons_list(db, platforms: Optional[list[str]] = None) -> list[dict[str, Any]]:
     rows = db.query(PromoCoupon).filter(PromoCoupon.is_active == True).order_by(PromoCoupon.id.asc()).all()
+    cfg = db.query(AppConfig).first()
+    verified: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+
+    for c in rows:
+        code_up = (c.code or "").strip().upper()
+        if not code_up or code_up in SEEDED_FAKE_COUPON_CODES or code_up in seen_codes:
+            continue
+        store_norm = _canonical_target_deal_store(c.platform, "", c.title)
+        if not store_norm:
+            continue
+        raw_url = TARGET_DEAL_STORE_URLS.get(store_norm, "")
+        valid = validate_verified_live_coupon(
+            {
+                "id": c.id,
+                "platform": store_norm,
+                "code": code_up,
+                "title": c.title,
+                "description": c.description,
+                "min_order": c.min_order,
+                "url": raw_url,
+                "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg) if cfg and raw_url else raw_url,
+                "source": "verified_db",
+            }
+        )
+        if valid:
+            seen_codes.add(code_up)
+            verified.append(valid)
+
+    for c in _CUELINKS_LIVE_CACHE.get("coupons", []):
+        code_up = str(c.get("code") or "").strip().upper()
+        if not code_up or code_up in SEEDED_FAKE_COUPON_CODES or code_up in seen_codes:
+            continue
+        seen_codes.add(code_up)
+        verified.append(dict(c))
+
     if platforms:
-        pset = {p.lower() for p in platforms}
-        filtered = [c for c in rows if c.platform.lower() in pset]
-        if filtered:
-            rows = filtered
-        else:
-            rows = rows[:6]
-    return [
-        {
-            "id": c.id,
-            "platform": c.platform,
-            "code": c.code,
-            "title": c.title,
-            "description": c.description,
-            "min_order": c.min_order,
-            "brand_color": c.brand_color,
-        }
-        for c in rows
-    ]
+        pset = {(_canonical_target_deal_store(p) or p).lower() for p in platforms}
+        verified = [c for c in verified if str(c.get("platform") or "").lower() in pset]
+
+    return verified
+
+
+@app.get("/api/deals/live")
+@app.get("/api/deals")
+async def api_live_verified_deals(
+    pincode: str = "482001",
+    store: str = "",
+    category: str = "all",
+    limit: int = 40,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    refresh: bool = False,
+):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first() or AppConfig()
+        return await get_verified_live_deals_and_coupons(
+            db,
+            cfg,
+            pincode=pincode,
+            store_filter=store,
+            category=category,
+            limit=limit,
+            lat=lat,
+            lng=lng,
+            force_refresh=refresh,
+        )
+    finally:
+        db.close()
 
 
 def get_today_ist_date_str() -> str:
@@ -5277,7 +5861,13 @@ def list_deal_notifications(limit: int = 30):
     safe_limit = max(1, min(50, limit))
     db = SessionLocal()
     try:
-        rows = db.query(DealNotification).order_by(DealNotification.id.desc()).limit(safe_limit).all()
+        rows = (
+            db.query(DealNotification)
+            .filter(DealNotification.title != "⚡ Flash Deal: Aashirvaad Atta 5kg")
+            .order_by(DealNotification.id.desc())
+            .limit(safe_limit)
+            .all()
+        )
         return {
             "notifications": [
                 {
@@ -5320,10 +5910,16 @@ async def register_push_token(request: Request):
 
 
 @app.get("/api/coupons")
-def list_active_coupons(platform: str = ""):
+async def list_active_coupons(platform: str = ""):
     db = SessionLocal()
     try:
-        return {"coupons": get_active_coupons_list(db, [platform] if platform.strip() else None)}
+        cfg = db.query(AppConfig).first() or AppConfig()
+        await fetch_cuelinks_live_offers(cfg)
+        plat_list = [platform] if platform.strip() else None
+        return {
+            "coupons": get_active_coupons_list(db, plat_list),
+            "cuelinks_configured": bool(os.getenv("CUELINKS_API_KEY", "").strip() or (cfg.cuelinks_api_key_db or "").strip()),
+        }
     finally:
         db.close()
 
@@ -5332,9 +5928,9 @@ DAILY_SCRATCH_REWARDS = [
     {"reward_type": "coins", "reward_value": 3.0, "reward_title": "₹3 Bonus Wallet Coins Credited!", "coupon_code": ""},
     {"reward_type": "coins", "reward_value": 5.0, "reward_title": "₹5 Bonus Wallet Coins Credited!", "coupon_code": ""},
     {"reward_type": "coins", "reward_value": 2.0, "reward_title": "₹2 Daily Login Bonus Credited!", "coupon_code": ""},
-    {"reward_type": "coupon", "reward_value": 50.0, "reward_title": "Blinkit ₹50 UPI Discount Code Unlocked!", "coupon_code": "BLINKUPI50"},
-    {"reward_type": "coupon", "reward_value": 100.0, "reward_title": "Zomato ₹100 Off Dining & Delivery Code!", "coupon_code": "ZOMATO50"},
-    {"reward_type": "coupon", "reward_value": 75.0, "reward_title": "Instamart ₹75 Off Staples Code!", "coupon_code": "INSTA75"},
+    {"reward_type": "coins", "reward_value": 7.0, "reward_title": "₹7 Mega Check-In Bonus Credited!", "coupon_code": ""},
+    {"reward_type": "coins", "reward_value": 10.0, "reward_title": "₹10 Golden Scratch Jackpot Credited!", "coupon_code": ""},
+    {"reward_type": "coins", "reward_value": 4.0, "reward_title": "₹4 Instant Cashback Bonus Credited!", "coupon_code": ""},
 ]
 
 
@@ -5959,6 +6555,10 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
             <input type="password" name="cuelinks_api_key" placeholder="Leave blank to keep existing key" />
           </div>
           <div>
+            <label>FIREBASE_SERVICE_ACCOUNT_JSON ({html.escape(key_status('FIREBASE_SERVICE_ACCOUNT_JSON', getattr(cfg, 'firebase_sa_json_db', '')))})</label>
+            <input type="password" name="firebase_sa_json" placeholder="Paste full Firebase Service Account JSON (optional override)" />
+          </div>
+          <div>
             <label>Grocery Scraper Endpoint (HTTPS)</label>
             <input type="url" name="grocery_scraper_url" value="{html.escape(cfg.grocery_scraper_url or '')}" />
           </div>
@@ -6183,6 +6783,17 @@ async def save_marketplace_settings(request: Request, _admin: str = Depends(veri
         new_cue = str(form.get("cuelinks_api_key", "")).strip()
         if new_cue:
             cfg.cuelinks_api_key_db = new_cue[:256]
+        new_fb_sa = str(form.get("firebase_sa_json", "")).strip()
+        if new_fb_sa:
+            try:
+                parsed_sa = json.loads(new_fb_sa)
+                if not isinstance(parsed_sa, dict) or parsed_sa.get("type") != "service_account" or not parsed_sa.get("private_key") or not parsed_sa.get("project_id"):
+                    raise HTTPException(status_code=400, detail="Invalid Firebase Service Account JSON.")
+                cfg.firebase_sa_json_db = json.dumps(parsed_sa)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=400, detail="firebase_sa_json must be valid JSON.")
 
         db.commit()
         return RedirectResponse(url="/admin", status_code=303)
@@ -6490,6 +7101,7 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "secrets": {
                     "rapidapi": secret_state("RAPIDAPI_KEY", cfg.rapidapi_key_db),
                     "cuelinks": secret_state("CUELINKS_API_KEY", cfg.cuelinks_api_key_db),
+                    "firebase_fcm": secret_state("FIREBASE_SERVICE_ACCOUNT_JSON", getattr(cfg, "firebase_sa_json_db", "")),
                     "razorpay": secret_state("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db),
                     "woohoo": secret_state("WOOHOO_API_KEY", cfg.woohoo_api_key_db),
                     "xoxoday": secret_state("XOXODAY_API_KEY", cfg.xoxoday_api_key_db),
@@ -7023,6 +7635,17 @@ async def api_save_marketplace(request: Request, _admin: str = Depends(verify_ad
         new_cue = str(body.get("cuelinks_api_key") or "").strip()
         if new_cue:
             cfg.cuelinks_api_key_db = new_cue[:256]
+        new_fb_sa = str(body.get("firebase_sa_json") or "").strip()
+        if new_fb_sa:
+            try:
+                parsed_sa = json.loads(new_fb_sa)
+                if not isinstance(parsed_sa, dict) or parsed_sa.get("type") != "service_account" or not parsed_sa.get("private_key") or not parsed_sa.get("project_id"):
+                    raise HTTPException(status_code=400, detail="Invalid Firebase Service Account JSON.")
+                cfg.firebase_sa_json_db = json.dumps(parsed_sa)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=400, detail="firebase_sa_json must be valid JSON.")
 
         db.commit()
         return {"status": "ok", "message": "Marketplace & scraper settings saved."}
@@ -7299,6 +7922,23 @@ async def api_update_withdrawal(req_id: int, request: Request, _admin: str = Dep
                 user.balance = round(user.balance + w.amount, 2)
         db.commit()
         return {"status": "ok", "withdrawal_status": w.status}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/deals/sync-and-push")
+async def api_admin_sync_and_push_verified_deals(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        cfg = db.query(AppConfig).first() or AppConfig()
+        sent = await scan_and_notify_verified_live_deals(db, cfg)
+        payload = await get_verified_live_deals_and_coupons(db, cfg, limit=30)
+        return {
+            "status": "ok",
+            "fcm_pushed": sent,
+            "verified_deals_count": len(payload.get("deals") or []),
+            "verified_coupons_count": len(payload.get("coupons") or []),
+        }
     finally:
         db.close()
 
@@ -7639,16 +8279,36 @@ async def api_share_extract_post(request: Request):
 # FEATURE 2: "TARGET CART PRICE DROP BELL ALERT" + 30-MIN BACKGROUND PUSH SCHEDULER
 # Sends High-Priority Android Push Notification via FIREBASE_SERVICE_ACCOUNT_JSON (or FCM_SERVER_KEY)
 # ---------------------------------------------------------------------------
-def _get_fcm_v1_access_token_and_project() -> tuple[str, str]:
-    raw_sa = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+def _resolve_firebase_service_account_raw(cfg: Optional[AppConfig] = None) -> str:
+    env_sa = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if env_sa:
+        return env_sa
+    if cfg is not None:
+        db_sa = (getattr(cfg, "firebase_sa_json_db", "") or "").strip()
+        if db_sa:
+            return db_sa
+    db = SessionLocal()
+    try:
+        row = db.query(AppConfig).first()
+        return (getattr(row, "firebase_sa_json_db", "") or "").strip() if row else ""
+    except Exception:
+        return ""
+    finally:
+        db.close()
+
+
+def _get_fcm_v1_access_token_and_project(cfg: Optional[AppConfig] = None) -> tuple[str, str]:
+    raw_sa = _resolve_firebase_service_account_raw(cfg)
     if not raw_sa:
         return "", ""
     try:
         if not raw_sa.startswith("{"):
             raw_sa = base64.b64decode(raw_sa).decode("utf-8")
         sa_info = json.loads(raw_sa)
+        if not isinstance(sa_info, dict) or sa_info.get("type") != "service_account":
+            return "", ""
         project_id = str(sa_info.get("project_id") or "").strip()
-        if not project_id:
+        if not project_id or not sa_info.get("private_key"):
             return "", ""
         from google.oauth2 import service_account
         import google.auth.transport.requests
@@ -7662,6 +8322,73 @@ def _get_fcm_v1_access_token_and_project() -> tuple[str, str]:
         return str(creds.token or ""), project_id
     except Exception:
         return "", ""
+
+
+async def send_fcm_topic_verified_deal_push(
+    title: str,
+    body: str,
+    data_payload: dict[str, str],
+    tag: str = "",
+    cfg: Optional[AppConfig] = None,
+) -> bool:
+    """Broadcasts a strictly validated real deal/offer push to topic jhatpat_deals via FCM HTTP v1."""
+    clean_data = {str(k): str(v or "") for k, v in (data_payload or {}).items()}
+    clean_data.setdefault("click_action", "FLUTTER_NOTIFICATION_CLICK")
+    access_token, project_id = await asyncio.to_thread(_get_fcm_v1_access_token_and_project, cfg)
+    if access_token and project_id:
+        v1_url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+        android_notif: dict[str, Any] = {
+            "channel_id": "jhatpat_deals_channel",
+            "sound": "default",
+            "default_sound": True,
+            "default_vibrate_timings": True,
+            "click_action": "FLUTTER_NOTIFICATION_CLICK",
+        }
+        if tag:
+            android_notif["tag"] = tag[:64]
+        v1_payload = {
+            "message": {
+                "topic": "jhatpat_deals",
+                "notification": {"title": title[:120], "body": body[:350]},
+                "data": clean_data,
+                "android": {"priority": "HIGH", "notification": android_notif},
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    v1_url,
+                    headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                    json=v1_payload,
+                )
+                if resp.status_code in (200, 201):
+                    return True
+        except Exception:
+            pass
+
+    fcm_server_key = os.getenv("FCM_SERVER_KEY", "").strip()
+    if fcm_server_key:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    "https://fcm.googleapis.com/fcm/send",
+                    headers={"Authorization": f"key={fcm_server_key}", "Content-Type": "application/json"},
+                    json={
+                        "to": "/topics/jhatpat_deals",
+                        "priority": "high",
+                        "notification": {
+                            "title": title[:120],
+                            "body": body[:350],
+                            "sound": "default",
+                            "android_channel_id": "jhatpat_deals_channel",
+                        },
+                        "data": clean_data,
+                    },
+                )
+                return resp.status_code == 200
+        except Exception:
+            pass
+    return False
 
 
 async def send_high_priority_fcm_price_drop_push(
@@ -7783,8 +8510,91 @@ def format_cart_price_alert_row(row: CartPriceAlert) -> dict[str, Any]:
     }
 
 
+async def _resolve_live_in_stock_item_offers(
+    db: Any,
+    item_query: str,
+    pincode: str,
+    cfg: AppConfig,
+) -> dict[str, dict[str, Any]]:
+    """Queries live in-stock store APIs + verified fresh observations only (never static catalog estimates)."""
+    clean_q = sanitize_store_search_query(item_query)
+    if not clean_q:
+        return {}
+    clean_pin = pincode if PINCODE_PATTERN.match(str(pincode or "")) else "482001"
+    inferred_cat = detect_query_category(clean_q, "all")
+    candidates: list[dict[str, Any]] = []
+
+    # 1. Fresh live verified store observations reported in last 12 hours
+    obs_map = get_fresh_observed_prices(db, clean_pin, clean_q, max_age_hours=12)
+    for pkey, obs in obs_map.items():
+        if float(obs.selling_price or 0) >= 1.0:
+            candidates.append(
+                {
+                    "platform": obs.platform,
+                    "selling_price": float(obs.selling_price),
+                    "affiliate_url": obs.direct_url or "",
+                    "in_stock": True,
+                    "is_live_price": True,
+                }
+            )
+
+    # 2. Direct real-time store fetchers (Blinkit, Flipkart, RapidAPI)
+    tasks = []
+    if inferred_cat in ("grocery", "electronics", "all"):
+        tasks.append(fetch_blinkit_live_items(clean_q, clean_pin, inferred_cat, cfg))
+    if not is_food_query(clean_q):
+        tasks.append(fetch_flipkart_live_items(clean_q, inferred_cat, cfg))
+
+    unified_rapid_key = resolve_secret("RAPIDAPI_KEY", cfg.rapidapi_key_db)
+    if cfg.enable_rapidapi_scraper and unified_rapid_key:
+        api_url = (
+            cfg.grocery_scraper_url
+            if inferred_cat == "grocery"
+            else (cfg.fashion_scraper_url if inferred_cat == "fashion" else cfg.ecommerce_scraper_url)
+        )
+        if api_url:
+            tasks.append(fetch_rapidapi_items(api_url, unified_rapid_key, clean_q, clean_pin, inferred_cat, cfg))
+
+    if tasks:
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        for batch in batches:
+            if isinstance(batch, list):
+                for hit in batch:
+                    if isinstance(hit, dict):
+                        candidates.append(hit)
+
+    best_by_store: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        # Strictly reject out-of-stock / Notify Me or catalog estimates
+        if c.get("in_stock") is False:
+            continue
+        avail_txt = f"{c.get('availability_status') or ''} {c.get('delivery_time') or ''}".lower()
+        if any(oos in avail_txt for oos in ("notify", "out of stock", "sold out", "unavailable")):
+            continue
+        src = str(c.get("source") or "").lower()
+        if "catalog" in src or "estimated" in src:
+            continue
+        try:
+            price = float(c.get("selling_price") or 0.0)
+        except Exception:
+            price = 0.0
+        if price < 1.0:
+            continue
+        plat = str(c.get("platform") or "").strip()
+        if not plat:
+            continue
+        key = plat.lower()
+        if key not in best_by_store or price < best_by_store[key]["selling_price"]:
+            best_by_store[key] = {
+                "platform": plat,
+                "selling_price": round(price, 2),
+                "affiliate_url": str(c.get("affiliate_url") or ""),
+            }
+    return best_by_store
+
+
 async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppConfig) -> bool:
-    """Checks live store totals for a CartPriceAlert and triggers FCM push if total <= target_price."""
+    """Checks LIVE in-stock store totals for a CartPriceAlert and triggers FCM push ONLY when verified total <= target_price."""
     try:
         raw_items = json.loads(alert.items_json or "[]")
     except Exception:
@@ -7800,35 +8610,43 @@ async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppCo
         if s.name.lower() in target_names
     ]
     store_totals: dict[str, dict[str, Any]] = {
-        s.name: {"store": s, "total": 0.0, "matched": 0}
+        s.name.lower(): {"store": s, "total": 0.0, "matched": 0, "affiliate_url": ""}
         for s in stores
     }
 
     for entry in raw_items[:25]:
         name = str(entry.get("name") or entry.get("query") or alert.alert_title).strip()
         qty = max(1, int(entry.get("qty") or 1))
-        seed = find_exact_catalog_match(name)
-        if seed:
-            for s_name, bucket in store_totals.items():
-                if s_name in seed["rates"]:
-                    _, sell = apply_price_markup(seed["rates"][s_name], cfg, bucket["store"].store_markup)
-                    bucket["total"] = round(bucket["total"] + sell * qty, 2)
-                    bucket["matched"] += 1
+        live_offers = await _resolve_live_in_stock_item_offers(db, name, clean_pin, cfg)
+        for pkey, offer in live_offers.items():
+            bucket = store_totals.get(pkey)
+            if not bucket:
+                continue
+            bucket["total"] = round(bucket["total"] + float(offer["selling_price"]) * qty, 2)
+            bucket["matched"] += 1
+            if not bucket["affiliate_url"] and offer.get("affiliate_url"):
+                bucket["affiliate_url"] = str(offer["affiliate_url"])
 
-    valid_buckets = [b for b in store_totals.values() if b["matched"] > 0]
+    required_matches = len(raw_items[:25])
+    # For a cart alert, require all items in stock on that store; for single product require >= 1 live match
+    valid_buckets = [
+        b for b in store_totals.values()
+        if b["matched"] >= (required_matches if required_matches > 1 else 1) and b["total"] > 0
+    ]
     if valid_buckets:
         valid_buckets.sort(key=lambda b: (-b["matched"], b["total"]))
         best = valid_buckets[0]
         live_lowest = float(best["total"])
         best_store = best["store"]
         primary_query = str(raw_items[0].get("name") or raw_items[0].get("query") or alert.alert_title)
-        direct_url = build_store_search_url(best_store, primary_query, clean_pin)
-        live_aff_url = wrap_cuelinks_affiliate_url(direct_url, cfg)
+        direct_url = best["affiliate_url"] or build_store_search_url(best_store, primary_query, clean_pin)
+        live_aff_url = wrap_cuelinks_affiliate_url(direct_url, cfg) if "linksredirect.com" not in direct_url else direct_url
         best_plat_name = best_store.name
     else:
-        live_lowest = float(alert.current_price or 0)
-        best_plat_name = alert.cheapest_platform or "Blinkit"
-        live_aff_url = alert.affiliate_url or ""
+        # Never evaluate target drop on unverified catalog estimates or out-of-stock stores
+        alert.last_checked_at = datetime.utcnow()
+        db.commit()
+        return False
 
     alert.last_checked_price = live_lowest
     alert.last_checked_at = datetime.utcnow()
@@ -7854,7 +8672,7 @@ async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppCo
         alert.triggered_at = now_utc
         notif_title = f"🔔 Target Price Hit! ₹{int(round(live_lowest))} on {best_plat_name}"
         notif_body = (
-            f"{alert.alert_title} dropped to ₹{int(round(live_lowest))} "
+            f"{alert.alert_title} is live & in stock at ₹{int(round(live_lowest))} "
             f"(your target: ₹{int(round(alert.target_price))}). Tap to checkout on {best_plat_name}!"
         )
         # Save in DealNotification feed so in-app & background local notification poller also rings
@@ -7885,6 +8703,95 @@ async def evaluate_single_cart_price_alert(db, alert: CartPriceAlert, cfg: AppCo
 
     db.commit()
     return False
+
+
+async def scan_and_notify_verified_live_deals(db: Any, cfg: AppConfig) -> int:
+    """Finds genuinely verified live price drops & active Cuelinks offers and broadcasts deduplicated FCM pushes."""
+    now_ts = time.time()
+    # Prune expired in-memory dedupe entries older than 24h
+    for k in [k for k, ts in _NOTIFIED_DEAL_KEYS.items() if now_ts - ts > 86400]:
+        _NOTIFIED_DEAL_KEYS.pop(k, None)
+
+    recent_cutoff = datetime.utcnow() - timedelta(hours=24)
+    recent_titles = {
+        (row.title or "").strip().lower()
+        for row in db.query(DealNotification)
+        .filter(DealNotification.created_at >= recent_cutoff)
+        .limit(120)
+        .all()
+    }
+
+    payload = await get_verified_live_deals_and_coupons(
+        db,
+        cfg,
+        pincode="482001",
+        limit=25,
+        force_refresh=True,
+    )
+    deals = payload.get("deals") or []
+    sent_count = 0
+
+    for d in deals:
+        if sent_count >= 2:
+            break
+        deal_type = str(d.get("deal_type") or "")
+        store = str(d.get("store") or "")
+        title = str(d.get("title") or "").strip()
+        aff_url = str(d.get("affiliate_url") or "").strip()
+        if not store or not title or not is_safe_http_url(aff_url):
+            continue
+        if d.get("in_stock") is not True or d.get("verified") is not True:
+            continue
+
+        if deal_type == "price_drop":
+            pct = float(d.get("discount_pct") or 0.0)
+            sav = float(d.get("savings") or 0.0)
+            sell = float(d.get("selling_price") or 0.0)
+            mrp = float(d.get("mrp") or 0.0)
+            if pct < 10.0 or sav < 5.0 or sell <= 0 or mrp <= sell:
+                continue
+            notif_title = f"🔥 {int(round(pct))}% OFF Live Drop on {store}: ₹{int(round(sell))}"
+            notif_body = f"{title} dropped to ₹{int(round(sell))} (MRP ₹{int(round(mrp))}, Save ₹{int(round(sav))}) · In Stock now!"
+        else:
+            # Verified active Cuelinks coupon or offer
+            code = str(d.get("coupon_code") or d.get("code") or "").strip().upper()
+            desc = str(d.get("description") or "").strip()
+            notif_title = f"🏷️ Verified {store} Deal" + (f": Code {code}" if code else " Live")
+            notif_body = f"{title}" + (f" · {desc}" if desc and desc != title else "")
+
+        deal_key = str(d.get("deal_id") or notif_title).strip().lower()
+        if deal_key in _NOTIFIED_DEAL_KEYS or notif_title.strip().lower() in recent_titles:
+            continue
+
+        notif_row = DealNotification(
+            title=notif_title[:140],
+            message=notif_body[:450],
+            deep_link_query=str(d.get("deep_link_query") or title)[:140],
+            deep_link_url=aff_url[:500],
+            category=str(d.get("category") or "all")[:30],
+        )
+        db.add(notif_row)
+        db.commit()
+        recent_titles.add(notif_title.strip().lower())
+        _NOTIFIED_DEAL_KEYS[deal_key] = now_ts
+
+        await send_fcm_topic_verified_deal_push(
+            title=notif_title[:120],
+            body=notif_body[:350],
+            data_payload={
+                "type": "verified_deal",
+                "deal_type": deal_type,
+                "store": store,
+                "deep_link_url": aff_url,
+                "deep_link_query": str(d.get("deep_link_query") or title)[:120],
+                "coupon_code": str(d.get("coupon_code") or d.get("code") or ""),
+            },
+            tag=deal_key,
+            cfg=cfg,
+        )
+        sent_count += 1
+
+    return sent_count
 
 
 async def run_cart_price_alerts_check_cycle() -> int:
@@ -7922,6 +8829,9 @@ async def run_cart_price_alerts_check_cycle() -> int:
             fired = await evaluate_single_cart_price_alert(db, alert, cfg)
             if fired:
                 triggered_count += 1
+
+        deals_pushed = await scan_and_notify_verified_live_deals(db, cfg)
+        triggered_count += deals_pushed
         return triggered_count
     except Exception:
         return triggered_count
