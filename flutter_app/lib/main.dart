@@ -341,17 +341,33 @@ Map<String, List<double>> _dartExtractPackUnits(String text) {
 bool _dartPackMatchesQuery(String candidate, String query) {
   final qMulti = _dartDetectMultiPackCount(query);
   final cMulti = _dartDetectMultiPackCount(candidate);
-  if (qMulti == 1 && cMulti > 1) return false;
-  if (qMulti > 1 && cMulti != qMulti) return false;
-
   final qUnits = _dartExtractPackUnits(query);
   final cUnits = _dartExtractPackUnits(candidate);
+
+  if (qMulti == 1 && cMulti > 1) {
+    final sameTotal = ['wt', 'vol'].any((fam) {
+      final qList = qUnits[fam]!;
+      final cList = cUnits[fam]!;
+      return qList.any((qv) => cList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    });
+    if (!sameTotal) return false;
+  } else if (qMulti > 1 && cMulti != qMulti) {
+    final sameTotal = ['wt', 'vol'].any((fam) {
+      final qList = qUnits[fam]!;
+      final cList = cUnits[fam]!;
+      return qList.any((qv) => cList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    });
+    if (!sameTotal) return false;
+  }
+
   for (final fam in const ['wt', 'vol', 'data']) {
     final qvList = qUnits[fam]!;
     if (qvList.isEmpty) continue;
     final cvList = cUnits[fam]!;
     if (cvList.isEmpty) return false;
-    final matched = qvList.any((qv) => cvList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    final matched = (fam == 'data' && qvList.length >= 2)
+        ? qvList.every((qv) => cvList.any((cv) => (cv - qv).abs() <= 0.5))
+        : qvList.any((qv) => cvList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
     if (!matched) return false;
   }
   return true;
@@ -417,6 +433,12 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     final hasQPack = qUnits.values.any((v) => v.isNotEmpty) || _dartDetectMultiPackCount(cleanQ) > 1;
     final packRef = (hasQPack || fallbackPackSize.trim().isEmpty) ? cleanQ : '$cleanQ $fallbackPackSize';
     const stopWords = {'the', 'and', 'for', 'with', 'of', 'in', 'pack', 'packs', 'pcs', 'pc', 'unit', 'combo'};
+    const guardMods = {
+      'mini', 'plus', 'pro', 'max', 'ultra', 'fe', 'lite', 'everyday', 'special', 'double',
+      'garlic', 'herbs', 'gold', 'moti', 'calci', 'cow', 'buffalo', 'lactose', 'pouch', 'elite',
+    };
+    final qRefNorm = '$cleanQ $fallbackPackSize'.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
+    final qRefTokens = qRefNorm.split(' ').toSet();
     final qStripped = cleanQ.toLowerCase().replaceAll(
       RegExp(r'\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\b'),
       ' ',
@@ -424,7 +446,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     final qWords = qStripped
         .replaceAll(RegExp(r'[^a-z0-9\s]+'), ' ')
         .split(RegExp(r'\s+'))
-        .where((w) => w.length >= 2 && !stopWords.contains(w))
+        .where((w) => (w.length >= 2 || RegExp(r'^\d+$').hasMatch(w)) && !stopWords.contains(w))
         .toList();
     if (qWords.isEmpty) return null;
 
@@ -450,6 +472,10 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
 
       final tNorm = fullTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
       final tTokens = tNorm.split(' ').toSet();
+      if (guardMods.any((m) => tTokens.contains(m) && !qRefTokens.contains(m))) continue;
+      if (qRefTokens.contains('tetra') && tTokens.contains('pouch')) continue;
+      if (qRefTokens.contains('pouch') && tTokens.contains('tetra')) continue;
+      if (qWords.any((w) => RegExp(r'^\d+$').hasMatch(w) && !tTokens.contains(w))) continue;
       final matchedCnt = qWords.where((w) => tTokens.contains(w) || (w.length >= 4 && tNorm.contains(w))).length;
       if (qWords.length <= 2) {
         if (matchedCnt < qWords.length) continue;
@@ -6600,11 +6626,13 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
   int? _lastReportedPrice;
   Timer? _inspectTimer1;
   Timer? _inspectTimer2;
+  Timer? _inspectTimer3;
 
   @override
   void dispose() {
     _inspectTimer1?.cancel();
     _inspectTimer2?.cancel();
+    _inspectTimer3?.cancel();
     super.dispose();
   }
 
@@ -6640,8 +6668,10 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
   void _scheduleLivePriceInspection() {
     _inspectTimer1?.cancel();
     _inspectTimer2?.cancel();
-    _inspectTimer1 = Timer(const Duration(milliseconds: 450), _inspectRenderedLivePrice);
+    _inspectTimer3?.cancel();
+    _inspectTimer1 = Timer(const Duration(milliseconds: 550), _inspectRenderedLivePrice);
     _inspectTimer2 = Timer(const Duration(milliseconds: 1700), _inspectRenderedLivePrice);
+    _inspectTimer3 = Timer(const Duration(milliseconds: 3300), _inspectRenderedLivePrice);
   }
 
   Future<void> _inspectRenderedLivePrice() async {
@@ -6660,9 +6690,14 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
           var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
           var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
-            return w.length >= 2 && !stop[w];
+            return (w.length >= 2 || /^\\d+$/.test(w)) && !stop[w];
           });
           if (!words.length) return null;
+
+          var refNorm = (rawTitle + ' ' + rawPack).toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+          var refTokens = {};
+          refNorm.split(' ').forEach(function(t) { if (t) refTokens[t] = 1; });
+          var modGuards = ['mini','plus','pro','max','ultra','fe','lite','everyday','special','double','garlic','herbs','gold','moti','calci','cow','buffalo','lactose','elite'];
 
           var packRef = rawPack || rawTitle;
           var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/i);
@@ -6701,16 +6736,36 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           var best = null;
           for (var i = 0; i < els.length; i++) {
             var el = els[i];
+            if (!el || el.offsetWidth === 0 || el.offsetHeight === 0) continue;
+            var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
             var txt = (el.innerText || '').trim();
-            if (txt.length < 8 || txt.length > 700) continue;
+            if (txt.length < 8 || txt.length > 550) continue;
             if (txt.indexOf('₹') === -1 && !/rs\\.?\\s*\\d/i.test(txt)) continue;
             var low = txt.toLowerCase();
             if (words[0].length >= 3 && low.indexOf(words[0]) === -1) continue;
 
+            var addCount = (txt.match(/\\badd(\\s+to\\s+cart)?\\b/gi) || []).length;
+            if (addCount > 1) continue;
+
+            var lowNorm = low.replace(/[^a-z0-9]+/g, ' ');
+            var lowToks = {};
+            lowNorm.split(' ').forEach(function(t) { if (t) lowToks[t] = 1; });
+
+            var modConflict = false;
+            for (var mg = 0; mg < modGuards.length; mg++) {
+              var g = modGuards[mg];
+              if (lowToks[g] && !refTokens[g]) { modConflict = true; break; }
+            }
+            if (modConflict) continue;
+
+            var numConflict = false;
             var matched = 0;
             for (var j = 0; j < words.length; j++) {
+              if (/^\\d+$/.test(words[j]) && !lowToks[words[j]]) { numConflict = true; break; }
               if (low.indexOf(words[j]) !== -1) matched++;
             }
+            if (numConflict) continue;
             var req = words.length <= 2 ? words.length : Math.ceil(words.length * 0.65);
             if (matched < req) continue;
 
@@ -6722,7 +6777,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
               .replace(/(?:₹|rs\\.?)\\s*\\d[\\d,]*\\s*off/gi, ' ')
               .replace(/(?:above|over|min(?:imum)?|free[^\\n]{0,20})\\s*(?:₹|rs\\.?)\\s*\\d[\\d,]*/gi, ' ');
             var priceMatches = cleaned.match(/(?:₹|rs\\.?\\s*)(\\d[\\d,]*(?:\\.\\d{1,2})?)/gi);
-            if (!priceMatches || priceMatches.length > 5) continue;
+            if (!priceMatches || priceMatches.length > 2) continue;
 
             var nums = [];
             for (var k = 0; k < priceMatches.length; k++) {
@@ -6741,7 +6796,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 
             var sell = nums[0];
             var mrp = Math.max(sell, struckMrp || (nums.length > 1 && nums[1] >= sell ? nums[1] : sell));
-            var sc = (matched * 25) + (pk.exact ? 40 : 0) - Math.floor(txt.length / 45);
+            var sc = (matched * 25) + (pk.exact ? 40 : 0) + (addCount === 1 ? 15 : 0) - Math.floor(txt.length / 45);
             if (!best || sc > best.sc || (sc === best.sc && txt.length < best.len)) {
               best = { sc: sc, len: txt.length, selling: sell, mrp: mrp, url: window.location.href };
             }
@@ -7165,9 +7220,11 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     {'title': 'Realme Narzo 70x 5G (6GB, 128GB)', 'search_query': 'Realme Narzo 70x 5G 128GB', 'category': 'electronics', 'brand': 'Realme', 'variant': '6GB, 128GB', 'aliases': 'realme narzo mobile phone smartphone 5g'},
     {'title': 'boAt Airdopes 141 ANC TWS Earbuds', 'search_query': 'boAt Airdopes 141 ANC Earbuds', 'category': 'electronics', 'brand': 'boAt', 'variant': 'ANC 42H', 'aliases': 'earbuds boat airdopes tws bluetooth headphones'},
     {'title': 'OnePlus Nord Buds 2r TWS Earbuds', 'search_query': 'OnePlus Nord Buds 2r Earbuds', 'category': 'electronics', 'brand': 'OnePlus', 'variant': '38H Playback', 'aliases': 'earbuds oneplus buds tws bluetooth'},
-    {'title': 'Amul Taaza Toned Milk 1L', 'search_query': 'Amul Taaza Toned Milk 1L', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L', 'aliases': 'milk amul taaza toned doodh dairy'},
+    {'title': 'Amul Taaza Toned Milk 1L', 'search_query': 'Amul Taaza Toned Milk 1L', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L Tetra', 'aliases': 'milk amul taaza toned doodh dairy tetra'},
+    {'title': 'Amul Taaza Toned Milk 1L (Pouch)', 'search_query': 'Amul Taaza Toned Milk 1L Pouch', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L Pouch', 'aliases': 'milk amul taaza pouch 1l dairy'},
     {'title': 'Amul Taaza Toned Milk 500ml', 'search_query': 'Amul Taaza Toned Milk 500ml', 'category': 'grocery', 'brand': 'Amul', 'variant': '500ml', 'aliases': 'milk amul taaza toned doodh dairy'},
     {'title': 'Amul Gold Full Cream Milk 1L', 'search_query': 'Amul Gold Full Cream Milk 1L', 'category': 'grocery', 'brand': 'Amul', 'variant': '1L', 'aliases': 'milk amul gold full cream doodh'},
+    {'title': 'Amul Gold Full Cream Milk 500ml', 'search_query': 'Amul Gold Full Cream Milk 500ml', 'category': 'grocery', 'brand': 'Amul', 'variant': '500ml', 'aliases': 'milk amul gold 500ml full cream doodh'},
     {'title': 'Aashirvaad Shudh Chakki Atta 5kg', 'search_query': 'Aashirvaad Shudh Chakki Atta 5kg', 'category': 'grocery', 'brand': 'Aashirvaad', 'variant': '5kg', 'aliases': 'atta aashirvaad wheat flour chakki'},
     {'title': 'Aashirvaad Shudh Chakki Atta 10kg', 'search_query': 'Aashirvaad Shudh Chakki Atta 10kg', 'category': 'grocery', 'brand': 'Aashirvaad', 'variant': '10kg', 'aliases': 'atta aashirvaad wheat flour chakki'},
     {'title': 'Fortune Chakki Fresh Atta 5kg', 'search_query': 'Fortune Chakki Fresh Atta 5kg', 'category': 'grocery', 'brand': 'Fortune', 'variant': '5kg', 'aliases': 'atta fortune wheat flour chakki'},
@@ -7184,8 +7241,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
     {'title': 'Amul Malai Fresh Paneer 200g', 'search_query': 'Amul Malai Fresh Paneer 200g', 'category': 'grocery', 'brand': 'Amul', 'variant': '200g', 'aliases': 'paneer fresh paneer malai'},
     {'title': 'Amul Masti Fresh Pouch Dahi Curd 400g', 'search_query': 'Amul Masti Dahi Curd 400g', 'category': 'grocery', 'brand': 'Amul', 'variant': '400g', 'aliases': 'curd dahi yogurt amul masti'},
     {'title': 'Coca-Cola Original Soft Drink 750ml', 'search_query': 'Coca Cola Soft Drink 750ml', 'category': 'grocery', 'brand': 'Coca-Cola', 'variant': '750ml', 'aliases': 'cold drinks coca cola coke soft drink'},
-    {'title': 'Maggi 2-Minute Masala Noodles (Pack of 4)', 'search_query': 'Maggi 2-Minute Masala Noodles Pack of 4', 'category': 'grocery', 'brand': 'Maggi', 'variant': 'Pack of 4', 'aliases': 'maggi noodles snacks'},
-    {'title': 'Cadbury Dairy Milk Silk Chocolate 150g', 'search_query': 'Cadbury Dairy Milk Silk Chocolate 150g', 'category': 'grocery', 'brand': 'Cadbury', 'variant': '150g', 'aliases': 'chocolate dairy milk cadbury silk'},
+    {'title': 'Maggi 2-Minute Masala Noodles 280g (Pack of 4)', 'search_query': 'Maggi Masala Noodles 280g', 'category': 'grocery', 'brand': 'Maggi', 'variant': '280g', 'aliases': 'maggi noodles snacks'},
+    {'title': 'Cadbury Dairy Milk Silk Milk Chocolate 144g', 'search_query': 'Cadbury Dairy Milk Silk Chocolate 144g', 'category': 'grocery', 'brand': 'Cadbury', 'variant': '144g', 'aliases': 'chocolate dairy milk cadbury silk'},
     {'title': "U.S. Polo Assn. Cotton Slim Fit Men's T-Shirt", 'search_query': 'US Polo Cotton Slim Fit Mens T-Shirt', 'category': 'fashion', 'brand': 'U.S. Polo Assn.', 'variant': 'Slim Fit Cotton', 'aliases': 't-shirt tshirt shirt polo clothes'},
     {'title': 'Campus Mesh Cushion Running Sneakers', 'search_query': 'Campus Mesh Running Sneakers Shoes', 'category': 'fashion', 'brand': 'Campus', 'variant': 'Mesh Cushion', 'aliases': 'sneakers shoes running shoes footwear'},
   ];
@@ -7245,8 +7302,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         {'label': 'Rice', 'query': 'India Gate Classic Basmati Rice 1kg', 'cat': 'grocery'},
         {'label': 'Dal', 'query': 'Tata Sampann Toor Dal 1kg', 'cat': 'grocery'},
         {'label': 'Paneer', 'query': 'Amul Malai Fresh Paneer 200g', 'cat': 'grocery'},
-        {'label': 'Ice Cream', 'query': 'Amul Vanilla Ice Cream 750ml', 'cat': 'grocery'},
-        {'label': 'Chocolates', 'query': 'Cadbury Dairy Milk Silk Chocolate 150g', 'cat': 'grocery'},
+        {'label': 'Ice Cream', 'query': 'Amul Vanilla Ice Cream 1L', 'cat': 'grocery'},
+        {'label': 'Chocolates', 'query': 'Cadbury Dairy Milk Silk Chocolate 144g', 'cat': 'grocery'},
         {'label': 'Ready-to-Eat', 'query': 'MTR Ready to Eat Dal Makhani 300g', 'cat': 'grocery'},
       ],
     },

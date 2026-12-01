@@ -460,6 +460,14 @@ def init_db() -> None:
             if not (cfg.admob_app_open_id or "").strip() or (cfg.admob_app_open_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
                 cfg.admob_app_open_id = DEFAULT_LIVE_ADMOB_APP_OPEN_ID
 
+        # One-time purge of pre-v2.0.40 misread WebView observed cache (e.g. BigBasket hidden ₹64 bug)
+        try:
+            db.query(LiveObservedPrice).filter(
+                LiveObservedPrice.updated_at < datetime(2026, 12, 1, 2, 50, 0)
+            ).delete(synchronize_session=False)
+        except Exception:
+            pass
+
         if db.query(MarketplaceStore).count() == 0:
             db.add_all(
                 [
@@ -955,6 +963,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Apple iPhone 13 (128GB)",
         "search_query": "Apple iPhone 13 128GB",
         "image_query": "iPhone 13 smartphone",
+        "mrp": 59900.0,
         "rates": {"Amazon": 44999.0, "Flipkart": 43999.0},
     },
     {
@@ -966,6 +975,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Apple iPhone 14 (128GB)",
         "search_query": "Apple iPhone 14 128GB",
         "image_query": "iPhone 14 smartphone",
+        "mrp": 69900.0,
         "rates": {"Amazon": 54999.0, "Flipkart": 52999.0},
     },
     {
@@ -977,7 +987,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Apple iPhone 15 (128GB)",
         "search_query": "Apple iPhone 15 128GB",
         "image_query": "iPhone 15 smartphone",
-        "rates": {"Amazon": 61499.0, "Flipkart": 59999.0},
+        "mrp": 79900.0,
+        "rates": {"Amazon": 73999.0, "Flipkart": 74900.0},
     },
     {
         "exact_keywords": ("iphone 16", "apple iphone 16", "apple iphone 16 128gb", "apple iphone 16 (128gb)"),
@@ -988,6 +999,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Apple iPhone 16 (128GB)",
         "search_query": "Apple iPhone 16 128GB",
         "image_query": "iPhone 16 smartphone",
+        "mrp": 79900.0,
         "rates": {"Amazon": 74900.0, "Flipkart": 73999.0},
     },
     {
@@ -999,6 +1011,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Redmi 13C 5G (6GB, 128GB)",
         "search_query": "Redmi 13C 5G 6GB 128GB",
         "image_query": "Xiaomi Redmi smartphone",
+        "mrp": 13999.0,
         "rates": {"Amazon": 10499.0, "Flipkart": 10299.0},
     },
     {
@@ -1010,7 +1023,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Redmi Note 13 5G (6GB, 128GB)",
         "search_query": "Redmi Note 13 5G 6GB 128GB",
         "image_query": "Redmi Note smartphone",
-        "rates": {"Amazon": 15999.0, "Flipkart": 15499.0},
+        "mrp": 20999.0,
+        "rates": {"Amazon": 14499.0, "Flipkart": 13980.0},
     },
     {
         "exact_keywords": ("vivo t4x", "vivo t4x 5g", "vivo t4x 5g 8gb 128gb", "vivo t4x 5g (8gb, 128gb)"),
@@ -1021,6 +1035,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "vivo T4x 5G (8GB, 128GB)",
         "search_query": "vivo T4x 5G 8GB 128GB",
         "image_query": "Vivo smartphone",
+        "mrp": 19999.0,
         "rates": {"Flipkart": 14999.0, "Amazon": 15499.0},
     },
     {
@@ -1032,7 +1047,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Samsung Galaxy S23 (8GB, 128GB)",
         "search_query": "Samsung Galaxy S23 8GB 128GB",
         "image_query": "Samsung Galaxy S23",
-        "rates": {"Amazon": 42999.0, "Flipkart": 41999.0},
+        "mrp": 89999.0,
+        "rates": {"Amazon": 44999.0, "Flipkart": 43999.0},
     },
     {
         "exact_keywords": ("samsung galaxy m35", "galaxy m35", "samsung m35", "samsung galaxy m35 5g (6gb, 128gb)"),
@@ -1043,6 +1059,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Samsung Galaxy M35 5G (6GB, 128GB)",
         "search_query": "Samsung Galaxy M35 5G 6GB 128GB",
         "image_query": "Samsung Galaxy smartphone",
+        "mrp": 24999.0,
         "rates": {"Amazon": 14999.0, "Flipkart": 15490.0},
     },
     {
@@ -1054,6 +1071,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "OnePlus Nord CE 4 Lite 5G (8GB, 128GB)",
         "search_query": "OnePlus Nord CE 4 Lite 5G 128GB",
         "image_query": "OnePlus Nord smartphone",
+        "mrp": 20999.0,
         "rates": {"Amazon": 17999.0, "Flipkart": 18299.0},
     },
     {
@@ -1065,6 +1083,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Realme Narzo 70x 5G (6GB, 128GB)",
         "search_query": "Realme Narzo 70x 5G 128GB",
         "image_query": "Realme smartphone",
+        "mrp": 16999.0,
         "rates": {"Amazon": 12499.0, "Flipkart": 12999.0},
     },
     {
@@ -1076,7 +1095,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "boAt Airdopes 141 ANC TWS Earbuds",
         "search_query": "boAt Airdopes 141 ANC Earbuds",
         "image_query": "wireless earbuds headphones",
-        "rates": {"Amazon": 1299.0, "Flipkart": 1249.0, "Blinkit": 1399.0, "Zepto": 1349.0},
+        "mrp": 5990.0,
+        "rates": {"Amazon": 1599.0, "Flipkart": 1699.0, "Blinkit": 1699.0, "Zepto": 1699.0},
     },
     {
         "exact_keywords": ("oneplus nord buds 2r", "nord buds 2r", "oneplus nord buds 2r tws earbuds"),
@@ -1087,21 +1107,34 @@ ALL_IN_ONE_CATALOG = [
         "title": "OnePlus Nord Buds 2r TWS Earbuds",
         "search_query": "OnePlus Nord Buds 2r Earbuds",
         "image_query": "wireless earbuds headphones",
+        "mrp": 2299.0,
         "rates": {"Amazon": 1799.0, "Flipkart": 1749.0, "Blinkit": 1899.0},
     },
 
-    # Morning Essentials (Updated Dec 2026 Retail MRPs & Rates)
+    # Morning Essentials (Verified Against Live Blinkit, Zepto, BigBasket, Flipkart Minutes & Instamart)
     {
-        "exact_keywords": ("amul taaza toned milk 1l", "amul milk 1l", "toned milk 1l", "amul taaza 1l"),
-        "suggestion_aliases": ("milk", "amul milk", "toned milk", "taaza", "doodh", "dairy"),
+        "exact_keywords": ("amul taaza toned milk 1l", "amul taaza homogenised toned milk 1l", "amul taaza tetra 1l", "amul milk 1l", "toned milk 1l", "amul taaza 1l"),
+        "suggestion_aliases": ("milk", "amul milk", "toned milk", "taaza", "doodh", "dairy", "tetra milk"),
         "category": "grocery",
         "brand": "Amul",
-        "variant": "1L",
+        "variant": "1L Tetra",
         "title": "Amul Taaza Toned Milk 1L",
         "search_query": "Amul Taaza Toned Milk 1L",
         "image_query": "milk glass bottle dairy",
         "mrp": 80.0,
-        "rates": {"Blinkit": 80.0, "Zepto": 79.0, "BigBasket": 78.0, "Flipkart Minutes": 78.0, "Instamart": 80.0},
+        "rates": {"Blinkit": 80.0, "Zepto": 80.0, "Instamart": 80.0, "BigBasket": 78.0, "Flipkart Minutes": 78.0},
+    },
+    {
+        "exact_keywords": ("amul taaza toned milk 1l pouch", "amul taaza milk 1l pouch", "amul milk 1l pouch", "taaza 1l pouch"),
+        "suggestion_aliases": ("milk", "amul milk pouch", "taaza pouch 1l", "dairy"),
+        "category": "grocery",
+        "brand": "Amul",
+        "variant": "1L Pouch",
+        "title": "Amul Taaza Toned Milk 1L (Pouch)",
+        "search_query": "Amul Taaza Toned Milk 1L Pouch",
+        "image_query": "milk glass bottle dairy",
+        "mrp": 64.0,
+        "rates": {"BigBasket": 61.0, "Flipkart Minutes": 61.0, "Zepto": 62.0, "Blinkit": 62.0, "Instamart": 62.0},
     },
     {
         "exact_keywords": ("amul taaza toned milk 500ml", "amul milk 500ml", "toned milk 500ml", "amul taaza 500ml", "amul milk", "toned milk"),
@@ -1112,11 +1145,11 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Taaza Toned Milk 500ml",
         "search_query": "Amul Taaza Toned Milk 500ml",
         "image_query": "milk glass bottle dairy",
-        "mrp": 31.0,
-        "rates": {"Blinkit": 30.0, "Zepto": 31.0, "BigBasket": 30.0, "Flipkart Minutes": 30.0, "Instamart": 31.0},
+        "mrp": 30.0,
+        "rates": {"Flipkart Minutes": 27.0, "BigBasket": 27.0, "Zepto": 28.0, "Instamart": 29.0, "Blinkit": 30.0},
     },
     {
-        "exact_keywords": ("amul gold full cream milk 1l", "amul gold milk 1l", "full cream milk 1l"),
+        "exact_keywords": ("amul gold full cream milk 1l", "amul gold milk 1l", "full cream milk 1l", "amul gold 1l"),
         "suggestion_aliases": ("milk", "amul gold", "full cream milk", "doodh"),
         "category": "grocery",
         "brand": "Amul",
@@ -1124,8 +1157,20 @@ ALL_IN_ONE_CATALOG = [
         "title": "Amul Gold Full Cream Milk 1L",
         "search_query": "Amul Gold Full Cream Milk 1L",
         "image_query": "milk glass bottle dairy",
-        "mrp": 74.0,
-        "rates": {"Blinkit": 74.0, "Zepto": 74.0, "BigBasket": 72.0, "Flipkart Minutes": 72.0, "Instamart": 74.0},
+        "mrp": 86.0,
+        "rates": {"Blinkit": 86.0, "Zepto": 86.0, "Flipkart Minutes": 86.0, "Instamart": 86.0, "BigBasket": 84.0},
+    },
+    {
+        "exact_keywords": ("amul gold full cream milk 500ml", "amul gold milk 500ml", "amul gold 500ml", "full cream milk 500ml"),
+        "suggestion_aliases": ("milk", "amul gold 500ml", "full cream milk", "doodh"),
+        "category": "grocery",
+        "brand": "Amul",
+        "variant": "500ml",
+        "title": "Amul Gold Full Cream Milk 500ml",
+        "search_query": "Amul Gold Full Cream Milk 500ml",
+        "image_query": "milk glass bottle dairy",
+        "mrp": 37.0,
+        "rates": {"Flipkart Minutes": 34.0, "BigBasket": 34.0, "Zepto": 36.0, "Blinkit": 37.0, "Instamart": 37.0},
     },
     {
         "exact_keywords": ("harvest gold white bread 400g", "white bread 400g", "harvest gold bread", "white bread"),
@@ -1172,7 +1217,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Tata Tea Gold Assam Leaf Tea 250g",
         "search_query": "Tata Tea Gold 250g",
         "image_query": "Masala chai",
-        "mrp": 165.0,
+        "mrp": 160.0,
         "rates": {"Blinkit": 160.0, "Zepto": 156.0, "BigBasket": 154.0, "Flipkart Minutes": 152.0, "Instamart": 158.0, "Amazon": 157.0},
     },
     {
@@ -1270,8 +1315,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Aashirvaad Shudh Chakki Atta 10kg",
         "search_query": "Aashirvaad Shudh Chakki Atta 10kg",
         "image_query": "Atta flour",
-        "mrp": 495.0,
-        "rates": {"Blinkit": 468.0, "Zepto": 462.0, "BigBasket": 456.0, "Flipkart Minutes": 452.0, "Instamart": 465.0, "Amazon": 472.0},
+        "mrp": 539.0,
+        "rates": {"Blinkit": 462.0, "Zepto": 458.0, "BigBasket": 454.0, "Flipkart Minutes": 449.0, "Instamart": 460.0, "Amazon": 465.0},
     },
     {
         "exact_keywords": ("fortune chakki fresh atta 5kg", "fortune atta 5kg"),
@@ -1282,7 +1327,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Fortune Chakki Fresh Atta 5kg",
         "search_query": "Fortune Chakki Fresh Atta 5kg",
         "image_query": "Atta flour",
-        "mrp": 245.0,
+        "mrp": 253.0,
         "rates": {"Blinkit": 234.0, "Zepto": 230.0, "BigBasket": 227.0, "Flipkart Minutes": 225.0, "Instamart": 232.0, "Amazon": 236.0},
     },
     {
@@ -1357,19 +1402,19 @@ ALL_IN_ONE_CATALOG = [
         "search_query": "Britannia Good Day Butter Biscuits 200g",
         "image_query": "Digestive biscuit",
         "mrp": 45.0,
-        "rates": {"Blinkit": 42.0, "Zepto": 40.0, "BigBasket": 40.0, "Flipkart Minutes": 39.0, "Instamart": 41.0, "Amazon": 41.0},
+        "rates": {"Blinkit": 40.0, "Zepto": 39.0, "BigBasket": 39.0, "Flipkart Minutes": 38.0, "Instamart": 40.0, "Amazon": 40.0},
     },
     {
-        "exact_keywords": ("maggi 2-minute masala noodles (pack of 4)", "maggi 2-minute masala noodles pack of 4", "maggi noodles", "maggi masala"),
+        "exact_keywords": ("maggi 2-minute masala noodles (pack of 4)", "maggi 2-minute masala noodles pack of 4", "maggi masala noodles 280g", "maggi noodles", "maggi masala"),
         "suggestion_aliases": ("maggi", "noodles", "instant noodles", "snacks"),
         "category": "grocery",
         "brand": "Maggi",
-        "variant": "Pack of 4",
-        "title": "Maggi 2-Minute Masala Noodles (Pack of 4)",
-        "search_query": "Maggi 2-Minute Masala Noodles Pack of 4",
+        "variant": "280g",
+        "title": "Maggi 2-Minute Masala Noodles 280g (Pack of 4)",
+        "search_query": "Maggi Masala Noodles 280g",
         "image_query": "Instant noodles",
         "mrp": 60.0,
-        "rates": {"Blinkit": 60.0, "Zepto": 58.0, "BigBasket": 59.0, "Flipkart Minutes": 56.0, "Instamart": 60.0, "Amazon": 60.0},
+        "rates": {"Blinkit": 60.0, "Zepto": 58.0, "BigBasket": 58.0, "Flipkart Minutes": 56.0, "Instamart": 60.0, "Amazon": 60.0},
     },
     {
         "exact_keywords": ("haldiram's classic aloo bhujia namkeen 400g", "haldiram aloo bhujia namkeen 400g", "haldiram namkeen bhujia"),
@@ -1380,7 +1425,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Haldiram's Classic Aloo Bhujia Namkeen 400g",
         "search_query": "Haldiram Aloo Bhujia Namkeen 400g",
         "image_query": "Bikaneri bhujia",
-        "rates": {"Blinkit": 108.0, "Zepto": 102.0, "BigBasket": 104.0, "Flipkart Minutes": 99.0, "Instamart": 105.0, "Amazon": 110.0},
+        "mrp": 110.0,
+        "rates": {"Blinkit": 110.0, "Zepto": 105.0, "BigBasket": 104.0, "Flipkart Minutes": 102.0, "Instamart": 108.0, "Amazon": 110.0},
     },
     {
         "exact_keywords": ("mccain crispy punjabi samosa 360g", "frozen samosa snacks", "mccain punjabi samosa"),
@@ -1391,31 +1437,34 @@ ALL_IN_ONE_CATALOG = [
         "title": "McCain Crispy Punjabi Samosa 360g",
         "search_query": "McCain Crispy Punjabi Samosa 360g",
         "image_query": "Samosa",
+        "mrp": 157.0,
         "rates": {"Blinkit": 145.0, "Zepto": 138.0, "BigBasket": 139.0, "Flipkart Minutes": 134.0, "Instamart": 140.0},
     },
 
     # Dinner & Late Night Essentials
     {
-        "exact_keywords": ("amul classic vanilla ice cream 750ml", "amul vanilla ice cream 750ml", "vanilla ice cream"),
+        "exact_keywords": ("amul classic vanilla ice cream 1l", "amul classic vanilla ice cream 750ml", "amul vanilla ice cream 1l", "vanilla ice cream"),
         "suggestion_aliases": ("ice cream", "vanilla ice cream", "amul ice cream", "dessert"),
         "category": "grocery",
         "brand": "Amul",
-        "variant": "750ml",
-        "title": "Amul Classic Vanilla Ice Cream 750ml",
-        "search_query": "Amul Vanilla Ice Cream 750ml",
+        "variant": "1L",
+        "title": "Amul Vanilla Magic Ice Cream Tub 1L",
+        "search_query": "Amul Vanilla Ice Cream 1L",
         "image_query": "Ice cream",
-        "rates": {"Blinkit": 165.0, "Zepto": 158.0, "BigBasket": 160.0, "Flipkart Minutes": 154.0, "Instamart": 162.0},
+        "mrp": 195.0,
+        "rates": {"Blinkit": 195.0, "Zepto": 188.0, "BigBasket": 185.0, "Flipkart Minutes": 182.0, "Instamart": 192.0},
     },
     {
-        "exact_keywords": ("cadbury dairy milk silk chocolate 150g", "dairy milk chocolates", "dairy milk silk 150g"),
+        "exact_keywords": ("cadbury dairy milk silk chocolate 144g", "cadbury dairy milk silk chocolate 150g", "dairy milk chocolates", "dairy milk silk 150g", "dairy milk silk 144g"),
         "suggestion_aliases": ("chocolate", "chocolates", "dairy milk", "cadbury", "silk"),
         "category": "grocery",
         "brand": "Cadbury",
-        "variant": "150g",
-        "title": "Cadbury Dairy Milk Silk Chocolate 150g",
-        "search_query": "Cadbury Dairy Milk Silk Chocolate 150g",
+        "variant": "144g",
+        "title": "Cadbury Dairy Milk Silk Milk Chocolate 144g",
+        "search_query": "Cadbury Dairy Milk Silk Chocolate 144g",
         "image_query": "Chocolate bar",
-        "rates": {"Blinkit": 185.0, "Zepto": 176.0, "BigBasket": 179.0, "Flipkart Minutes": 172.0, "Instamart": 178.0, "Amazon": 182.0},
+        "mrp": 225.0,
+        "rates": {"Blinkit": 201.0, "Zepto": 195.0, "BigBasket": 192.0, "Flipkart Minutes": 189.0, "Instamart": 199.0, "Amazon": 198.0},
     },
     {
         "exact_keywords": ("mtr ready-to-eat dal makhani 300g", "mtr ready to eat dal makhani 300g", "ready to eat dal makhani"),
@@ -1426,7 +1475,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "MTR Ready-to-Eat Dal Makhani 300g",
         "search_query": "MTR Ready to Eat Dal Makhani 300g",
         "image_query": "Dal makhani",
-        "rates": {"Blinkit": 125.0, "Zepto": 118.0, "BigBasket": 119.0, "Flipkart Minutes": 115.0, "Instamart": 120.0, "Amazon": 122.0},
+        "mrp": 130.0,
+        "rates": {"Blinkit": 130.0, "Zepto": 124.0, "BigBasket": 122.0, "Flipkart Minutes": 119.0, "Instamart": 126.0, "Amazon": 125.0},
     },
 
     # Fashion Staples
@@ -1439,7 +1489,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "U.S. Polo Assn. Cotton Slim Fit Men's T-Shirt",
         "search_query": "US Polo Cotton Slim Fit Mens T-Shirt",
         "image_query": "t-shirt apparel",
-        "rates": {"Myntra": 699.0, "Amazon": 649.0, "Flipkart": 629.0},
+        "mrp": 1799.0,
+        "rates": {"Myntra": 749.0, "Amazon": 729.0, "Flipkart": 720.0},
     },
     {
         "exact_keywords": ("manyavar pure cotton straight casual kurta", "pure cotton straight casual kurta"),
@@ -1450,6 +1501,7 @@ ALL_IN_ONE_CATALOG = [
         "title": "Manyavar Pure Cotton Straight Casual Kurta",
         "search_query": "Pure Cotton Straight Casual Kurta",
         "image_query": "indian kurta clothing",
+        "mrp": 1999.0,
         "rates": {"Myntra": 899.0, "Meesho": 549.0, "Amazon": 799.0, "Flipkart": 749.0},
     },
     {
@@ -1461,7 +1513,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Campus Mesh Cushion Running Sneakers",
         "search_query": "Campus Mesh Running Sneakers Shoes",
         "image_query": "running sneakers shoes",
-        "rates": {"Myntra": 1299.0, "Meesho": 849.0, "Amazon": 1099.0, "Flipkart": 999.0},
+        "mrp": 1999.0,
+        "rates": {"Myntra": 999.0, "Meesho": 749.0, "Amazon": 899.0, "Flipkart": 779.0},
     },
     # Personal Care, Oral Care, Wellness & Everyday Essentials
     {
@@ -1473,40 +1526,44 @@ ALL_IN_ONE_CATALOG = [
         "title": "Colgate ZigZag Medium Bristle Toothbrush (Pack of 3)",
         "search_query": "Colgate ZigZag Medium Bristle Toothbrush Pack of 3",
         "image_query": "Colgate ZigZag Toothbrush",
+        "mrp": 99.0,
         "rates": {"Flipkart Minutes": 78.0, "Zepto": 82.0, "Blinkit": 85.0, "BigBasket": 80.0, "Instamart": 84.0, "Amazon": 79.0},
     },
     {
-        "exact_keywords": ("colgate strong teeth anticavity toothpaste 200g", "colgate strong teeth toothpaste", "toothpaste", "tooth paste"),
+        "exact_keywords": ("colgate strong teeth anticavity toothpaste 150g", "colgate strong teeth anticavity toothpaste 200g", "colgate strong teeth toothpaste", "toothpaste", "tooth paste"),
         "suggestion_aliases": ("toothpaste", "tooth paste", "colgate", "sensodyne", "pepsodent", "close up", "dabur red"),
         "category": "grocery",
         "brand": "Colgate",
-        "variant": "200g",
-        "title": "Colgate Strong Teeth Anticavity Toothpaste 200g",
-        "search_query": "Colgate Strong Teeth Toothpaste 200g",
+        "variant": "150g",
+        "title": "Colgate Strong Teeth Anticavity Toothpaste 150g",
+        "search_query": "Colgate Strong Teeth Toothpaste 150g",
         "image_query": "Colgate Strong Teeth Toothpaste 200g",
-        "rates": {"Flipkart Minutes": 108.0, "Zepto": 112.0, "Blinkit": 115.0, "BigBasket": 110.0, "Instamart": 114.0, "Amazon": 109.0},
+        "mrp": 103.0,
+        "rates": {"Flipkart Minutes": 93.0, "BigBasket": 95.0, "Amazon": 95.0, "Zepto": 96.0, "Instamart": 98.0, "Blinkit": 99.0},
     },
     {
         "exact_keywords": ("durex air ultra thin condoms", "durex condoms pack of 10", "condom", "condoms"),
         "suggestion_aliases": ("condom", "condoms", "durex", "manforce", "skore", "moods", "kohinoor", "wellness"),
         "category": "grocery",
         "brand": "Durex",
-        "variant": "Pack of 10",
-        "title": "Durex Air Ultra Thin Condoms (Pack of 10)",
-        "search_query": "Durex Air Ultra Thin Condoms Pack of 10",
+        "variant": "10 pcs",
+        "title": "Durex Air Ultra Thin Condoms (10 pcs)",
+        "search_query": "Durex Air Ultra Thin Condoms 10 pcs",
         "image_query": "Durex Air Condoms 10s",
-        "rates": {"Flipkart Minutes": 189.0, "Zepto": 195.0, "Blinkit": 199.0, "BigBasket": 192.0, "Instamart": 198.0, "Amazon": 185.0},
+        "mrp": 356.0,
+        "rates": {"Amazon": 298.0, "Flipkart Minutes": 299.0, "BigBasket": 305.0, "Zepto": 309.0, "Instamart": 312.0, "Blinkit": 317.0},
     },
     {
         "exact_keywords": ("dettol original bathing soap bar", "dettol soap pack of 4", "soap", "bathing soap"),
         "suggestion_aliases": ("soap", "bathing soap", "dettol", "dettol soap", "dove soap", "lux", "lifebuoy", "pears", "cinthol"),
         "category": "grocery",
         "brand": "Dettol",
-        "variant": "Pack of 4 (4x125g)",
-        "title": "Dettol Original Germ Protection Bathing Soap (Pack of 4 x 125g)",
-        "search_query": "Dettol Original Bathing Soap Pack of 4 125g",
+        "variant": "4 x 100g",
+        "title": "Dettol Original Germ Protection Bathing Soap (4 x 100g)",
+        "search_query": "Dettol Original Bathing Soap 4 x 100g",
         "image_query": "Dettol Original Soap Pack of 4",
-        "rates": {"Flipkart Minutes": 142.0, "Zepto": 148.0, "Blinkit": 152.0, "BigBasket": 145.0, "Instamart": 149.0, "Amazon": 144.0},
+        "mrp": 178.0,
+        "rates": {"Flipkart Minutes": 154.0, "Amazon": 155.0, "BigBasket": 156.0, "Zepto": 158.0, "Instamart": 160.0, "Blinkit": 164.0},
     },
     {
         "exact_keywords": ("clinic plus strong & long health shampoo 340ml", "clinic plus shampoo", "shampoo"),
@@ -1517,7 +1574,8 @@ ALL_IN_ONE_CATALOG = [
         "title": "Clinic Plus Strong & Long Health Shampoo 340ml",
         "search_query": "Clinic Plus Strong and Long Health Shampoo 340ml",
         "image_query": "Clinic Plus Strong and Long Shampoo 340ml",
-        "rates": {"Flipkart Minutes": 178.0, "Zepto": 185.0, "Blinkit": 189.0, "BigBasket": 182.0, "Instamart": 186.0, "Amazon": 179.0},
+        "mrp": 350.0,
+        "rates": {"Flipkart Minutes": 196.0, "Amazon": 198.0, "BigBasket": 199.0, "Zepto": 205.0, "Instamart": 208.0, "Blinkit": 212.0},
     },
     {
         "exact_keywords": ("boat bassheads 100 in-ear wired headset", "boat wired earphones headset", "headset", "earphones"),
@@ -1526,9 +1584,10 @@ ALL_IN_ONE_CATALOG = [
         "brand": "boAt",
         "variant": "In-Ear with Mic",
         "title": "boAt BassHeads 100 In-Ear Wired Headset with Mic",
-        "search_query": "boAt BassHeads 100 In-Ear Wired Earphones with Mic",
+        "search_query": "boAt BassHeads 100 Wired Earphones",
         "image_query": "boAt BassHeads 100 Earphones",
-        "rates": {"Amazon": 349.0, "Flipkart": 329.0, "Croma": 379.0, "Flipkart Minutes": 339.0, "Blinkit": 359.0, "Zepto": 349.0},
+        "mrp": 999.0,
+        "rates": {"Blinkit": 333.0, "Flipkart Minutes": 339.0, "Amazon": 349.0, "Flipkart": 349.0, "Zepto": 349.0, "Croma": 379.0},
     },
     {
         "exact_keywords": ("red bull energy drink 250ml", "red bull 250ml", "red bull", "redbull", "energy drink"),
@@ -1537,9 +1596,10 @@ ALL_IN_ONE_CATALOG = [
         "brand": "Red Bull",
         "variant": "250 ml",
         "title": "Red Bull Energy Drink (250 ml Single Can)",
-        "search_query": "Red Bull Energy Drink 250ml Can",
+        "search_query": "Red Bull Energy Drink 250ml",
         "image_query": "Red Bull Energy Drink 250ml Single Can India",
-        "rates": {"Flipkart Minutes": 115.0, "BigBasket": 118.0, "Amazon": 119.0, "Zepto": 120.0, "Instamart": 122.0, "Blinkit": 125.0},
+        "mrp": 125.0,
+        "rates": {"Flipkart Minutes": 118.0, "Amazon": 119.0, "BigBasket": 120.0, "Zepto": 122.0, "Instamart": 125.0, "Blinkit": 125.0},
     },
     {
         "exact_keywords": ("sting energy drink 250ml", "sting energy drink", "sting 250ml", "sting"),
@@ -1548,9 +1608,10 @@ ALL_IN_ONE_CATALOG = [
         "brand": "Sting",
         "variant": "250 ml",
         "title": "Sting Energy Drink 250 ml",
-        "search_query": "Sting Energy Drink 250ml Bottle",
+        "search_query": "Sting Drink 250ml",
         "image_query": "Sting Energy Drink 250ml Bottle India",
-        "rates": {"Flipkart Minutes": 18.0, "Zepto": 20.0, "Blinkit": 20.0, "BigBasket": 19.0, "Instamart": 20.0, "Amazon": 20.0},
+        "mrp": 20.0,
+        "rates": {"Flipkart Minutes": 18.0, "BigBasket": 19.0, "Zepto": 20.0, "Blinkit": 20.0, "Instamart": 20.0, "Amazon": 20.0},
     },
     {
         "exact_keywords": ("monster energy drink 350ml", "monster energy", "monster drink"),
@@ -1559,9 +1620,10 @@ ALL_IN_ONE_CATALOG = [
         "brand": "Monster",
         "variant": "350 ml",
         "title": "Monster Energy Drink (350 ml Single Can)",
-        "search_query": "Monster Energy Drink 350ml Can",
+        "search_query": "Monster Energy Drink 350ml",
         "image_query": "Monster Energy Drink 350ml Single Can India",
-        "rates": {"Flipkart Minutes": 115.0, "BigBasket": 118.0, "Amazon": 120.0, "Zepto": 120.0, "Instamart": 125.0, "Blinkit": 125.0},
+        "mrp": 125.0,
+        "rates": {"Flipkart Minutes": 115.0, "BigBasket": 119.0, "Amazon": 120.0, "Zepto": 122.0, "Instamart": 125.0, "Blinkit": 125.0},
     },
 ]
 
@@ -1633,8 +1695,8 @@ TIME_SLOTS_CONFIG: dict[str, dict[str, Any]] = {
             {"label": "Rice", "query": "India Gate Classic Basmati Rice 1kg", "category": "grocery"},
             {"label": "Dal", "query": "Tata Sampann Toor Dal 1kg", "category": "grocery"},
             {"label": "Paneer", "query": "Amul Malai Fresh Paneer 200g", "category": "grocery"},
-            {"label": "Ice Cream", "query": "Amul Vanilla Ice Cream 750ml", "category": "grocery"},
-            {"label": "Chocolates", "query": "Cadbury Dairy Milk Silk Chocolate 150g", "category": "grocery"},
+            {"label": "Ice Cream", "query": "Amul Vanilla Ice Cream 1L", "category": "grocery"},
+            {"label": "Chocolates", "query": "Cadbury Dairy Milk Silk Chocolate 144g", "category": "grocery"},
             {"label": "Ready-to-Eat Meals", "query": "MTR Ready to Eat Dal Makhani 300g", "category": "grocery"},
         ],
     },
@@ -2773,16 +2835,75 @@ def extract_normalized_pack_units(text: str) -> dict[str, list[float]]:
     return out
 
 
+FORBIDDEN_ACCESSORY_WORDS = {
+    "housing",
+    "back cover",
+    "flip cover",
+    "tempered",
+    "screen guard",
+    "compatible",
+    "replacement",
+    "charger",
+    "cable",
+    "earbud case",
+    "silicone case",
+    "hanfook",
+    "qexle",
+    "flounder",
+    "sraccessories",
+}
+
+MODIFIER_GUARD_WORDS = {
+    "mini",
+    "plus",
+    "pro",
+    "max",
+    "ultra",
+    "fe",
+    "lite",
+    "everyday",
+    "special",
+    "double",
+    "garlic",
+    "herbs",
+    "gold",
+    "moti",
+    "calci",
+    "cow",
+    "buffalo",
+    "lactose",
+    "pouch",
+    "elite",
+}
+
+
 def pack_size_matches_query(candidate_text: str, query_text: str) -> bool:
     q_multi = detect_multi_pack_count(query_text)
     c_multi = detect_multi_pack_count(candidate_text)
-    if q_multi == 1 and c_multi > 1:
-        return False
-    if q_multi > 1 and c_multi != q_multi:
-        return False
-
     q_units = extract_normalized_pack_units(query_text)
     c_units = extract_normalized_pack_units(candidate_text)
+
+    if q_multi == 1 and c_multi > 1:
+        q_has_wt_vol = bool(q_units["wt"] or q_units["vol"])
+        if not q_has_wt_vol:
+            return False
+        same_total = any(
+            abs(cv - qv) <= max(1.0, qv * 0.06)
+            for fam in ("wt", "vol")
+            for qv in q_units[fam]
+            for cv in c_units[fam]
+        )
+        if not same_total:
+            return False
+    elif q_multi > 1 and c_multi != q_multi:
+        same_total = any(
+            abs(cv - qv) <= max(1.0, qv * 0.06)
+            for fam in ("wt", "vol")
+            for qv in q_units[fam]
+            for cv in c_units[fam]
+        )
+        if not same_total:
+            return False
 
     for fam in ("wt", "vol", "data"):
         q_vals = q_units.get(fam) or []
@@ -2791,7 +2912,10 @@ def pack_size_matches_query(candidate_text: str, query_text: str) -> bool:
         c_vals = c_units.get(fam) or []
         if not c_vals:
             return False
-        if not any(abs(cv - qv) <= max(1.0, qv * 0.06) for qv in q_vals for cv in c_vals):
+        if fam == "data" and len(q_vals) >= 2:
+            if not all(any(abs(cv - qv) <= 0.5 for cv in c_vals) for qv in q_vals):
+                return False
+        elif not any(abs(cv - qv) <= max(1.0, qv * 0.06) for qv in q_vals for cv in c_vals):
             return False
 
     if not (q_units["wt"] or q_units["vol"] or q_units["data"]) and q_units["cnt"]:
@@ -2814,16 +2938,37 @@ def score_live_product_match(title: str, query: str, pack_hint: str = "") -> flo
     if not pack_size_matches_query(clean_title, pack_ref):
         return -1.0
 
-    q_stripped = PACK_UNIT_STRIP_RE.sub(" ", clean_query.lower())
     t_norm = normalize_query_text(clean_title)
+    q_ref_norm = normalize_query_text(f"{clean_query} {pack_hint}")
     t_tokens = set(t_norm.split())
+    q_ref_tokens = set(q_ref_norm.split())
+
+    for acc in FORBIDDEN_ACCESSORY_WORDS:
+        if acc in t_norm and acc not in q_ref_norm:
+            return -1.0
+
+    for mod in MODIFIER_GUARD_WORDS:
+        if mod in t_tokens and mod not in q_ref_tokens:
+            return -1.0
+    if "gen 2" in t_norm and "gen 2" not in q_ref_norm:
+        return -1.0
+    if "tetra" in q_ref_tokens and "pouch" in t_tokens:
+        return -1.0
+    if "pouch" in q_ref_tokens and "tetra" in t_tokens:
+        return -1.0
+
+    q_stripped = PACK_UNIT_STRIP_RE.sub(" ", clean_query.lower())
     q_words = [
         tok
         for tok in normalize_query_text(q_stripped).split()
-        if len(tok) >= 2 and tok not in LIVE_STOP_TOKENS
+        if (len(tok) >= 2 or tok.isdigit()) and tok not in LIVE_STOP_TOKENS
     ]
     if not q_words:
         return -1.0
+
+    for tok in q_words:
+        if tok.isdigit() and tok not in t_tokens:
+            return -1.0
 
     matched = [w for w in q_words if w in t_tokens or (len(w) >= 4 and w in t_norm)]
     if len(q_words) <= 2:
@@ -2839,6 +2984,10 @@ def score_live_product_match(title: str, query: str, pack_hint: str = "") -> flo
     score = (len(matched) / len(q_words)) * 100.0
     if normalize_query_text(q_stripped) in t_norm:
         score += 15.0
+    if "tetra" in q_ref_tokens and "tetra" in t_tokens:
+        score += 10.0
+    if "pouch" in q_ref_tokens and "pouch" in t_tokens:
+        score += 10.0
     return score
 
 
