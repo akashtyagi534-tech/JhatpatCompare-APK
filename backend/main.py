@@ -741,7 +741,7 @@ def verify_admin(
     if not signing_material:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Admin password not configured yet. Set ADMIN_PASSWORD in Railway or complete one-time setup in the app.",
+            detail="Admin password not configured yet. Set ADMIN_PASSWORD in Render or complete one-time setup in the app.",
         )
 
     auth_header = request.headers.get("authorization", "").strip()
@@ -2441,7 +2441,7 @@ def build_single_product_direct_page_url(
     pincode: str,
     target_url: str,
 ) -> str:
-    base = os.getenv("PUBLIC_BASE_URL", "https://jhatpatcompare-apk-production.up.railway.app").strip().rstrip("/")
+    base = os.getenv("PUBLIC_BASE_URL", "https://jhatpatcompare.onrender.com").strip().rstrip("/")
     params = urlencode(
         {
             "platform": platform[:60],
@@ -6379,7 +6379,7 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
 
         def key_status(env_name: str, db_val: str) -> str:
             if os.getenv(env_name, "").strip():
-                return "Configured via Railway Env"
+                return "Configured via Render Env"
             return "Saved in DB" if (db_val or "").strip() else "Not configured"
 
         store_rows = "".join(
@@ -6979,7 +6979,7 @@ async def admin_api_login(request: Request):
     if not signing_material:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Admin password is not configured yet. Set ADMIN_PASSWORD in Railway or use One-Time Setup.",
+            detail="Admin password is not configured yet. Set ADMIN_PASSWORD in Render or use One-Time Setup.",
         )
 
     username = expected_user
@@ -7014,7 +7014,7 @@ async def admin_api_login(request: Request):
 @app.post("/api/admin/setup")
 def admin_first_time_setup(password: str = Form(...)):
     if os.getenv("ADMIN_PASSWORD", "").strip():
-        raise HTTPException(status_code=403, detail="Admin password is already managed by Railway environment variables.")
+        raise HTTPException(status_code=403, detail="Admin password is already managed by Render environment variables.")
     clean_pw = password.strip()
     if len(clean_pw) < 6 or len(clean_pw) > 128:
         raise HTTPException(status_code=400, detail="Password must be between 6 and 128 characters.")
@@ -9344,7 +9344,7 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
 
       <h2>5. Data Security, Retention & Account Deletion</h2>
       <p>
-        All communication between the JhatpatCompare app and our servers (`jhatpatcompare-apk-production.up.railway.app`) is encrypted via HTTPS/TLS. We never sell your personal data to third parties. You can clear your local wishlist, price alerts, or sign out of your cloud wallet at any time from the Profile tab, or request complete account deletion by contacting us below.
+        All communication between the JhatpatCompare app and our servers (`jhatpatcompare.onrender.com`) is encrypted via HTTPS/TLS. We never sell your personal data to third parties. You can clear your local wishlist, price alerts, or sign out of your cloud wallet at any time from the Profile tab, or request complete account deletion by contacting us below.
       </p>
 
       <h2>6. Contact & Grievance Officer</h2>
@@ -9352,7 +9352,7 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
         For any privacy questions, data deletion requests, or support inquiries, please contact:<br/>
         <strong>JhatpatCompare Support Team</strong><br/>
         Email: <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a><br/>
-        Website: <a href="https://jhatpatcompare-apk-production.up.railway.app">https://jhatpatcompare-apk-production.up.railway.app</a>
+        Website: <a href="https://jhatpatcompare.onrender.com">https://jhatpatcompare.onrender.com</a>
       </p>
     </div>
     <div class="footer">

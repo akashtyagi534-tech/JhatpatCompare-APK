@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: 'Railway Backend URL (overrides RAILWAY_API_URL repository variable)'
+        description: 'Render Backend URL (overrides RENDER_API_URL repository variable)'
         required: false
         default: ''
       app_version:
@@ -461,10 +461,10 @@ jobs:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
           INPUT_VERSION: ${{ github.event.inputs.app_version }}
           INPUT_NOTES: ${{ github.event.inputs.release_notes }}
-          VAR_URL: ${{ vars.RAILWAY_API_URL }}
-          SECRET_URL: ${{ secrets.RAILWAY_API_URL }}
+          VAR_URL: ${{ vars.RENDER_API_URL }}
+          SECRET_URL: ${{ secrets.RENDER_API_URL }}
         run: |
-          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
+          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare.onrender.com}}}"
           TARGET_URL="${TARGET_URL%/}"
 
           BASE_VER="$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:\s*([0-9]+\.[0-9]+).*/\1/')"

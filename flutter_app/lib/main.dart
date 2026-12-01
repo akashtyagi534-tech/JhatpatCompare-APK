@@ -39,7 +39,7 @@ const List<String> kPreferredStoreOptions = [
 // https://github.com/akashtyagi534-tech/JhatpatCompare-APK
 const String kBaseUrl = String.fromEnvironment(
   'API_BASE_URL',
-  defaultValue: 'https://jhatpatcompare-apk-production.up.railway.app',
+  defaultValue: 'https://jhatpatcompare.onrender.com',
 );
 
 const String kCurrentAppVersion = String.fromEnvironment(
@@ -139,22 +139,175 @@ const Map<String, String> kLiveNoCacheHeaders = {
   'Pragma': 'no-cache',
 };
 
+const Set<int> _kRenderTransientStatusCodes = {429, 502, 503, 504};
+
+bool _renderBackendAwake = false;
+Future<void>? _renderWarmUpFuture;
+
+bool _isRetryableRenderError(Object error) =>
+    error is TimeoutException ||
+    error is SocketException ||
+    error is HandshakeException ||
+    error is http.ClientException;
+
+Duration _effectiveRenderTimeout(Duration requested, int attempt) {
+  if (_renderBackendAwake && attempt == 0) {
+    return requested;
+  }
+  final minColdStart = attempt == 0 ? 25 : 30;
+  return requested.inSeconds < minColdStart
+      ? Duration(seconds: minColdStart)
+      : requested;
+}
+
+/// Retries transient Render cold-start errors (wake-up timeouts, 502/503/504, socket drops).
+Future<http.Response> _executeWithRenderRetry(
+  Future<http.Response> Function() requestFn, {
+  required Duration timeout,
+  required int maxAttempts,
+}) async {
+  Object? lastError;
+  for (var attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      final res = await requestFn().timeout(_effectiveRenderTimeout(timeout, attempt));
+      if (!_kRenderTransientStatusCodes.contains(res.statusCode)) {
+        _renderBackendAwake = true;
+        return res;
+      }
+      if (attempt == maxAttempts - 1) {
+        return res;
+      }
+    } catch (e) {
+      if (!_isRetryableRenderError(e) || attempt == maxAttempts - 1) {
+        rethrow;
+      }
+      lastError = e;
+    }
+    await Future<void>.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+  }
+  throw lastError ?? TimeoutException('Backend did not respond in time');
+}
+
+/// Silently wakes the Render free-tier backend on app startup so user actions stay snappy.
+Future<void> warmUpBackend() {
+  if (_renderBackendAwake) return Future<void>.value();
+  return _renderWarmUpFuture ??= () async {
+    try {
+      final res = await liveApiGet(
+        '/health',
+        timeout: const Duration(seconds: 30),
+        maxAttempts: 2,
+      );
+      if (res.statusCode >= 200 && res.statusCode < 500 && res.statusCode != 429) {
+        _renderBackendAwake = true;
+      }
+    } catch (_) {
+      // Best-effort wakeup; foreground API calls carry their own cold-start retries.
+    } finally {
+      _renderWarmUpFuture = null;
+    }
+  }();
+}
+
+Uri _buildApiUri(
+  String path, {
+  String? baseUrl,
+  Map<String, String>? query,
+  bool cacheBust = false,
+}) {
+  final root = (baseUrl != null && baseUrl.isNotEmpty) ? baseUrl : kBaseUrl;
+  final baseUri = Uri.parse('$root$path');
+  if (query == null && !cacheBust) return baseUri;
+  final params = <String, String>{
+    ...baseUri.queryParameters,
+    ...?query,
+    if (cacheBust) '_ts': DateTime.now().millisecondsSinceEpoch.toString(),
+  };
+  return baseUri.replace(queryParameters: params);
+}
+
 Future<http.Response> liveApiGet(
   String path, {
+  String? baseUrl,
   Map<String, String>? query,
   Map<String, String>? headers,
-  Duration timeout = const Duration(seconds: 10),
+  Duration timeout = const Duration(seconds: 12),
+  int maxAttempts = 3,
 }) {
-  final params = <String, String>{
-    ...?query,
-    '_ts': DateTime.now().millisecondsSinceEpoch.toString(),
-  };
-  final uri = Uri.parse('$kBaseUrl$path').replace(queryParameters: params);
   final mergedHeaders = <String, String>{
     ...kLiveNoCacheHeaders,
     ...?headers,
   };
-  return http.get(uri, headers: mergedHeaders).timeout(timeout);
+  return _executeWithRenderRetry(
+    () => http.get(
+      _buildApiUri(path, baseUrl: baseUrl, query: query, cacheBust: true),
+      headers: mergedHeaders,
+    ),
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+  );
+}
+
+Future<http.Response> liveApiPost(
+  String path, {
+  String? baseUrl,
+  Map<String, String>? query,
+  Map<String, String>? headers,
+  Object? body,
+  Duration timeout = const Duration(seconds: 15),
+  int maxAttempts = 2,
+}) {
+  final uri = _buildApiUri(path, baseUrl: baseUrl, query: query);
+  final mergedHeaders = <String, String>{
+    ...kLiveNoCacheHeaders,
+    ...?headers,
+  };
+  return _executeWithRenderRetry(
+    () => http.post(uri, headers: mergedHeaders, body: body),
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+  );
+}
+
+Future<http.Response> liveApiPut(
+  String path, {
+  String? baseUrl,
+  Map<String, String>? query,
+  Map<String, String>? headers,
+  Object? body,
+  Duration timeout = const Duration(seconds: 15),
+  int maxAttempts = 2,
+}) {
+  final uri = _buildApiUri(path, baseUrl: baseUrl, query: query);
+  final mergedHeaders = <String, String>{
+    ...kLiveNoCacheHeaders,
+    ...?headers,
+  };
+  return _executeWithRenderRetry(
+    () => http.put(uri, headers: mergedHeaders, body: body),
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+  );
+}
+
+Future<http.Response> liveApiDelete(
+  String path, {
+  String? baseUrl,
+  Map<String, String>? query,
+  Map<String, String>? headers,
+  Duration timeout = const Duration(seconds: 15),
+  int maxAttempts = 2,
+}) {
+  final uri = _buildApiUri(path, baseUrl: baseUrl, query: query);
+  final mergedHeaders = <String, String>{
+    ...kLiveNoCacheHeaders,
+    ...?headers,
+  };
+  return _executeWithRenderRetry(
+    () => http.delete(uri, headers: mergedHeaders),
+    timeout: timeout,
+    maxAttempts: maxAttempts,
+  );
 }
 
 bool isLiveResultRow(Map<String, dynamic> item) {
@@ -1771,6 +1924,7 @@ class _JhatpatSplashScreenState extends State<JhatpatSplashScreen>
 
     _controller.forward();
     JhatpatAppOpenAdManager.instance.preload();
+    unawaited(warmUpBackend());
     _navTimer = Timer(const Duration(milliseconds: 2500), () {
       if (!mounted) return;
       SystemChrome.setSystemUIOverlayStyle(
@@ -5784,10 +5938,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   Future<void> _restoreAuthSession(String token) async {
     try {
-      final res = await http.get(
-        Uri.parse('$kBaseUrl/api/auth/me'),
+      final res = await liveApiGet(
+        '/api/auth/me',
         headers: {'Authorization': 'Bearer $token'},
-      ).timeout(const Duration(seconds: 8));
+      );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final user = data['user'] != null ? Map<String, dynamic>.from(data['user'] as Map) : null;
@@ -5836,8 +5990,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     await prefs.setString('jhatpat_preferred_store', normalized);
     if (syncServer) {
       try {
-        await http.post(
-          Uri.parse('$kBaseUrl/api/auth/preferred-store'),
+        await liveApiPost(
+          '/api/auth/preferred-store',
           headers: {
             'Content-Type': 'application/json',
             if (_authToken != null) 'Authorization': 'Bearer $_authToken',
@@ -5846,7 +6000,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
             'device_id': _deviceId,
             'preferred_store': normalized == 'Auto' ? '' : normalized,
           }),
-        ).timeout(const Duration(seconds: 8));
+        );
       } catch (_) {}
     }
   }
@@ -5876,8 +6030,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       }
     } catch (_) {}
     try {
-      await http.post(
-        Uri.parse('$kBaseUrl/api/wallet/track-saving'),
+      await liveApiPost(
+        '/api/wallet/track-saving',
         headers: {
           'Content-Type': 'application/json',
           if (_authToken != null) 'Authorization': 'Bearer $_authToken',
@@ -5887,7 +6041,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           'saved_amount': saveAmount.round(),
           'platform': storeName,
         }),
-      ).timeout(const Duration(seconds: 8));
+      );
       await _refreshWallet();
     } catch (_) {}
   }
@@ -6464,8 +6618,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   Future<void> _creditAdShareAndOpenSheet() async {
     try {
-      final res = await http.post(
-        Uri.parse('$kBaseUrl/api/wallet/ad-share-reward'),
+      final res = await liveApiPost(
+        '/api/wallet/ad-share-reward',
         headers: {
           if (_authToken != null && _authToken!.isNotEmpty)
             'Authorization': 'Bearer $_authToken',
@@ -9130,7 +9284,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
           widget.onSearchCompleted();
         }
       } else {
-        setState(() => _error = 'Server returned ${res.statusCode}. Check Railway URL.');
+        setState(() => _error = 'Server returned ${res.statusCode}. Please try again in a moment.');
       }
     } catch (_) {
       // Offline cache fallback
@@ -10426,7 +10580,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
   Future<void> _startVoucherPurchase(int voucherId) async {
     setState(() => _activeVoucherId = voucherId);
     try {
-      final orderRes = await http.post(Uri.parse('$kBaseUrl/api/vouchers/create-order/$voucherId'));
+      final orderRes = await liveApiPost('/api/vouchers/create-order/$voucherId');
       if (orderRes.statusCode != 200) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -10483,8 +10637,8 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
     String? signature,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$kBaseUrl/api/vouchers/verify-and-unlock/$voucherId'),
+      final res = await liveApiPost(
+        '/api/vouchers/verify-and-unlock/$voucherId',
         body: {
           if (orderId != null) 'razorpay_order_id': orderId,
           if (paymentId != null) 'razorpay_payment_id': paymentId,
@@ -11259,8 +11413,8 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
 
     setState(() => _withdrawing = true);
     try {
-      final res = await http.post(
-        Uri.parse('$kBaseUrl/api/wallet/withdraw'),
+      final res = await liveApiPost(
+        '/api/wallet/withdraw',
         headers: {
           if (widget.authToken != null && widget.authToken!.isNotEmpty)
             'Authorization': 'Bearer ${widget.authToken}',
@@ -11280,6 +11434,11 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
           SnackBar(content: Text((body['detail'] ?? 'Unable to withdraw').toString())),
         );
       }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not reach server. Please try again.')),
+      );
     } finally {
       if (mounted) setState(() => _withdrawing = false);
     }
@@ -12263,13 +12422,12 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     });
 
     try {
-      final loginRes = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/admin/login'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'username': user, 'password': pw}),
-          )
-          .timeout(const Duration(seconds: 12));
+      final loginRes = await liveApiPost(
+        '/api/admin/login',
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'username': user, 'password': pw}),
+        timeout: const Duration(seconds: 25),
+      );
 
       if (loginRes.statusCode == 200) {
         final decoded = jsonDecode(loginRes.body) as Map<String, dynamic>;
@@ -12288,7 +12446,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
       }
 
       if (loginRes.statusCode == 404) {
-        // Backward compatibility if Railway is still rolling out /api/admin/login
+        // Backward compatibility if backend is still rolling out /api/admin/login
         final fallbackHeader = _makeBasicHeader(user, pw);
         final ok = await _loadOverview(fallbackHeader);
         if (mounted) {
@@ -12315,7 +12473,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _errorMsg = 'Railway backend se connect nahi ho paya. Internet check karein.';
+          _errorMsg = 'Render backend se connect nahi ho paya. Internet check karein.';
         });
       }
     }
@@ -14289,9 +14447,12 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
     if (widget.deviceId.isEmpty) return;
     setState(() => _loading = true);
     try {
-      final uri = Uri.parse('${widget.baseUrl}/api/scratch-card/status')
-          .replace(queryParameters: {'device_id': widget.deviceId});
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 8));
+      final res = await liveApiGet(
+        '/api/scratch-card/status',
+        baseUrl: widget.baseUrl,
+        query: {'device_id': widget.deviceId},
+        headers: _headers(),
+      );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
@@ -14309,13 +14470,12 @@ class _DailyScratchCardWidgetState extends State<DailyScratchCardWidget> {
     if (_claiming || _claimedToday) return;
     setState(() => _claiming = true);
     try {
-      final res = await http
-          .post(
-            Uri.parse('${widget.baseUrl}/api/scratch-card/claim'),
-            headers: _headers(),
-            body: jsonEncode({'device_id': widget.deviceId}),
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await liveApiPost(
+        '/api/scratch-card/claim',
+        baseUrl: widget.baseUrl,
+        headers: _headers(),
+        body: jsonEncode({'device_id': widget.deviceId}),
+      );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         setState(() {
@@ -15386,8 +15546,9 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
   Future<void> _syncAndPushVerifiedDeals() async {
     setState(() => _syncingDeals = true);
     try {
-      final res = await http.post(
-        Uri.parse('${widget.baseUrl}/api/admin/deals/sync-and-push'),
+      final res = await liveApiPost(
+        '/api/admin/deals/sync-and-push',
+        baseUrl: widget.baseUrl,
         headers: {'Authorization': widget.authHeader},
       );
       if (res.statusCode == 200) {
@@ -15429,13 +15590,13 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
   Future<void> _load() async {
     try {
       final results = await Future.wait([
-        http.get(Uri.parse('${widget.baseUrl}/api/notifications')).catchError((_) => http.Response('{}', 500)),
-        http
-            .get(
-              Uri.parse('${widget.baseUrl}/api/admin/coupons'),
-              headers: {'Authorization': widget.authHeader},
-            )
+        liveApiGet('/api/notifications', baseUrl: widget.baseUrl)
             .catchError((_) => http.Response('{}', 500)),
+        liveApiGet(
+          '/api/admin/coupons',
+          baseUrl: widget.baseUrl,
+          headers: {'Authorization': widget.authHeader},
+        ).catchError((_) => http.Response('{}', 500)),
       ]);
       final res = results[0];
       final cRes = results[1];
@@ -15476,16 +15637,18 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
         'send_push': _sendOfferPush,
       };
       final res = _editingCouponId == null
-          ? await http.post(
-              Uri.parse('${widget.baseUrl}/api/admin/coupons'),
+          ? await liveApiPost(
+              '/api/admin/coupons',
+              baseUrl: widget.baseUrl,
               headers: {
                 'Authorization': widget.authHeader,
                 'Content-Type': 'application/json',
               },
               body: jsonEncode(payload),
             )
-          : await http.put(
-              Uri.parse('${widget.baseUrl}/api/admin/coupons/$_editingCouponId'),
+          : await liveApiPut(
+              '/api/admin/coupons/$_editingCouponId',
+              baseUrl: widget.baseUrl,
               headers: {
                 'Authorization': widget.authHeader,
                 'Content-Type': 'application/json',
@@ -15517,8 +15680,9 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
 
   Future<void> _deleteVerifiedCoupon(int id) async {
     try {
-      final res = await http.delete(
-        Uri.parse('${widget.baseUrl}/api/admin/coupons/$id'),
+      final res = await liveApiDelete(
+        '/api/admin/coupons/$id',
+        baseUrl: widget.baseUrl,
         headers: {'Authorization': widget.authHeader},
       );
       if (res.statusCode == 200) {
@@ -15535,8 +15699,9 @@ class _AdminBroadcastsSectionState extends State<AdminBroadcastsSection> {
     }
     setState(() => _sending = true);
     try {
-      final res = await http.post(
-        Uri.parse('${widget.baseUrl}/api/admin/notifications/broadcast'),
+      final res = await liveApiPost(
+        '/api/admin/notifications/broadcast',
+        baseUrl: widget.baseUrl,
         headers: {
           'Authorization': widget.authHeader,
           'Content-Type': 'application/json',
@@ -15859,8 +16024,9 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
     if (newPass == null || newPass.length < 6) return;
 
     try {
-      final res = await http.post(
-        Uri.parse('${widget.baseUrl}/api/admin/users/$userId/reset-password'),
+      final res = await liveApiPost(
+        '/api/admin/users/$userId/reset-password',
+        baseUrl: widget.baseUrl,
         headers: {
           'Authorization': widget.authHeader,
           'Content-Type': 'application/json',
