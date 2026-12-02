@@ -1960,31 +1960,40 @@ class _JhatpatSplashScreenState extends State<JhatpatSplashScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFF061226),
+      backgroundColor: const Color(0xFF080C14),
       body: SizedBox.expand(
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Full-bleed premium backdrop banner behind centered splash content
-            Positioned.fill(
-              child: Image.asset(
-                'assets/images/splash_banner.png',
-                fit: BoxFit.cover,
-                alignment: Alignment.center,
-              ),
-            ),
-            // Smooth navy brand gradient overlay so centered logo & typography pop clearly
-            Positioned.fill(
+            // Full-screen dark cyber-gradient backdrop (no zoomed/cropped background text)
+            const Positioned.fill(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: [
-                      const Color(0xFF061226).withValues(alpha: 0.78),
-                      const Color(0xFF0A1E3D).withValues(alpha: 0.84),
-                      const Color(0xFF061226).withValues(alpha: 0.92),
+                      Color(0xFF080C14),
+                      Color(0xFF0B1322),
+                      Color(0xFF0F1B2E),
                     ],
+                  ),
+                ),
+              ),
+            ),
+            // Subtle radial cyber glow centered behind the logo
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(0.0, -0.12),
+                    radius: 0.78,
+                    colors: [
+                      const Color(0xFF38BDF8).withValues(alpha: 0.14),
+                      const Color(0xFFFACC15).withValues(alpha: 0.06),
+                      Colors.transparent,
+                    ],
+                    stops: const [0.0, 0.45, 1.0],
                   ),
                 ),
               ),
@@ -13146,6 +13155,13 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         ),
         _buildField(_sponsorTitleCtrl, 'Custom Sponsor Title (Optional)'),
         _buildField(_sponsorImgCtrl, 'Custom Sponsor Banner Image URL'),
+        const Padding(
+          padding: EdgeInsets.only(bottom: 10),
+          child: Text(
+            'Full-screen / Splash Banner Spec: 1080 × 2400 px (9:20 vertical portrait, no text in background)',
+            style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+          ),
+        ),
         _buildField(_sponsorClickCtrl, 'Custom Sponsor Click URL (https://...)'),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
@@ -13975,7 +13991,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                 controller: _maintImageCtrl,
                 onChanged: (_) => setState(() {}),
                 decoration: InputDecoration(
-                  labelText: 'Server Work Photo URL',
+                  labelText: 'Server Work Photo / Banner URL',
+                  helperText: 'Recommended: 1080 × 2400 px (9:20 vertical portrait, no text in background)',
+                  helperMaxLines: 2,
                   filled: true,
                   fillColor: const Color(0xFFF8FAFC),
                   isDense: true,

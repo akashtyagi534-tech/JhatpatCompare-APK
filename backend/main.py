@@ -6946,8 +6946,9 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
               Enable Maintenance Mode (Locks Client App Tabs; Admin APK stays accessible)
             </label>
           </div>
-          <label>Custom Server Work Photo URL</label>
+          <label>Custom Server Work Photo / Banner URL</label>
           <input type="url" id="maint_url" value="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" oninput="updateMaintPreview(this.value)" placeholder="https://jhatpatcompare.onrender.com/api/maintenance/image or external image URL" />
+          <div class="sub" style="margin-top:6px;">Recommended full-screen / splash banner: <strong>1080 × 2400 px</strong> (9:20 vertical portrait, no text in background)</div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center;">
             <input type="file" id="maint_file" accept="image/*" style="display:none" onchange="uploadMaintenancePhoto(this)" />
             <button type="button" style="background:#0f172a;" onclick="document.getElementById('maint_file').click()">Pick Photo from Gallery</button>
