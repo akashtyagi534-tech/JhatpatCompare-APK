@@ -39,6 +39,38 @@
         </intent>
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
+        <package android:name="com.zeptoconsumerapp" />
+        <package android:name="com.grofers.customerapp" />
+        <package android:name="com.bigbasket.mobileapp" />
+        <package android:name="com.flipkart.android" />
+        <package android:name="in.swiggy.android" />
+        <package android:name="in.amazon.mShop.android.shopping" />
+        <package android:name="com.myntra.android" />
+        <package android:name="com.meesho.supply" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="zepto" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="zeptonow" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="blinkit" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="bigbasket" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="flipkart" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="swiggy" />
+        </intent>
     </queries>
 
     <application

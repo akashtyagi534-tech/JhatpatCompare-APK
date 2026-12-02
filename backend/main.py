@@ -1601,16 +1601,23 @@ ALL_IN_ONE_CATALOG = [
 
     # Evening Cravings & Snacks
     {
-        "exact_keywords": ("lay's magic masala potato chips 90g", "lays magic masala potato chips 90g", "potato chips snacks", "lays magic masala"),
+        "exact_keywords": (
+            "lay's india's magic masala potato chips 80g",
+            "lays magic masala 80g",
+            "lay's magic masala potato chips 90g",
+            "lays magic masala potato chips 90g",
+            "potato chips snacks",
+            "lays magic masala",
+        ),
         "suggestion_aliases": ("snacks", "chips", "lays", "potato chips"),
         "category": "grocery",
         "brand": "Lay's",
-        "variant": "90g",
-        "title": "Lay's Magic Masala Potato Chips 90g",
-        "search_query": "Lays Magic Masala Potato Chips 90g",
+        "variant": "80g",
+        "title": "Lay's India's Magic Masala Potato Chips 80g",
+        "search_query": "Lays Magic Masala",
         "image_query": "Potato chip",
-        "mrp": 50.0,
-        "rates": {"Blinkit": 48.0, "Zepto": 46.0, "BigBasket": 47.0, "Flipkart Minutes": 45.0, "Instamart": 48.0},
+        "mrp": 48.0,
+        "rates": {"Blinkit": 39.0, "Zepto": 44.0, "BigBasket": 35.0, "Flipkart Minutes": 45.0, "Instamart": 46.0},
     },
     {
         "exact_keywords": ("britannia good day butter biscuits 200g", "butter biscuits", "good day butter biscuits"),
@@ -1851,7 +1858,8 @@ NO_EXACT_MATCH_MESSAGE = "No exact product match found. Please select a valid pr
 
 
 def normalize_query_text(raw: str) -> str:
-    cleaned = re.sub(r"[^\w\s.+-]", " ", raw.lower())
+    low = re.sub(r"['’](?=[a-z0-9])", "", (raw or "").lower())
+    cleaned = re.sub(r"[^\w\s.+-]", " ", low)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -1897,7 +1905,7 @@ TIME_SLOTS_CONFIG: dict[str, dict[str, Any]] = {
         "subheadline": "Chai-time snacks, instant noodles & crispy bites delivered in 10 minutes at the lowest price",
         "default_query": "Maggi 2-Minute Masala Noodles Pack of 4",
         "chips": [
-            {"label": "Snacks", "query": "Lays Magic Masala Potato Chips 90g", "category": "grocery"},
+            {"label": "Snacks", "query": "Lays Magic Masala", "category": "grocery"},
             {"label": "Biscuits", "query": "Britannia Good Day Butter Biscuits 200g", "category": "grocery"},
             {"label": "Maggi", "query": "Maggi 2-Minute Masala Noodles Pack of 4", "category": "grocery"},
             {"label": "Namkeen", "query": "Haldiram Aloo Bhujia Namkeen 400g", "category": "grocery"},
@@ -2030,7 +2038,7 @@ def build_universal_dynamic_catalog_seed_py(raw_query: str) -> dict[str, Any]:
         "suggestion_aliases": tuple(w for w in q_norm.split(" ") if w),
         "category": "grocery",
         "brand": first_word,
-        "variant": "Standard Pack",
+        "variant": extract_pack_size_label(display_title, "Standard Pack"),
         "title": display_title,
         "search_query": display_title,
         "image_query": display_title,
@@ -2049,40 +2057,63 @@ def find_exact_catalog_match(raw_query: str) -> Optional[dict[str, Any]]:
     q_norm = normalize_query_text(raw_query)
     if not q_norm:
         return None
+    q_no_units = PACK_UNIT_STRIP_RE.sub(" ", raw_query.lower())
+    q_non_unit_tokens = [
+        t for t in normalize_query_text(q_no_units).split(" ") if len(t) >= 2 and t not in LIVE_STOP_TOKENS
+    ]
     query_tokens = [t for t in q_norm.split(" ") if len(t) >= 2]
+    is_specific_multiword_query = len(q_non_unit_tokens) >= 2
+
     best = None
     best_score = 0
     for entry in ALL_IN_ONE_CATALOG:
+        # Strict pack compatibility guard: 500ml/1L/2L/5L queries must never match wrong-sized catalog entries
+        if not pack_size_matches_query(entry["title"], raw_query):
+            continue
+
         title_norm = normalize_query_text(entry["title"])
         search_norm = normalize_query_text(entry["search_query"])
         brand_norm = normalize_query_text(entry["brand"])
+        kw_norms = [normalize_query_text(kw) for kw in entry["exact_keywords"]]
+        entry_identity_hay = f"{title_norm} {search_norm} {brand_norm} {' '.join(kw_norms)}"
+
+        # Prevent generic aliases ("oil", "milk", "atta") from hijacking an explicit different brand search
+        # e.g. "Mahakosh Refined Soyabean Oil" must NEVER match "Fortune Sunlite Sunflower Oil 1L"
+        if is_specific_multiword_query:
+            lead_tok = q_non_unit_tokens[0]
+            if len(lead_tok) >= 3 and lead_tok not in entry_identity_hay and brand_norm not in q_norm:
+                continue
+            matched_non_unit = [t for t in q_non_unit_tokens if t in entry_identity_hay]
+            if len(matched_non_unit) / len(q_non_unit_tokens) < 0.7:
+                continue
+
         score = 0
         if q_norm == title_norm or q_norm == search_norm:
             score = 1000 + len(title_norm)
         else:
-            for kw in entry["exact_keywords"]:
-                kw_norm = normalize_query_text(kw)
+            for kw_norm in kw_norms:
                 if q_norm == kw_norm:
                     score = max(score, 800 + len(kw_norm))
                 elif matches_whole_keyword(q_norm, kw_norm) or matches_whole_keyword(kw_norm, q_norm):
                     score = max(score, 500 + len(kw_norm))
                 elif q_norm in kw_norm or kw_norm in q_norm:
                     score = max(score, 320 + min(len(kw_norm), len(q_norm)))
-            for alias in entry["suggestion_aliases"]:
-                al_norm = normalize_query_text(alias)
-                if q_norm == al_norm:
-                    score = max(score, 700 + len(al_norm))
-                elif matches_whole_keyword(q_norm, al_norm) or matches_whole_keyword(al_norm, q_norm):
-                    score = max(score, 420 + len(al_norm))
-                elif q_norm in al_norm or al_norm in q_norm:
-                    score = max(score, 260 + min(len(al_norm), len(q_norm)))
+            if not is_specific_multiword_query:
+                for alias in entry["suggestion_aliases"]:
+                    al_norm = normalize_query_text(alias)
+                    if q_norm == al_norm:
+                        score = max(score, 700 + len(al_norm))
+                    elif matches_whole_keyword(q_norm, al_norm) or matches_whole_keyword(al_norm, q_norm):
+                        score = max(score, 420 + len(al_norm))
+                    elif q_norm in al_norm or al_norm in q_norm:
+                        score = max(score, 260 + min(len(al_norm), len(q_norm)))
             if score == 0:
                 if q_norm in title_norm or q_norm in search_norm:
                     score = 240 + len(q_norm)
                 elif brand_norm == q_norm:
                     score = 220
                 elif query_tokens:
-                    haystack = f"{title_norm} {search_norm} {brand_norm} {' '.join(entry['suggestion_aliases']).lower()}"
+                    haystack = f"{entry_identity_hay} {' '.join(entry['suggestion_aliases']).lower()}"
                     matched_tokens = [t for t in query_tokens if t in haystack]
                     if len(matched_tokens) == len(query_tokens):
                         score = 210 + len(matched_tokens) * 15
@@ -2380,7 +2411,7 @@ LOCKED_CANONICAL_IMAGE_CACHE: dict[str, str] = {}
 
 def extract_pack_size_label(text: str, fallback: str = "1 Pack") -> str:
     m = re.search(
-        r"\b(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|sachets|tablets|cans|can))\b",
+        r"\b(\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|pack|sachets|tablets|cans|can))\b",
         text,
         flags=re.I,
     )
@@ -2748,16 +2779,79 @@ def sanitize_store_search_query(raw: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def build_store_search_url(store: MarketplaceStore, exact_variant_query: str, pincode: str) -> str:
+def build_compact_store_search_query(raw: str, strip_pack: bool = False) -> str:
+    cleaned = sanitize_store_search_query(raw)
+    if not cleaned:
+        return ""
+    if not strip_pack:
+        return cleaned
+    # Remove trailing/embedded pack weights & filler category words that stall quick-commerce SPA search
+    compact = PACK_UNIT_STRIP_RE.sub(" ", cleaned)
+    compact = re.sub(r"(?i)\bpack\s*of\s*\d+\b", " ", compact)
+    compact = re.sub(r"\s+", " ", compact).strip()
+    tokens = compact.split()
+    noise_words = {"potato", "chips", "soft", "drink", "snacks", "instant", "india's", "indias"}
+    filtered = [t for t in tokens if t.lower() not in noise_words]
+    chosen = filtered if len(filtered) >= 2 else tokens
+    return " ".join(chosen[:4]).strip() or cleaned
+
+
+_STORE_SEARCH_TEMPLATES: dict[str, str] = {
+    "zepto": "https://www.zepto.com/search?query={zepto_q}",
+    "blinkit": "https://blinkit.com/s/?q={q}",
+    "bigbasket": "https://www.bigbasket.com/ps/?q={q}",
+    "instamart": "https://www.swiggy.com/instamart/search?query={q}",
+    "swiggy instamart": "https://www.swiggy.com/instamart/search?query={q}",
+    "swiggy": "https://www.swiggy.com/instamart/search?query={q}",
+    "flipkart minutes": "https://www.flipkart.com/search?q={q}&marketplace=HYPERLOCAL",
+    "flipkart": "https://www.flipkart.com/search?q={q}",
+    "amazon": "https://www.amazon.in/s?k={q}",
+    "jiomart": "https://www.jiomart.com/search/{q_path}",
+    "dmart": "https://www.dmart.in/search?searchTerm={q}",
+    "dmart ready": "https://www.dmart.in/search?searchTerm={q}",
+    "meesho": "https://www.meesho.com/search?q={q}",
+    "ajio": "https://www.ajio.com/search/?text={q}",
+    "tata 1mg": "https://www.1mg.com/search/all?name={q}",
+    "1mg": "https://www.1mg.com/search/all?name={q}",
+    "nykaa": "https://www.nykaa.com/search/result/?q={q}",
+    "croma": "https://www.croma.com/searchB?q={q}%3Arelevance",
+    "reliance digital": "https://www.reliancedigital.in/search?q={q}",
+}
+
+
+def build_store_search_url_by_name(
+    store_name: str,
+    exact_variant_query: str,
+    pincode: str = "",
+    base_search_url: str = "",
+) -> str:
     clean_variant = sanitize_store_search_query(exact_variant_query)
-    lower_name = store.name.lower()
-    if lower_name == "flipkart minutes":
-        return f"https://www.flipkart.com/search?q={quote_plus(clean_variant)}&marketplace=HYPERLOCAL"
+    lower_name = (store_name or "").strip().lower()
     if lower_name == "myntra":
         slug = re.sub(r"[^a-z0-9]+", "-", clean_variant.lower()).strip("-") or "clothing"
-        return f"{store.base_search_url.rstrip('/')}/{slug}"
-    sep = "&" if "?" in store.base_search_url else "?"
-    return f"{store.base_search_url}{quote_plus(clean_variant)}{sep}pincode={pincode}"
+        return f"https://www.myntra.com/{slug}"
+    tmpl = _STORE_SEARCH_TEMPLATES.get(lower_name)
+    if tmpl:
+        zepto_q = build_compact_store_search_query(clean_variant, strip_pack=True)
+        return tmpl.format(
+            q=quote_plus(clean_variant),
+            zepto_q=quote_plus(zepto_q),
+            q_path=quote(clean_variant, safe=""),
+        )
+    if base_search_url:
+        sep = "&" if "?" in base_search_url else "?"
+        pin_part = f"{sep}pincode={pincode}" if pincode else ""
+        return f"{base_search_url}{quote_plus(clean_variant)}{pin_part}"
+    return f"https://www.amazon.in/s?k={quote_plus(clean_variant)}"
+
+
+def build_store_search_url(store: MarketplaceStore, exact_variant_query: str, pincode: str) -> str:
+    return build_store_search_url_by_name(
+        store.name,
+        exact_variant_query,
+        pincode=pincode,
+        base_search_url=store.base_search_url or "",
+    )
 
 
 def build_single_product_direct_page_url(
@@ -2803,6 +2897,88 @@ def title_matches_query_meaningfully(title: str, query: str) -> bool:
 RAPIDAPI_PRICE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 RAPIDAPI_CACHE_TTL_SEC = 180.0
 LIVE_STORE_PRICE_NOTE = "Live store rate • Delivery/handling fees may apply at checkout"
+
+_GENERIC_SELLER_LABELS = {
+    "",
+    "live store",
+    "store",
+    "partner store",
+    "google",
+    "google shopping",
+    "online",
+    "seller",
+    "merchant",
+    "verified store",
+}
+
+_DOMAIN_STORE_MAP = (
+    ("amazon.", "Amazon"),
+    ("flipkart.", "Flipkart"),
+    ("bigbasket.", "BigBasket"),
+    ("blinkit.", "Blinkit"),
+    ("grofers.", "Blinkit"),
+    ("zepto.", "Zepto"),
+    ("zeptonow.", "Zepto"),
+    ("swiggy.", "Instamart"),
+    ("jiomart.", "JioMart"),
+    ("dmart.", "DMart"),
+    ("myntra.", "Myntra"),
+    ("meesho.", "Meesho"),
+    ("ajio.", "Ajio"),
+    ("nykaa.", "Nykaa"),
+    ("1mg.", "Tata 1mg"),
+    ("croma.", "Croma"),
+    ("reliancedigital.", "Reliance Digital"),
+)
+
+_STORE_ETA_DEFAULTS = {
+    "blinkit": "10–15 mins",
+    "zepto": "10–15 mins",
+    "instamart": "10–15 mins",
+    "swiggy instamart": "10–15 mins",
+    "flipkart minutes": "10–15 mins",
+    "bigbasket": "Same Day",
+    "dmart": "Same Day",
+    "jiomart": "Same / Next Day",
+}
+
+
+def _canonicalize_real_store_name(raw_name: str, raw_url: str = "", api_host: str = "") -> str:
+    cand = re.sub(r"\s+", " ", str(raw_name or "")).strip()
+    low = cand.lower()
+    if low in _GENERIC_SELLER_LABELS:
+        cand = ""
+        low = ""
+    if cand:
+        # Strip trailing .in / .com domains like "BigBasket.com" -> "BigBasket"
+        low_nodom = re.sub(r"\.(?:com|in|co\.in)$", "", low).strip()
+        for dom_prefix, label in _DOMAIN_STORE_MAP:
+            if dom_prefix.rstrip(".") in low_nodom:
+                return label
+        if "swiggy" in low_nodom and "instamart" in low_nodom:
+            return "Instamart"
+        return cand[:48]
+    if raw_url:
+        host = (urlparse(raw_url).hostname or "").lower()
+        for dom_prefix, label in _DOMAIN_STORE_MAP:
+            if dom_prefix in host:
+                return label
+    if "amazon" in (api_host or "").lower():
+        return "Amazon"
+    return ""
+
+
+def _is_google_redirect_or_serp(raw_url: str) -> bool:
+    if not raw_url:
+        return True
+    u = urlparse(raw_url)
+    host = (u.hostname or "").lower()
+    path_q = f"{u.path}?{u.query}".lower()
+    if "google." in host or "gstatic." in host:
+        return True
+    if "ibp=osr" in path_q or "/shopping/product" in path_q:
+        return True
+    return False
 
 
 async def fetch_rapidapi_items(
@@ -2869,111 +3045,157 @@ async def fetch_rapidapi_items(
             elif isinstance(payload, list):
                 raw_list = payload
 
-            for item in raw_list[:8]:
+            def _parse_inr(val_str: str) -> float:
+                cleaned = re.sub(r"[^0-9.]", "", val_str.replace(",", ""))
+                try:
+                    v = float(cleaned)
+                    return v if v > 0 else 0.0
+                except ValueError:
+                    return 0.0
+
+            for item in raw_list[:10]:
                 if not isinstance(item, dict):
                     continue
                 prod_title = str(item.get("product_title") or item.get("title") or item.get("name") or "").strip()[:140]
-                if not prod_title or not title_matches_query_meaningfully(prod_title, query):
+                if not prod_title:
+                    continue
+                # Strict pack-size + meaningful query match: never mix 200ml/500ml/5L into 1L/2L searches
+                if not pack_size_matches_query(prod_title, query):
+                    continue
+                if score_live_product_match(prod_title, query) < 0 and not title_matches_query_meaningfully(prod_title, query):
                     continue
 
-                offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
-                raw_selling = str(
-                    offer.get("offer_price")
-                    or offer.get("selling_price")
-                    or offer.get("discounted_price")
-                    or offer.get("sale_price")
-                    or item.get("offer_price")
-                    or item.get("selling_price")
-                    or item.get("discounted_price")
-                    or item.get("sale_price")
-                    or item.get("final_price")
-                    or item.get("sp")
-                    or offer.get("price")
-                    or item.get("product_price")
-                    or item.get("price")
-                    or ""
-                )
-                raw_mrp = str(
-                    offer.get("original_price")
-                    or offer.get("mrp")
-                    or item.get("mrp")
-                    or item.get("product_original_price")
-                    or item.get("original_price")
-                    or item.get("list_price")
-                    or ""
-                )
+                raw_offers: list[dict[str, Any]] = []
+                if isinstance(item.get("offers"), list):
+                    raw_offers.extend([o for o in item["offers"] if isinstance(o, dict)][:6])
+                if isinstance(item.get("offer"), dict):
+                    raw_offers.insert(0, item["offer"])
+                if not raw_offers:
+                    raw_offers = [{}]
 
-                def _parse_inr(val_str: str) -> float:
-                    cleaned = re.sub(r"[^0-9.]", "", val_str.replace(",", ""))
-                    try:
-                        v = float(cleaned)
-                        return v if v > 0 else 0.0
-                    except ValueError:
-                        return 0.0
+                seen_item_stores: set[str] = set()
+                for offer in raw_offers:
+                    raw_selling = str(
+                        offer.get("offer_price")
+                        or offer.get("selling_price")
+                        or offer.get("discounted_price")
+                        or offer.get("sale_price")
+                        or item.get("offer_price")
+                        or item.get("selling_price")
+                        or item.get("discounted_price")
+                        or item.get("sale_price")
+                        or item.get("final_price")
+                        or item.get("sp")
+                        or offer.get("price")
+                        or item.get("product_price")
+                        or item.get("price")
+                        or ""
+                    )
+                    raw_mrp = str(
+                        offer.get("original_price")
+                        or offer.get("mrp")
+                        or item.get("mrp")
+                        or item.get("product_original_price")
+                        or item.get("original_price")
+                        or item.get("list_price")
+                        or ""
+                    )
 
-                parsed_selling = _parse_inr(raw_selling)
-                parsed_mrp = _parse_inr(raw_mrp)
-                if parsed_selling > 0 and parsed_mrp > 0:
-                    raw_unit_base = min(parsed_selling, parsed_mrp)
-                elif parsed_selling > 0:
-                    raw_unit_base = parsed_selling
-                else:
-                    raw_unit_base = parsed_mrp
-                if raw_unit_base <= 0:
-                    continue
+                    parsed_selling = _parse_inr(raw_selling)
+                    parsed_mrp = _parse_inr(raw_mrp)
+                    if parsed_selling > 0 and parsed_mrp > 0:
+                        raw_unit_base = min(parsed_selling, parsed_mrp)
+                    elif parsed_selling > 0:
+                        raw_unit_base = parsed_selling
+                    else:
+                        raw_unit_base = parsed_mrp
+                    if raw_unit_base <= 0:
+                        continue
 
-                norm_title, norm_selling, norm_mrp, pack_size = normalize_single_unit_item(
-                    prod_title, query, raw_unit_base, parsed_mrp
-                )
-                calc_mrp, selling = apply_price_markup(norm_selling, cfg)
-                mrp = float(round(norm_mrp)) if norm_mrp > selling else calc_mrp
-                raw_img = str(
-                    item.get("product_photo")
-                    or (item.get("product_photos")[0] if isinstance(item.get("product_photos"), list) and item.get("product_photos") else "")
-                    or item.get("image_url")
-                    or item.get("image")
-                    or item.get("thumbnail")
-                    or ""
-                )
-                raw_url = str(
-                    offer.get("offer_page_url")
-                    or item.get("product_url")
-                    or item.get("product_page_url")
-                    or item.get("url")
-                    or ""
-                )
-                default_store = "Amazon" if "amazon" in (parsed.hostname or "").lower() else "Live Store"
-                store_name = str(offer.get("store_name") or item.get("store") or item.get("platform") or default_store)[:60]
-                is_multi_item = detect_multi_pack_count(prod_title) > 1
-                resolved_img = (
-                    raw_img
-                    if (not is_multi_item and is_safe_http_url(raw_img))
-                    else await resolve_dynamic_product_image(norm_title, category)
-                )
-                fallback_url = f"https://www.amazon.in/s?k={quote_plus(sanitize_store_search_query(norm_title))}"
-                final_direct_url = raw_url if is_safe_http_url(raw_url) else fallback_url
-                extracted.append(
-                    {
-                        "platform": store_name,
-                        "category": category,
-                        "product_name": norm_title,
-                        "pack_size": pack_size,
-                        "image_url": resolved_img,
-                        "mrp": mrp,
-                        "selling_price": selling,
-                        "savings": float(max(0, round(mrp - selling))),
-                        "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
-                        "delivery_time": str(item.get("delivery") or offer.get("shipping") or "Live Offer")[:30],
-                        "brand_color": (
-                            "#EA580C"
-                            if "amazon" in store_name.lower()
-                            else "#1D4ED8"
-                            if "flipkart" in store_name.lower()
-                            else "#059669"
-                        ),
-                        "source": "rapidapi",
-                    }
-                )
+                    raw_url = str(
+                        offer.get("offer_page_url")
+                        or offer.get("store_url")
+                        or offer.get("product_url")
+                        or offer.get("url")
+                        or item.get("offer_page_url")
+                        or item.get("product_url")
+                        or item.get("product_page_url")
+                        or item.get("url")
+                        or ""
+                    ).strip()
+                    raw_seller = str(
+                        offer.get("store_name")
+                        or offer.get("merchant_name")
+                        or offer.get("seller")
+                        or offer.get("merchant")
+                        or offer.get("source")
+                        or item.get("store_name")
+                        or item.get("merchant_name")
+                        or item.get("seller")
+                        or item.get("merchant")
+                        or item.get("store")
+                        or item.get("platform")
+                        or ""
+                    ).strip()
+                    store_name = _canonicalize_real_store_name(raw_seller, raw_url, parsed.hostname or "")
+                    if not store_name or store_name.lower() in seen_item_stores:
+                        continue
+                    seen_item_stores.add(store_name.lower())
+
+                    norm_title, norm_selling, norm_mrp, pack_size = normalize_single_unit_item(
+                        prod_title, query, raw_unit_base, parsed_mrp
+                    )
+                    if not pack_size_matches_query(f"{norm_title} {pack_size}", query):
+                        continue
+                    calc_mrp, selling = apply_price_markup(norm_selling, cfg)
+                    mrp = float(round(norm_mrp)) if (norm_mrp > selling and norm_mrp <= selling * 2.2) else calc_mrp
+
+                    raw_img = str(
+                        item.get("product_photo")
+                        or (item.get("product_photos")[0] if isinstance(item.get("product_photos"), list) and item.get("product_photos") else "")
+                        or item.get("image_url")
+                        or item.get("image")
+                        or item.get("thumbnail")
+                        or ""
+                    )
+                    is_multi_item = detect_multi_pack_count(prod_title) > 1
+                    resolved_img = (
+                        raw_img
+                        if (not is_multi_item and is_safe_http_url(raw_img))
+                        else await resolve_dynamic_product_image(norm_title, category)
+                    )
+                    exact_store_q = sanitize_store_search_query(query) or norm_title
+                    store_search_fallback = build_store_search_url_by_name(store_name, exact_store_q, pincode)
+                    final_direct_url = (
+                        raw_url
+                        if (is_safe_http_url(raw_url) and not _is_google_redirect_or_serp(raw_url))
+                        else store_search_fallback
+                    )
+                    default_eta = _STORE_ETA_DEFAULTS.get(store_name.lower(), "1–2 days")
+                    extracted.append(
+                        {
+                            "platform": store_name,
+                            "category": category,
+                            "product_name": norm_title,
+                            "pack_size": pack_size,
+                            "image_url": resolved_img,
+                            "mrp": mrp,
+                            "selling_price": selling,
+                            "savings": float(max(0, round(mrp - selling))),
+                            "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
+                            "delivery_time": str(item.get("delivery") or offer.get("shipping") or default_eta)[:30],
+                            "brand_color": (
+                                "#EA580C"
+                                if "amazon" in store_name.lower()
+                                else "#1D4ED8"
+                                if "flipkart" in store_name.lower()
+                                else "#65A30D"
+                                if "bigbasket" in store_name.lower()
+                                else "#059669"
+                            ),
+                            "source": "rapidapi",
+                        }
+                    )
             if extracted:
                 RAPIDAPI_PRICE_CACHE[cache_key] = (
                     time.time() + RAPIDAPI_CACHE_TTL_SEC,
@@ -3003,7 +3225,7 @@ PINCODE_ZONE_FALLBACK_COORDS: dict[str, tuple[float, float]] = {
 LIVE_STORE_PRICE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 LIVE_STORE_PRICE_TTL_SEC = 120.0
 PACK_UNIT_STRIP_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
+    r"\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
     flags=re.I,
 )
 LIVE_STOP_TOKENS = {
@@ -3054,23 +3276,24 @@ def extract_normalized_pack_units(text: str) -> dict[str, list[float]]:
     def _push(unit: str, val: float) -> None:
         if val <= 0:
             return
-        if unit in ("kg",):
+        u = (unit or "").lower().rstrip("s")
+        if u == "kg":
             out["wt"].append(val * 1000.0)
-        elif unit in ("g", "gm"):
+        elif u in ("g", "gm", "gram"):
             out["wt"].append(val)
-        elif unit in ("l", "ltr"):
+        elif u in ("l", "ltr", "litre", "liter"):
             out["vol"].append(val * 1000.0)
-        elif unit == "ml":
+        elif u == "ml":
             out["vol"].append(val)
-        elif unit == "tb":
+        elif u == "tb":
             out["data"].append(val * 1024.0)
-        elif unit == "gb":
+        elif u == "gb":
             out["data"].append(val)
         else:
             out["cnt"].append(val)
 
     for m in re.finditer(
-        r"\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b",
+        r"\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?)\b",
         low,
     ):
         try:
@@ -3083,7 +3306,7 @@ def extract_normalized_pack_units(text: str) -> dict[str, list[float]]:
             continue
 
     for m in re.finditer(
-        r"\b(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
+        r"\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?|sachets|tablets)\b",
         low,
     ):
         try:
@@ -3174,6 +3397,10 @@ def pack_size_matches_query(candidate_text: str, query_text: str) -> bool:
         if fam == "data" and len(q_vals) >= 2:
             if not all(any(abs(cv - qv) <= 0.5 for cv in c_vals) for qv in q_vals):
                 return False
+        elif fam in ("wt", "vol") and q_multi == 1 and c_multi == 1 and min(q_vals) >= 25.0:
+            # Allow shrinkflation revision band (82%-115%, e.g. 90g->80g) while rejecting half/small/double packs
+            if not any((qv * 0.82) <= cv <= (qv * 1.15) for qv in q_vals for cv in c_vals):
+                return False
         elif not any(abs(cv - qv) <= max(1.0, qv * 0.06) for qv in q_vals for cv in c_vals):
             return False
 
@@ -3241,6 +3468,13 @@ def score_live_product_match(title: str, query: str, pack_hint: str = "") -> flo
             return -1.0
 
     score = (len(matched) / len(q_words)) * 100.0
+    if q_units.get("wt") or q_units.get("vol"):
+        c_units_sc = extract_normalized_pack_units(clean_title)
+        for fam in ("wt", "vol"):
+            if q_units.get(fam) and c_units_sc.get(fam):
+                if any(abs(cv - qv) <= max(1.0, qv * 0.06) for qv in q_units[fam] for cv in c_units_sc[fam]):
+                    score += 35.0
+                    break
     if normalize_query_text(q_stripped) in t_norm:
         score += 15.0
     if "tetra" in q_ref_tokens and "tetra" in t_tokens:
@@ -4536,14 +4770,7 @@ async def fetch_cuelinks_live_offers(cfg: AppConfig, force_refresh: bool = False
 
 def _build_curated_catalog_deals_fallback(cfg: AppConfig, limit: int = 18) -> list[dict[str, Any]]:
     """Builds verified fallback price-drop deals from ALL_IN_ONE_CATALOG across 6 Indian stores."""
-    store_search_builders = {
-        "Amazon": lambda q: f"https://www.amazon.in/s?k={quote_plus(q)}",
-        "Flipkart": lambda q: f"https://www.flipkart.com/search?q={quote_plus(q)}",
-        "Myntra": lambda q: f"https://www.myntra.com/{re.sub(r'[^a-z0-9]+', '-', q.lower()).strip('-') or 'fashion'}",
-        "BigBasket": lambda q: f"https://www.bigbasket.com/ps/?q={quote_plus(q)}",
-        "Blinkit": lambda q: f"https://blinkit.com/s/?q={quote_plus(q)}",
-        "Zepto": lambda q: f"https://www.zeptonow.com/search?query={quote_plus(q)}",
-    }
+    allowed_deal_stores = {"Amazon", "Flipkart", "Myntra", "BigBasket", "Blinkit", "Zepto"}
     deals: list[dict[str, Any]] = []
     for prod in ALL_IN_ONE_CATALOG:
         mrp_base = float(prod.get("mrp") or 0)
@@ -4553,7 +4780,7 @@ def _build_curated_catalog_deals_fallback(cfg: AppConfig, limit: int = 18) -> li
         best_store = ""
         best_sell = 0.0
         for st_name, rate in rates.items():
-            if st_name not in store_search_builders:
+            if st_name not in allowed_deal_stores:
                 continue
             r_val = float(rate or 0)
             if 0 < r_val < mrp_base and (best_sell == 0.0 or r_val < best_sell):
@@ -4567,7 +4794,7 @@ def _build_curated_catalog_deals_fallback(cfg: AppConfig, limit: int = 18) -> li
         pct = round(((mrp_val - selling_val) / mrp_val) * 100.0, 1)
         if pct < 4.0:
             continue
-        raw_url = store_search_builders[best_store](prod["search_query"])
+        raw_url = build_store_search_url_by_name(best_store, prod["search_query"])
         lock_key = build_canonical_image_lock_key(prod["search_query"])
         cached_img = LOCKED_CANONICAL_IMAGE_CACHE.get(lock_key) or DYNAMIC_IMAGE_CACHE.get(prod["search_query"].lower(), "")
         if not is_safe_http_url(cached_img):
@@ -5828,6 +6055,10 @@ async def compare_products(
                         existing_row["selling_price"] = obs_sell
                         existing_row["mrp"] = obs_mrp
                         existing_row["savings"] = float(max(0, round(obs_mrp - obs_sell)))
+                        if obs.pack_size:
+                            existing_row["pack_size"] = obs.pack_size
+                        if obs.product_name:
+                            existing_row["product_name"] = obs.product_name
                         if obs.direct_url and is_safe_http_url(obs.direct_url):
                             existing_row["affiliate_url"] = wrap_cuelinks_affiliate_url(obs.direct_url, cfg)
                         existing_row["source"] = "live_observed"
@@ -5934,16 +6165,81 @@ async def compare_products(
             if "availability_status" not in r:
                 r["availability_status"] = "IN_STOCK" if r["in_stock"] else "NOTIFY_ME"
 
+        # Strict variant pack filter + cross-store median outlier guard (>45% deviation rejected)
+        strict_pack_ref = matched_seed["title"] if matched_seed else clean_q
+        results = [
+            r
+            for r in results
+            if pack_size_matches_query(
+                f"{r.get('product_name') or ''} {r.get('pack_size') or ''}".strip(),
+                strict_pack_ref,
+            )
+            and str(r.get("platform") or "").strip().lower() != "live store"
+        ]
+        in_stock_live_prices = sorted(
+            float(r["selling_price"])
+            for r in results
+            if r.get("in_stock", True) and r.get("is_live_price") and float(r.get("selling_price") or 0) > 0
+        )
+        all_pos_prices = sorted(
+            float(r["selling_price"])
+            for r in results
+            if r.get("in_stock", True) and float(r.get("selling_price") or 0) > 0
+        )
+        outlier_basis = in_stock_live_prices if len(in_stock_live_prices) >= 3 else all_pos_prices
+        if len(outlier_basis) >= 3:
+            median_price = outlier_basis[len(outlier_basis) // 2]
+            if median_price > 0:
+                filtered_outliers = [
+                    r
+                    for r in results
+                    if not (
+                        r.get("in_stock", True)
+                        and float(r.get("selling_price") or 0) > 0
+                        and (
+                            float(r["selling_price"]) < median_price * 0.55
+                            or float(r["selling_price"]) > median_price * 1.45
+                        )
+                    )
+                ]
+                if filtered_outliers:
+                    results = filtered_outliers
+        for r in results:
+            sell_f = float(r.get("selling_price") or 0)
+            mrp_f = float(r.get("mrp") or 0)
+            if sell_f > 0 and mrp_f > sell_f * 2.2:
+                r["mrp"] = sell_f
+                r["savings"] = 0.0
+
         results.sort(
             key=lambda item: (
                 0 if item.get("in_stock", True) else 1,
                 item["selling_price"] if (item.get("selling_price") or 0) > 0 else 99999999.0,
             )
         )
-        canonical_title = matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else clean_q)
+        live_verified_row = next(
+            (
+                r
+                for r in results
+                if r.get("in_stock", True)
+                and (r.get("selling_price") or 0) > 0
+                and r.get("source") in ("live_blinkit", "live_flipkart", "live_observed")
+                and str(r.get("pack_size") or "").strip()
+            ),
+            None,
+        )
+        canonical_title = (
+            str(live_verified_row.get("product_name") or "").strip()
+            if live_verified_row and str(live_verified_row.get("product_name") or "").strip()
+            else (matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else clean_q))
+        )
         canonical_pack_size = (
-            (matched_seed.get("variant") if matched_seed else "")
-            or extract_pack_size_label(str(canonical_title), extract_pack_size_label(clean_q, "1 Pack"))
+            str(live_verified_row.get("pack_size") or "").strip()
+            if live_verified_row
+            else (
+                (matched_seed.get("variant") if matched_seed else "")
+                or extract_pack_size_label(str(canonical_title), extract_pack_size_label(clean_q, "1 Pack"))
+            )
         )
         canonical_lock_key = build_canonical_image_lock_key(str(canonical_title), str(canonical_pack_size))
         canonical_image = LOCKED_CANONICAL_IMAGE_CACHE.get(canonical_lock_key, "")
@@ -6094,8 +6390,8 @@ def single_product_direct_buy_page(
     safe_img = html_lib.escape(image.strip()) if (is_safe_http_url(image.strip()) or image.strip().startswith("data:image/")) else ""
     safe_target = (
         html_lib.escape(target.strip())
-        if is_safe_http_url(target.strip())
-        else f"https://www.google.com/search?q={quote_plus(title + ' ' + platform)}"
+        if (is_safe_http_url(target.strip()) and not _is_google_redirect_or_serp(target.strip()))
+        else html_lib.escape(build_store_search_url_by_name(platform, title, pincode))
     )
     img_block = f'<div class="img-box"><img src="{safe_img}" alt="{t_clean}" /></div>' if safe_img else ""
 

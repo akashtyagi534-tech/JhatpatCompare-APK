@@ -338,12 +338,30 @@ List<dynamic> applyObservedRateToResultList(
   bool inStock = true,
   String availabilityStatus = '',
   String deliveryTimeOverride = '',
+  String productName = '',
+  String packSize = '',
 }) {
   if (results.isEmpty || (inStock && sellingPrice <= 0)) return results;
   final updated = results.map((e) => Map<String, dynamic>.from(e as Map)).toList();
   final platLow = platform.trim().toLowerCase();
   final cleanSell = sellingPrice > 0 ? sellingPrice.round() : 0;
-  final cleanMrp = cleanSell > 0 ? max(cleanSell, mrp > 0 ? mrp.round() : cleanSell) : (mrp > 0 ? mrp.round() : 0);
+  var cleanMrp = cleanSell > 0 ? max(cleanSell, mrp > 0 ? mrp.round() : cleanSell) : (mrp > 0 ? mrp.round() : 0);
+  if (cleanSell > 0 && cleanMrp > cleanSell * 2.2) {
+    cleanMrp = cleanSell;
+  }
+  if (inStock && cleanSell > 0) {
+    final peerPrices = updated
+        .where((r) => (r['platform'] ?? '').toString().trim().toLowerCase() != platLow && isRowInStock(r) && ((r['selling_price'] ?? 0) as num) > 0)
+        .map((r) => ((r['selling_price'] ?? 0) as num).toDouble())
+        .toList()
+      ..sort();
+    if (peerPrices.length >= 2) {
+      final peerMedian = peerPrices[peerPrices.length ~/ 2];
+      if (peerMedian > 0 && (cleanSell < peerMedian * 0.55 || cleanSell > peerMedian * 1.45)) {
+        return results;
+      }
+    }
+  }
   final effStatus = availabilityStatus.isNotEmpty
       ? availabilityStatus
       : (inStock ? 'IN_STOCK' : 'NOTIFY_ME');
@@ -365,6 +383,12 @@ List<dynamic> applyObservedRateToResultList(
         row['savings'] = 0;
         row['delivery_time'] =
             deliveryTimeOverride.isNotEmpty ? deliveryTimeOverride : 'Out of Stock';
+      }
+      if (productName.trim().isNotEmpty && inStock) {
+        row['product_name'] = productName.trim();
+      }
+      if (packSize.trim().isNotEmpty && inStock) {
+        row['pack_size'] = packSize.trim();
       }
       if (deliveryTimeOverride.isNotEmpty && inStock) {
         row['delivery_time'] = deliveryTimeOverride;
@@ -495,25 +519,240 @@ class DeviceLocationState {
   }
 }
 
+String _buildCompactStoreSearchKeyword(String raw, {bool stripPack = false}) {
+  var cleaned = raw.replaceAll(RegExp(r'[·•|()]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (cleaned.isEmpty || !stripPack) return cleaned;
+  cleaned = cleaned
+      .replaceAll(RegExp(r'\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\b', caseSensitive: false), ' ')
+      .replaceAll(RegExp(r'\bpack\s*of\s*\d+\b', caseSensitive: false), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  final tokens = cleaned.split(' ').where((t) => t.isNotEmpty).toList();
+  const noise = {'potato', 'chips', 'soft', 'drink', 'snacks', 'instant', "india's", 'indias'};
+  final filtered = tokens.where((t) => !noise.contains(t.toLowerCase())).toList();
+  final chosen = filtered.length >= 2 ? filtered : tokens;
+  return chosen.take(4).join(' ').trim();
+}
+
+String _inferStorePlatform(String explicitPlatform, String title, Uri targetUri) {
+  final raw = explicitPlatform.trim().toLowerCase();
+  if (raw.isNotEmpty && raw != 'store') return raw;
+  final host = targetUri.host.toLowerCase();
+  if (host.contains('zepto')) return 'zepto';
+  if (host.contains('blinkit') || host.contains('grofers')) return 'blinkit';
+  if (host.contains('bigbasket')) return 'bigbasket';
+  if (host.contains('flipkart')) return 'flipkart';
+  if (host.contains('swiggy')) return 'instamart';
+  if (host.contains('amazon')) return 'amazon';
+  if (host.contains('myntra')) return 'myntra';
+  if (host.contains('jiomart')) return 'jiomart';
+  if (host.contains('dmart')) return 'dmart';
+  if (host.contains('meesho')) return 'meesho';
+  if (host.contains('1mg')) return 'tata 1mg';
+  if (host.contains('nykaa')) return 'nykaa';
+  final head = title.split('·').first.trim().toLowerCase();
+  return head;
+}
+
+Uri _buildFallbackStoreUri(String plat, String query) {
+  final cleanQ = query.replaceAll(RegExp(r'[·•|()]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+  final safeQ = cleanQ.isNotEmpty ? cleanQ : 'groceries';
+  final enc = Uri.encodeQueryComponent(safeQ);
+  switch (plat.trim().toLowerCase()) {
+    case 'zepto':
+      final compact = _buildCompactStoreSearchKeyword(safeQ, stripPack: true);
+      return Uri.parse('https://www.zepto.com/search?query=${Uri.encodeQueryComponent(compact.isNotEmpty ? compact : safeQ)}');
+    case 'blinkit':
+      return Uri.parse('https://blinkit.com/s/?q=$enc');
+    case 'bigbasket':
+      return Uri.parse('https://www.bigbasket.com/ps/?q=$enc');
+    case 'instamart':
+    case 'swiggy instamart':
+    case 'swiggy':
+      return Uri.parse('https://www.swiggy.com/instamart/search?query=$enc');
+    case 'flipkart minutes':
+      return Uri.parse('https://www.flipkart.com/search?q=$enc&marketplace=HYPERLOCAL');
+    case 'flipkart':
+      return Uri.parse('https://www.flipkart.com/search?q=$enc');
+    case 'jiomart':
+      return Uri.parse('https://www.jiomart.com/search/${Uri.encodeComponent(safeQ)}');
+    case 'dmart':
+    case 'dmart ready':
+      return Uri.parse('https://www.dmart.in/search?searchTerm=$enc');
+    case 'myntra':
+      final slug = safeQ.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+      return Uri.parse('https://www.myntra.com/${slug.isEmpty ? 'fashion' : slug}');
+    case 'meesho':
+      return Uri.parse('https://www.meesho.com/search?q=$enc');
+    case 'amazon':
+    default:
+      return Uri.parse('https://www.amazon.in/s?k=$enc');
+  }
+}
+
+Uri _sanitizeStoreTargetUri(Uri rawTarget, {String platform = '', String searchQuery = ''}) {
+  final plat = _inferStorePlatform(platform, '', rawTarget);
+  final host = rawTarget.host.toLowerCase();
+  final fullLow = rawTarget.toString().toLowerCase();
+  // Block Google Shopping / search redirect pages completely and open target store search directly
+  if (host.contains('google.') || fullLow.contains('ibp=osr') || fullLow.contains('/shopping/product')) {
+    return _buildFallbackStoreUri(plat, searchQuery);
+  }
+  if (plat == 'zepto' || host.contains('zepto')) {
+    final rawQ = (rawTarget.queryParameters['query'] ?? rawTarget.queryParameters['q'] ?? searchQuery).trim();
+    if (rawTarget.path.contains('/search') || rawQ.isNotEmpty) {
+      final compact = _buildCompactStoreSearchKeyword(rawQ.isNotEmpty ? rawQ : searchQuery, stripPack: true);
+      if (compact.isNotEmpty) {
+        return Uri.https('www.zepto.com', '/search', {'query': compact});
+      }
+    }
+    if (rawTarget.queryParameters.containsKey('pincode')) {
+      final qp = Map<String, String>.from(rawTarget.queryParameters)..remove('pincode');
+      return rawTarget.replace(host: 'www.zepto.com', queryParameters: qp.isEmpty ? null : qp);
+    }
+    return rawTarget.host.contains('zeptonow.com') ? rawTarget.replace(host: 'www.zepto.com') : rawTarget;
+  }
+  if ((host.contains('blinkit') || host.contains('bigbasket') || host.contains('swiggy')) &&
+      rawTarget.queryParameters.containsKey('pincode')) {
+    final qp = Map<String, String>.from(rawTarget.queryParameters)..remove('pincode');
+    return rawTarget.replace(queryParameters: qp.isEmpty ? null : qp);
+  }
+  return rawTarget;
+}
+
+Uri _rewriteAffiliateUriWithCleanTarget(Uri affUri, Uri cleanTarget) {
+  if (!affUri.host.toLowerCase().contains('linksredirect.com')) return cleanTarget;
+  final cid = (affUri.queryParameters['cid'] ?? '').trim();
+  if (cid.isEmpty) return affUri;
+  final source = (affUri.queryParameters['source'] ?? 'linkkit').trim();
+  return Uri(
+    scheme: 'https',
+    host: 'linksredirect.com',
+    path: '/',
+    queryParameters: {
+      'cid': cid,
+      'source': source,
+      'url': cleanTarget.toString(),
+    },
+  );
+}
+
+Uri? _buildNativeStoreSchemeUri(String platform, Uri cleanTarget, String searchQuery) {
+  final plat = platform.trim().toLowerCase();
+  final q = (cleanTarget.queryParameters['query'] ??
+          cleanTarget.queryParameters['q'] ??
+          cleanTarget.queryParameters['k'] ??
+          searchQuery)
+      .trim();
+  final compactQ = _buildCompactStoreSearchKeyword(q, stripPack: plat == 'zepto');
+  switch (plat) {
+    case 'zepto':
+      return compactQ.isNotEmpty
+          ? Uri.parse('zepto://search?query=${Uri.encodeQueryComponent(compactQ)}')
+          : Uri.parse('zepto://home');
+    case 'blinkit':
+      return q.isNotEmpty ? Uri.parse('blinkit://search?q=${Uri.encodeQueryComponent(q)}') : null;
+    case 'bigbasket':
+      return q.isNotEmpty ? Uri.parse('bigbasket://search/?q=${Uri.encodeQueryComponent(q)}') : null;
+    case 'flipkart':
+    case 'flipkart minutes':
+      return q.isNotEmpty ? Uri.parse('flipkart://search?q=${Uri.encodeQueryComponent(q)}') : null;
+    case 'instamart':
+    case 'swiggy':
+      return q.isNotEmpty
+          ? Uri.parse('swiggy://instamart/search?query=${Uri.encodeQueryComponent(q)}')
+          : null;
+    default:
+      return null;
+  }
+}
+
+void _fireCuelinksClickBeacon(Uri affUri) {
+  if (!affUri.host.toLowerCase().contains('linksredirect.com')) return;
+  unawaited(
+    http
+        .get(affUri, headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 14)'})
+        .timeout(const Duration(seconds: 2))
+        .catchError((_) => http.Response('', 204)),
+  );
+}
+
 Future<void> launchStoreUrlDirectly(
   BuildContext context, {
   required String url,
   required String title,
   String pincode = '482001',
+  String platform = '',
+  String searchQuery = '',
 }) async {
   final cleanUrl = url.trim();
-  final uri = Uri.tryParse(cleanUrl);
-  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return;
+  final rawUri = Uri.tryParse(cleanUrl);
+  if (rawUri == null || (rawUri.scheme != 'http' && rawUri.scheme != 'https')) return;
+
+  Uri? embeddedTarget;
+  if (rawUri.host.toLowerCase().contains('linksredirect.com')) {
+    final targetStr = (rawUri.queryParameters['url'] ?? '').trim();
+    final parsedTarget = Uri.tryParse(targetStr);
+    if (parsedTarget != null && (parsedTarget.scheme == 'http' || parsedTarget.scheme == 'https')) {
+      embeddedTarget = parsedTarget;
+    }
+  }
+
+  final resolvedPlat = _inferStorePlatform(platform, title, embeddedTarget ?? rawUri);
+  final cleanTargetUri = _sanitizeStoreTargetUri(
+    embeddedTarget ?? rawUri,
+    platform: resolvedPlat,
+    searchQuery: searchQuery,
+  );
+  final affFallbackUri = rawUri.host.toLowerCase().contains('linksredirect.com')
+      ? _rewriteAffiliateUriWithCleanTarget(rawUri, cleanTargetUri)
+      : cleanTargetUri;
+
+  // 1. Prefer native store app via Android App Links (non-browser) while firing Cuelinks click beacon
+  if (resolvedPlat.isNotEmpty && resolvedPlat != 'store') {
+    try {
+      final openedNativeAppLink = await launchUrl(
+        cleanTargetUri,
+        mode: LaunchMode.externalNonBrowserApplication,
+      );
+      if (openedNativeAppLink) {
+        _fireCuelinksClickBeacon(affFallbackUri);
+        return;
+      }
+    } catch (_) {}
+
+    // 2. Fallback to installed app custom URI scheme before opening browser
+    final schemeUri = _buildNativeStoreSchemeUri(resolvedPlat, cleanTargetUri, searchQuery);
+    if (schemeUri != null) {
+      try {
+        if (await canLaunchUrl(schemeUri)) {
+          final openedScheme = await launchUrl(
+            schemeUri,
+            mode: LaunchMode.externalNonBrowserApplication,
+          );
+          if (openedScheme) {
+            _fireCuelinksClickBeacon(affFallbackUri);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  // 3. Clean mobile browser fallback with Cuelinks tracking + short search keyword
   try {
-    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    final launched = await launchUrl(affFallbackUri, mode: LaunchMode.externalApplication);
     if (launched) return;
   } catch (_) {}
+
   if (!context.mounted) return;
   Navigator.of(context).push(
     MaterialPageRoute(
       builder: (_) => InAppCheckoutScreen(
         title: title,
-        url: cleanUrl,
+        url: affFallbackUri.toString(),
+        productTitle: searchQuery,
+        platform: resolvedPlat,
         pincode: pincode,
       ),
     ),
@@ -524,6 +763,7 @@ class _LiveWebStoreVerdict {
   final bool inStock;
   final num sellingPrice;
   final num mrp;
+  final String packSize;
   final String reason;
   final DateTime fetchedAt;
 
@@ -531,6 +771,7 @@ class _LiveWebStoreVerdict {
     required this.inStock,
     required this.sellingPrice,
     required this.mrp,
+    this.packSize = '',
     required this.reason,
     required this.fetchedAt,
   });
@@ -644,7 +885,8 @@ class LiveStoreWebVerifier {
       case 'bigbasket':
         return 'https://www.bigbasket.com/ps/?q=$qEnc';
       case 'zepto':
-        return 'https://www.zeptonow.com/search?query=$qEnc';
+        final compactZepto = _buildCompactStoreSearchKeyword(query, stripPack: true);
+        return 'https://www.zepto.com/search?query=${Uri.encodeQueryComponent(compactZepto)}';
       case 'flipkart minutes':
         return 'https://www.flipkart.com/search?q=$qEnc&marketplace=HYPERLOCAL';
       case 'instamart':
@@ -674,9 +916,9 @@ class LiveStoreWebVerifier {
           if (/(verify\\s+you\\s+are\\s+human|enter\\s+the\\s+characters|solve\\s+captcha|pardon\\s+our\\s+interruption|robot\\s+or\\s+human)/i.test(bodyLow)) {
             return JSON.stringify({ status: 'blocked' });
           }
-          var rawTitle = $titleLit;
+          var rawTitle = $titleLit.replace(/['’](?=[a-z0-9])/g, '');
           var rawPack = $packLit;
-          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
+          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
           var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
           var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
             return (w.length >= 2 || (w.length >= 1 && !/\\D/.test(w))) && !stop[w];
@@ -689,14 +931,14 @@ class LiveStoreWebVerifier {
           var modGuards = ['mini','plus','pro','max','ultra','fe','lite','everyday','special','double','garlic','herbs','gold','moti','calci','cow','buffalo','lactose','slim','trim','skimmed','elite','organic','spray','powder','whitener','bottle','pet'];
 
           var packRef = rawPack || rawTitle;
-          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/i);
+          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/i);
           var tFam = null, tVal = 0;
           if (pm) {
             tVal = parseFloat(pm[1]);
-            var u = pm[2].toLowerCase();
+            var u = pm[2].toLowerCase().replace(/s$/, '');
             if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
-            else if (u === 'g' || u === 'gm') { tFam = 'wt'; }
-            else if (u === 'l' || u === 'ltr') { tFam = 'vol'; tVal *= 1000; }
+            else if (u === 'g' || u === 'gm' || u === 'gram') { tFam = 'wt'; }
+            else if (u === 'l' || u === 'ltr' || u === 'litre' || u === 'liter') { tFam = 'vol'; tVal *= 1000; }
             else if (u === 'ml') { tFam = 'vol'; }
             else if (u === 'tb') { tFam = 'data'; tVal *= 1024; }
             else if (u === 'gb') { tFam = 'data'; }
@@ -704,21 +946,23 @@ class LiveStoreWebVerifier {
 
           function checkPack(txtLow) {
             if (!tFam || !tVal) return { ok: true, exact: false };
-            var re = /(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/gi;
+            var re = /(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/gi;
             var found = [], m;
             while ((m = re.exec(txtLow)) !== null) {
-              var v = parseFloat(m[1]), uu = m[2].toLowerCase(), ff = '';
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s$/, ''), ff = '';
               if (uu === 'kg') { ff = 'wt'; v *= 1000; }
-              else if (uu === 'g' || uu === 'gm') { ff = 'wt'; }
-              else if (uu === 'l' || uu === 'ltr') { ff = 'vol'; v *= 1000; }
+              else if (uu === 'g' || uu === 'gm' || uu === 'gram') { ff = 'wt'; }
+              else if (uu === 'l' || uu === 'ltr' || uu === 'litre' || uu === 'liter') { ff = 'vol'; v *= 1000; }
               else if (uu === 'ml') { ff = 'vol'; }
               else if (uu === 'tb') { ff = 'data'; v *= 1024; }
               else if (uu === 'gb') { ff = 'data'; }
               if (ff === tFam) found.push(v);
             }
-            if (!found.length) return { ok: false, exact: false };
-            var hit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
-            return { ok: hit, exact: hit };
+            if (!found.length) return { ok: false, exact: false, label: '' };
+            var exactHit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
+            var shrinkHit = exactHit || ((tFam === 'wt' || tFam === 'vol') && tVal >= 25 && found.some(function(v) { return v >= tVal * 0.82 && v <= tVal * 1.15; }));
+            var firstPack = (txtLow.match(/\\b(\\d+(?:\\.\\d+)?\\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb))\\b/i) || [])[1] || '';
+            return { ok: shrinkHit, exact: exactHit, label: firstPack };
           }
 
           var els = document.querySelectorAll('article, li, section, a, div');
@@ -748,7 +992,7 @@ class LiveStoreWebVerifier {
             if (addWordCnt > 2) continue;
             renderedCardSignals++;
 
-            var low = txt.toLowerCase();
+            var low = txt.toLowerCase().replace(/['’](?=[a-z0-9])/g, '');
             if (words[0].length >= 3 && low.indexOf(words[0]) === -1) continue;
 
             var lowNorm = low.replace(/[^a-z0-9]+/g, ' ');
@@ -811,7 +1055,7 @@ class LiveStoreWebVerifier {
 
             // Keep top-most DOM card when tied at highest exact relevance tier
             if (!best || sc > best.sc) {
-              best = { sc: sc, inStock: !isOos, selling: sell, mrp: mrp, reason: isOos ? 'Currently unavailable' : 'In Stock' };
+              best = { sc: sc, inStock: !isOos, selling: sell, mrp: mrp, pack: pk.label || '', reason: isOos ? 'Currently unavailable' : 'In Stock' };
             }
           }
 
@@ -821,6 +1065,7 @@ class LiveStoreWebVerifier {
               in_stock: best.inStock,
               selling: best.selling,
               mrp: best.mrp,
+              pack_size: best.pack,
               reason: best.reason
             });
           }
@@ -879,6 +1124,7 @@ class LiveStoreWebVerifier {
           source: 'live_webview',
           inStock: cached.inStock,
           deliveryTimeOverride: cached.inStock ? '' : cached.reason,
+          packSize: cached.packSize,
         ).map((e) => Map<String, dynamic>.from(e as Map)).toList();
         cacheApplied = true;
       } else if (!isLiveResultRow(row)) {
@@ -948,7 +1194,7 @@ class LiveStoreWebVerifier {
             final num sell = (sellRaw is num ? sellRaw : num.tryParse(sellRaw?.toString() ?? '')) ?? 0;
             final num mrp = (mrpRaw is num ? mrpRaw : num.tryParse(mrpRaw?.toString() ?? '')) ?? sell;
             final baseline = ((row['selling_price'] ?? 0) as num);
-            if (inStock && sell > 0 && baseline > 0 && (sell < baseline * 0.25 || sell > baseline * 4.0)) {
+            if (inStock && sell > 0 && baseline > 0 && (sell < baseline * 0.55 || sell > baseline * 1.45)) {
               break;
             }
             if (!inStock || sell > 0) {
@@ -956,6 +1202,7 @@ class LiveStoreWebVerifier {
                 inStock: inStock,
                 sellingPrice: sell,
                 mrp: mrp,
+                packSize: (raw['pack_size'] ?? '').toString().trim(),
                 reason: (raw['reason'] ?? (inStock ? 'In Stock' : 'Notify Me')).toString(),
                 fetchedAt: DateTime.now(),
               );
@@ -977,6 +1224,7 @@ class LiveStoreWebVerifier {
           source: 'live_webview',
           inStock: verdict.inStock,
           deliveryTimeOverride: verdict.inStock ? '' : verdict.reason,
+          packSize: verdict.packSize,
         ).map((e) => Map<String, dynamic>.from(e as Map)).toList();
         onUpdate(workingResults, isFinished: pIdx == pendingPlatforms.length - 1);
       }
@@ -1091,31 +1339,32 @@ Map<String, List<double>> _dartExtractPackUnits(String text) {
   final low = text.toLowerCase();
   void push(String u, double v) {
     if (v <= 0) return;
-    if (u == 'kg') {
+    final cleanU = u.toLowerCase().replaceFirst(RegExp(r's$'), '');
+    if (cleanU == 'kg') {
       out['wt']!.add(v * 1000.0);
-    } else if (u == 'g' || u == 'gm') {
+    } else if (cleanU == 'g' || cleanU == 'gm' || cleanU == 'gram') {
       out['wt']!.add(v);
-    } else if (u == 'l' || u == 'ltr') {
+    } else if (cleanU == 'l' || cleanU == 'ltr' || cleanU == 'litre' || cleanU == 'liter') {
       out['vol']!.add(v * 1000.0);
-    } else if (u == 'ml') {
+    } else if (cleanU == 'ml') {
       out['vol']!.add(v);
-    } else if (u == 'tb') {
+    } else if (cleanU == 'tb') {
       out['data']!.add(v * 1024.0);
-    } else if (u == 'gb') {
+    } else if (cleanU == 'gb') {
       out['data']!.add(v);
     } else {
       out['cnt']!.add(v);
     }
   }
 
-  for (final m in RegExp(r'\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b').allMatches(low)) {
+  for (final m in RegExp(r'\b(\d{1,2})\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?)\b').allMatches(low)) {
     final mult = int.tryParse(m.group(1) ?? '') ?? 1;
     final single = double.tryParse(m.group(2) ?? '') ?? 0;
     final u = m.group(3) ?? '';
     push(u, single);
     push(u, mult * single);
   }
-  for (final m in RegExp(r'\b(\d+(?:\.\d+)?)\s*(kg|g|gm|ml|l|ltr|gb|tb|pcs|pc|pack|packs|cans|can)\b').allMatches(low)) {
+  for (final m in RegExp(r'\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?)\b').allMatches(low)) {
     final v = double.tryParse(m.group(1) ?? '') ?? 0;
     final u = m.group(2) ?? '';
     push(u, v);
@@ -1150,9 +1399,14 @@ bool _dartPackMatchesQuery(String candidate, String query) {
     if (qvList.isEmpty) continue;
     final cvList = cUnits[fam]!;
     if (cvList.isEmpty) return false;
-    final matched = (fam == 'data' && qvList.length >= 2)
-        ? qvList.every((qv) => cvList.any((cv) => (cv - qv).abs() <= 0.5))
-        : qvList.any((qv) => cvList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    final bool matched;
+    if (fam == 'data' && qvList.length >= 2) {
+      matched = qvList.every((qv) => cvList.any((cv) => (cv - qv).abs() <= 0.5));
+    } else if ((fam == 'wt' || fam == 'vol') && qMulti == 1 && cMulti == 1 && qvList.reduce(min) >= 25.0) {
+      matched = qvList.any((qv) => cvList.any((cv) => cv >= qv * 0.82 && cv <= qv * 1.15));
+    } else {
+      matched = qvList.any((qv) => cvList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)));
+    }
     if (!matched) return false;
   }
   return true;
@@ -1218,12 +1472,18 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       'mini', 'plus', 'pro', 'max', 'ultra', 'fe', 'lite', 'everyday', 'special', 'double',
       'garlic', 'herbs', 'gold', 'moti', 'calci', 'cow', 'buffalo', 'lactose', 'pouch', 'elite',
     };
-    final qRefNorm = '$cleanQ $fallbackPackSize'.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
+    final qRefNorm = '$cleanQ $fallbackPackSize'
+        .toLowerCase()
+        .replaceAll(RegExp(r"['’](?=[a-z0-9])"), '')
+        .replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
     final qRefTokens = qRefNorm.split(' ').toSet();
-    final qStripped = cleanQ.toLowerCase().replaceAll(
-      RegExp(r'\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\b'),
-      ' ',
-    );
+    final qStripped = cleanQ
+        .toLowerCase()
+        .replaceAll(RegExp(r"['’](?=[a-z0-9])"), '')
+        .replaceAll(
+          RegExp(r'\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs?|packs?|cans?)\b'),
+          ' ',
+        );
     final qWords = qStripped
         .replaceAll(RegExp(r'[^a-z0-9\s]+'), ' ')
         .split(RegExp(r'\s+'))
@@ -1236,12 +1496,14 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     num bestInStockMrp = 0;
     String bestInStockUrl = '';
     String bestInStockTitle = '';
+    String bestInStockPack = '';
 
     double bestOosScore = -1;
     num bestOosSell = 0;
     num bestOosMrp = 0;
     String bestOosUrl = '';
     String bestOosTitle = '';
+    String bestOosPack = '';
 
     for (final snip in snippets.take(35)) {
       if (snip is! Map) continue;
@@ -1261,7 +1523,10 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       final fullTitle = (variant.isNotEmpty && !name.toLowerCase().contains(variant.toLowerCase())) ? '$name $variant' : name;
       if (!_dartPackMatchesQuery(fullTitle, packRef)) continue;
 
-      final tNorm = fullTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
+      final tNorm = fullTitle
+          .toLowerCase()
+          .replaceAll(RegExp(r"['’](?=[a-z0-9])"), '')
+          .replaceAll(RegExp(r'[^a-z0-9]+'), ' ');
       final tTokens = tNorm.split(' ').toSet();
       if (guardMods.any((m) => tTokens.contains(m) && !qRefTokens.contains(m))) continue;
       if (qRefTokens.contains('tetra') && tTokens.contains('pouch')) continue;
@@ -1286,12 +1551,28 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       var mrp = parseNum(cartItem['mrp'] ?? (d['mrp'] is Map ? d['mrp']['text'] : null));
       if (mrp < sell) mrp = sell;
 
-      final sc = (matchedCnt / qWords.length) * 100.0 + (tNorm.contains(qWords.join(' ')) ? 15.0 : 0.0);
+      var sc = (matchedCnt / qWords.length) * 100.0 + (tNorm.contains(qWords.join(' ')) ? 15.0 : 0.0);
+      final refPackUnits = _dartExtractPackUnits(packRef);
+      final candPackUnits = _dartExtractPackUnits(fullTitle);
+      for (final fam in const ['wt', 'vol']) {
+        final qList = refPackUnits[fam]!;
+        final cList = candPackUnits[fam]!;
+        if (qList.isNotEmpty && cList.isNotEmpty && qList.any((qv) => cList.any((cv) => (cv - qv).abs() <= max(1.0, qv * 0.06)))) {
+          sc += 35.0;
+          break;
+        }
+      }
       final prid = (cartItem['product_id'] ?? d['product_id'] ?? '').toString().trim();
       final slug = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
       final candidateUrl = prid.isNotEmpty && RegExp(r'^\d+$').hasMatch(prid)
           ? 'https://blinkit.com/prn/${slug.isEmpty ? 'item' : slug}/prid/$prid'
           : '';
+      final obsPackLabel = variant.isNotEmpty
+          ? variant
+          : (RegExp(r'\b\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|pcs?|packs?)\b', caseSensitive: false)
+                  .firstMatch(fullTitle)
+                  ?.group(0) ??
+              '');
 
       if (!isSoldOut) {
         if (sc > bestInStockScore || (sc == bestInStockScore && bestInStockSell > 0 && sell < bestInStockSell)) {
@@ -1300,6 +1581,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
           bestInStockMrp = mrp;
           bestInStockTitle = fullTitle;
           bestInStockUrl = candidateUrl;
+          bestInStockPack = obsPackLabel;
         }
       } else if (sc > bestOosScore) {
         bestOosScore = sc;
@@ -1307,6 +1589,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
         bestOosMrp = mrp;
         bestOosTitle = fullTitle;
         bestOosUrl = candidateUrl;
+        bestOosPack = obsPackLabel;
       }
     }
 
@@ -1317,6 +1600,7 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     final chosenMrp = useInStock ? bestInStockMrp : bestOosMrp;
     final chosenTitle = useInStock ? bestInStockTitle : bestOosTitle;
     final chosenUrl = useInStock ? bestInStockUrl : bestOosUrl;
+    final chosenPack = (useInStock ? bestInStockPack : bestOosPack).trim();
     if (useInStock && chosenSell <= 0) return null;
 
     final prevSell = ((existingBlinkit['selling_price'] ?? 0) as num).round();
@@ -1324,14 +1608,19 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     final wasLive = isLiveResultRow(existingBlinkit);
     final prevSrc = (existingBlinkit['source'] ?? '').toString();
     final prevUrl = (existingBlinkit['direct_product_url'] ?? existingBlinkit['affiliate_url'] ?? '').toString();
+    final prevPack = (existingBlinkit['pack_size'] ?? '').toString().trim();
     if (wasLive &&
         prevSrc == 'live_blinkit' &&
         prevInStock == useInStock &&
         prevSell == chosenSell.round() &&
+        (chosenPack.isEmpty || prevPack.toLowerCase() == chosenPack.toLowerCase()) &&
         (chosenUrl.isEmpty || prevUrl == chosenUrl)) {
       return null;
     }
 
+    final effectivePack = chosenPack.isNotEmpty
+        ? chosenPack
+        : (fallbackPackSize.isNotEmpty ? fallbackPackSize : (existingBlinkit['pack_size'] ?? '1 Pack').toString());
     final updated = applyObservedRateToResultList(
       results,
       platform: 'Blinkit',
@@ -1343,15 +1632,17 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       inStock: useInStock,
       availabilityStatus: useInStock ? 'IN_STOCK' : 'NOTIFY_ME',
       deliveryTimeOverride: useInStock ? '' : 'Out of Stock',
+      productName: chosenTitle,
+      packSize: effectivePack,
     );
-    if (useInStock && (!wasLive || prevSrc != 'live_blinkit' || prevSell != chosenSell.round())) {
+    if (useInStock && (!wasLive || prevSrc != 'live_blinkit' || prevSell != chosenSell.round() || prevPack.toLowerCase() != effectivePack.toLowerCase())) {
       unawaited(
         reportObservedLivePrice(
           pincode: pincode,
           platform: 'Blinkit',
           query: cleanQ,
           productName: chosenTitle.isNotEmpty ? chosenTitle : (existingBlinkit['product_name'] ?? cleanQ).toString(),
-          packSize: fallbackPackSize.isNotEmpty ? fallbackPackSize : (existingBlinkit['pack_size'] ?? '1 Pack').toString(),
+          packSize: effectivePack,
           sellingPrice: chosenSell,
           mrp: chosenMrp,
           directUrl: chosenUrl,
@@ -2484,6 +2775,36 @@ Widget buildJhatpatStoreBadge(
     fg = Colors.white;
     glyph = 'm';
     fontScale = 0.48;
+  } else if (lower == 'jiomart') {
+    bg = const Color(0xFF0078AD);
+    fg = Colors.white;
+    glyph = 'JM';
+    fontScale = 0.36;
+  } else if (lower == 'dmart' || lower == 'dmart ready') {
+    bg = const Color(0xFF15803D);
+    fg = const Color(0xFFFDE047);
+    glyph = 'DM';
+    fontScale = 0.36;
+  } else if (lower == 'tata 1mg' || lower == '1mg') {
+    bg = const Color(0xFFFF6F61);
+    fg = Colors.white;
+    glyph = '1mg';
+    fontScale = 0.3;
+  } else if (lower == 'nykaa') {
+    bg = const Color(0xFFFC2779);
+    fg = Colors.white;
+    glyph = 'NY';
+    fontScale = 0.36;
+  } else if (lower == 'croma') {
+    bg = const Color(0xFF0D9488);
+    fg = Colors.white;
+    glyph = 'CR';
+    fontScale = 0.36;
+  } else if (lower == 'reliance digital') {
+    bg = const Color(0xFFDC2626);
+    fg = Colors.white;
+    glyph = 'RD';
+    fontScale = 0.36;
   } else if (lower == 'zomato') {
     bg = const Color(0xFFE23744);
     fg = Colors.white;
@@ -4051,6 +4372,7 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                   ? (((stMrp - stPrice) / stMrp) * 100).round()
                   : 0;
               final stEta = (st['delivery_time'] ?? '10–15 mins').toString();
+              final stPack = (st['pack_size'] ?? '').toString().trim();
               final diff = (stInStock && cheapestInStock) ? (stPrice - sellingPrice.round()) : 0;
               final isLowest = idx == 0 && stInStock && stPrice > 0;
               final stLive = isLiveResultRow(st);
@@ -4091,7 +4413,11 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
                             children: [
                               Flexible(
                                 child: Text(
-                                  stInStock ? 'Get it in $stEta' : 'Currently unavailable',
+                                  stInStock
+                                      ? (stPack.isNotEmpty && stLive
+                                          ? 'Get it in $stEta · $stPack'
+                                          : 'Get it in $stEta')
+                                      : 'Currently unavailable',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -5815,6 +6141,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         url: directUrl,
         title: '$platform · $prodTitle',
         pincode: _pincode,
+        platform: platform,
+        searchQuery: prodTitle,
       ),
     );
   }
@@ -8246,9 +8574,9 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
     final js = '''
       (function() {
         try {
-          var rawTitle = $titleLit;
+          var rawTitle = $titleLit.replace(/['’](?=[a-z0-9])/g, '');
           var rawPack = $packLit;
-          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kg|g|gm|ml|l|ltr|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
+          var stripped = rawTitle.replace(/\\b\\d+(?:\\.\\d+)?\\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs?|packs?|cans?)\\b/gi, ' ');
           var stop = {the:1,and:1,for:1,'with':1,of:1,'in':1,pack:1,packs:1,pcs:1,pc:1,unit:1};
           var words = stripped.replace(/[^a-z0-9\\s]+/g, ' ').trim().split(/\\s+/).filter(function(w) {
             return (w.length >= 2 || (w.length >= 1 && !/\\D/.test(w))) && !stop[w];
@@ -8261,14 +8589,14 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           var modGuards = ['mini','plus','pro','max','ultra','fe','lite','everyday','special','double','garlic','herbs','gold','moti','calci','cow','buffalo','lactose','elite'];
 
           var packRef = rawPack || rawTitle;
-          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/i);
+          var pm = packRef.match(/(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/i);
           var tFam = null, tVal = 0;
           if (pm) {
             tVal = parseFloat(pm[1]);
-            var u = pm[2].toLowerCase();
+            var u = pm[2].toLowerCase().replace(/s$/, '');
             if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
-            else if (u === 'g' || u === 'gm') { tFam = 'wt'; }
-            else if (u === 'l' || u === 'ltr') { tFam = 'vol'; tVal *= 1000; }
+            else if (u === 'g' || u === 'gm' || u === 'gram') { tFam = 'wt'; }
+            else if (u === 'l' || u === 'ltr' || u === 'litre' || u === 'liter') { tFam = 'vol'; tVal *= 1000; }
             else if (u === 'ml') { tFam = 'vol'; }
             else if (u === 'tb') { tFam = 'data'; tVal *= 1024; }
             else if (u === 'gb') { tFam = 'data'; }
@@ -8276,21 +8604,23 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
 
           function checkPack(txtLow) {
             if (!tFam || !tVal) return { ok: true, exact: false };
-            var re = /(\\d+(?:\\.\\d+)?)\\s*(kg|g|gm|ml|l|ltr|gb|tb)\\b/gi;
+            var re = /(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/gi;
             var found = [], m;
             while ((m = re.exec(txtLow)) !== null) {
-              var v = parseFloat(m[1]), uu = m[2].toLowerCase(), ff = '';
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s$/, ''), ff = '';
               if (uu === 'kg') { ff = 'wt'; v *= 1000; }
-              else if (uu === 'g' || uu === 'gm') { ff = 'wt'; }
-              else if (uu === 'l' || uu === 'ltr') { ff = 'vol'; v *= 1000; }
+              else if (uu === 'g' || uu === 'gm' || uu === 'gram') { ff = 'wt'; }
+              else if (uu === 'l' || uu === 'ltr' || uu === 'litre' || uu === 'liter') { ff = 'vol'; v *= 1000; }
               else if (uu === 'ml') { ff = 'vol'; }
               else if (uu === 'tb') { ff = 'data'; v *= 1024; }
               else if (uu === 'gb') { ff = 'data'; }
               if (ff === tFam) found.push(v);
             }
-            if (!found.length) return { ok: false, exact: false };
-            var hit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
-            return { ok: hit, exact: hit };
+            if (!found.length) return { ok: false, exact: false, label: '' };
+            var exactHit = found.some(function(v) { return Math.abs(v - tVal) <= Math.max(1, tVal * 0.06); });
+            var shrinkHit = exactHit || ((tFam === 'wt' || tFam === 'vol') && tVal >= 25 && found.some(function(v) { return v >= tVal * 0.82 && v <= tVal * 1.15; }));
+            var firstPack = (txtLow.match(/\\b(\\d+(?:\\.\\d+)?\\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb))\\b/i) || [])[1] || '';
+            return { ok: shrinkHit, exact: exactHit, label: firstPack };
           }
 
           var els = document.querySelectorAll('article, li, section, a, div');
@@ -8303,7 +8633,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
             var txt = (el.innerText || '').trim();
             if (txt.length < 8 || txt.length > 550) continue;
             if (txt.indexOf('₹') === -1 && !/rs\\.?\\s*\\d/i.test(txt)) continue;
-            var low = txt.toLowerCase();
+            var low = txt.toLowerCase().replace(/['’](?=[a-z0-9])/g, '');
             if (words[0].length >= 3 && low.indexOf(words[0]) === -1) continue;
 
             var addCount = (txt.match(/\\badd(\\s+to\\s+cart)?\\b/gi) || []).length;
@@ -8386,7 +8716,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
       if (sell == null || sell < 1 || sell > 500000) return;
 
       final baseline = num.tryParse((widget.matchedPrice ?? '').replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0;
-      if (baseline > 0 && (sell < baseline * 0.25 || sell > baseline * 4.0)) return;
+      if (baseline > 0 && (sell < baseline * 0.55 || sell > baseline * 1.45)) return;
 
       final obsUrl = (raw['url'] ?? widget.url).toString();
       final sellRound = sell.round();
@@ -8832,7 +9162,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       'headline': '🔥 Trending Now for Evening Snacks',
       'defaultQuery': 'Maggi 2-Minute Masala Noodles Pack of 4',
       'chips': [
-        {'label': 'Snacks', 'query': 'Lays Magic Masala Potato Chips 90g', 'cat': 'grocery'},
+        {'label': 'Snacks', 'query': 'Lays Magic Masala', 'cat': 'grocery'},
         {'label': 'Biscuits', 'query': 'Britannia Good Day Butter Biscuits 200g', 'cat': 'grocery'},
         {'label': 'Maggi', 'query': 'Maggi 2-Minute Masala Noodles Pack of 4', 'cat': 'grocery'},
         {'label': 'Namkeen', 'query': 'Haldiram Aloo Bhujia Namkeen 400g', 'cat': 'grocery'},
@@ -9545,6 +9875,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
         url: directUrl,
         title: '$platform · $prodTitle',
         pincode: activePin,
+        platform: platform,
+        searchQuery: prodTitle,
       ),
     );
   }
@@ -10272,10 +10604,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                     );
                                   }
                                   if (affUrl.startsWith('http')) {
-                                    final uri = Uri.tryParse(affUrl);
-                                    if (uri != null) {
-                                      launchUrl(uri, mode: LaunchMode.externalApplication);
-                                    }
+                                    unawaited(
+                                      launchStoreUrlDirectly(
+                                        context,
+                                        url: affUrl,
+                                        title: store,
+                                        pincode: activePin,
+                                        platform: store,
+                                      ),
+                                    );
                                   }
                                 },
                                 style: FilledButton.styleFrom(
