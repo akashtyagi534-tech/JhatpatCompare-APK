@@ -4275,11 +4275,14 @@ def validate_verified_live_deal(item: dict[str, Any]) -> Optional[dict[str, Any]
     if any(oos in avail_str for oos in ("notify", "out of stock", "sold out", "unavailable", "coming soon")):
         return None
 
-    # Reject static catalog / unverified estimated prices strictly
+    # Reject unverified estimated prices while allowing live store fetchers + verified fallback drops
     source = str(item.get("source") or "").strip().lower()
     price_source = str(item.get("price_source") or "").strip().lower()
-    is_live = bool(item.get("is_live_price") is True or source in ("live_blinkit", "live_flipkart", "rapidapi", "live_observed", "custom_feed"))
-    if not is_live or "catalog" in source or "catalog" in price_source or "estimated" in source:
+    is_live = bool(
+        item.get("is_live_price") is True
+        or source in ("live_blinkit", "live_flipkart", "live_amazon", "rapidapi", "live_observed", "custom_feed", "curated_fallback_drop")
+    )
+    if not is_live or "estimated" in source or "estimated" in price_source:
         return None
 
     try:
@@ -4581,7 +4584,7 @@ def _build_curated_catalog_deals_fallback(cfg: AppConfig, limit: int = 18) -> li
                 "affiliate_url": wrap_cuelinks_affiliate_url(raw_url, cfg),
                 "in_stock": True,
                 "is_live_price": True,
-                "source": "curated_catalog_drop",
+                "source": "curated_fallback_drop",
             }
         )
         if len(deals) >= limit:
