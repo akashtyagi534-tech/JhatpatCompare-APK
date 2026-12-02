@@ -935,7 +935,7 @@ class LiveStoreWebVerifier {
           var tFam = null, tVal = 0;
           if (pm) {
             tVal = parseFloat(pm[1]);
-            var u = pm[2].toLowerCase().replace(/s$/, '');
+            var u = pm[2].toLowerCase().replace(/s\$/, '');
             if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
             else if (u === 'g' || u === 'gm' || u === 'gram') { tFam = 'wt'; }
             else if (u === 'l' || u === 'ltr' || u === 'litre' || u === 'liter') { tFam = 'vol'; tVal *= 1000; }
@@ -949,7 +949,7 @@ class LiveStoreWebVerifier {
             var re = /(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/gi;
             var found = [], m;
             while ((m = re.exec(txtLow)) !== null) {
-              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s$/, ''), ff = '';
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s\$/, ''), ff = '';
               if (uu === 'kg') { ff = 'wt'; v *= 1000; }
               else if (uu === 'g' || uu === 'gm' || uu === 'gram') { ff = 'wt'; }
               else if (uu === 'l' || uu === 'ltr' || uu === 'litre' || uu === 'liter') { ff = 'vol'; v *= 1000; }
@@ -8593,7 +8593,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
           var tFam = null, tVal = 0;
           if (pm) {
             tVal = parseFloat(pm[1]);
-            var u = pm[2].toLowerCase().replace(/s$/, '');
+            var u = pm[2].toLowerCase().replace(/s\$/, '');
             if (u === 'kg') { tFam = 'wt'; tVal *= 1000; }
             else if (u === 'g' || u === 'gm' || u === 'gram') { tFam = 'wt'; }
             else if (u === 'l' || u === 'ltr' || u === 'litre' || u === 'liter') { tFam = 'vol'; tVal *= 1000; }
@@ -8607,7 +8607,7 @@ class _InAppCheckoutScreenState extends State<InAppCheckoutScreen> {
             var re = /(\\d+(?:\\.\\d+)?)\\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb)\\b/gi;
             var found = [], m;
             while ((m = re.exec(txtLow)) !== null) {
-              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s$/, ''), ff = '';
+              var v = parseFloat(m[1]), uu = m[2].toLowerCase().replace(/s\$/, ''), ff = '';
               if (uu === 'kg') { ff = 'wt'; v *= 1000; }
               else if (uu === 'g' || uu === 'gm' || uu === 'gram') { ff = 'wt'; }
               else if (uu === 'l' || uu === 'ltr' || uu === 'litre' || uu === 'liter') { ff = 'vol'; v *= 1000; }
