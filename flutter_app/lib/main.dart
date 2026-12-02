@@ -1388,6 +1388,18 @@ bool isVersionOlder(String current, String latest) {
 Future<void> jhatpatFirebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
+    // Render local banner with monochrome small icon + full-color largeIcon for data-only background pushes
+    if (message.notification == null) {
+      final title = (message.data['title'] ?? '').toString().trim();
+      final body = (message.data['body'] ?? message.data['message'] ?? '').toString().trim();
+      if (title.isNotEmpty) {
+        await JhatpatNotificationService.instance.showLocalAlert(
+          title: title,
+          body: body.isNotEmpty ? body : 'Fresh verified deal available on JhatpatCompare!',
+          payload: jsonEncode(message.data),
+        );
+      }
+    }
   } catch (_) {
     // Gracefully ignored if Admin build omits google-services.json
   }
@@ -14272,6 +14284,7 @@ class JhatpatNotificationService {
 
   final FlutterLocalNotificationsPlugin _local = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
+  bool _localInitialized = false;
   VoidCallback? _onUpdateNotificationTap;
   void Function(String searchQuery, String dealUrl)? _onDealNotificationTap;
   String? fcmToken;
@@ -14312,20 +14325,11 @@ class JhatpatNotificationService {
     }
   }
 
-  Future<void> init({
-    required String baseUrl,
-    required String deviceId,
-    String pincode = '482001',
-    VoidCallback? onUpdateNotificationTap,
-    void Function(String searchQuery, String dealUrl)? onDealNotificationTap,
-  }) async {
-    _onUpdateNotificationTap = onUpdateNotificationTap;
-    _onDealNotificationTap = onDealNotificationTap;
-    if (_initialized) return;
-    _initialized = true;
-
+  Future<void> _ensureLocalInitialized({bool requestPermission = false}) async {
+    if (_localInitialized) return;
+    _localInitialized = true;
     try {
-      const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const androidSettings = AndroidInitializationSettings('@drawable/ic_notification');
       const initSettings = InitializationSettings(android: androidSettings);
       await _local.initialize(
         initSettings,
@@ -14345,7 +14349,9 @@ class JhatpatNotificationService {
       );
       final androidPlugin =
           _local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      await androidPlugin?.requestNotificationsPermission();
+      if (requestPermission) {
+        await androidPlugin?.requestNotificationsPermission();
+      }
       await androidPlugin?.createNotificationChannel(
         const AndroidNotificationChannel(
           'jhatpat_deals_channel',
@@ -14355,7 +14361,24 @@ class JhatpatNotificationService {
           playSound: true,
         ),
       );
-    } catch (_) {}
+    } catch (_) {
+      _localInitialized = false;
+    }
+  }
+
+  Future<void> init({
+    required String baseUrl,
+    required String deviceId,
+    String pincode = '482001',
+    VoidCallback? onUpdateNotificationTap,
+    void Function(String searchQuery, String dealUrl)? onDealNotificationTap,
+  }) async {
+    _onUpdateNotificationTap = onUpdateNotificationTap;
+    _onDealNotificationTap = onDealNotificationTap;
+    if (_initialized) return;
+    _initialized = true;
+
+    await _ensureLocalInitialized(requestPermission: true);
 
     // Safe Firebase init — never crashes when google-services.json is absent (Admin APK)
     try {
@@ -14481,12 +14504,16 @@ class JhatpatNotificationService {
     String? payload,
   }) async {
     try {
+      await _ensureLocalInitialized();
       const androidDetails = AndroidNotificationDetails(
         'jhatpat_deals_channel',
         'JhatpatCompare Deal Alerts',
         channelDescription: 'Live price drops, app updates, and daily deal broadcasts',
         importance: Importance.high,
         priority: Priority.high,
+        icon: '@drawable/ic_notification',
+        largeIcon: DrawableResourceAndroidBitmap('@mipmap/ic_launcher'),
+        color: kNavyPrimary,
       );
       const details = NotificationDetails(android: androidDetails);
       await _local.show(

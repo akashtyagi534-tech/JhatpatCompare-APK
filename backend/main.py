@@ -5104,6 +5104,31 @@ async def announce_app_update_if_new(
     return True
 
 
+_FCM_NOTIFICATION_ICON = "ic_notification"
+_FCM_NOTIFICATION_COLOR = "#0A1E3D"
+
+
+def _build_fcm_android_notification(
+    click_action: bool = True,
+    include_defaults: bool = False,
+    tag: str = "",
+) -> dict[str, Any]:
+    notif: dict[str, Any] = {
+        "channel_id": "jhatpat_deals_channel",
+        "icon": _FCM_NOTIFICATION_ICON,
+        "color": _FCM_NOTIFICATION_COLOR,
+        "sound": "default",
+    }
+    if include_defaults:
+        notif["default_sound"] = True
+        notif["default_vibrate_timings"] = True
+    if click_action:
+        notif["click_action"] = "FLUTTER_NOTIFICATION_CLICK"
+    if tag:
+        notif["tag"] = tag[:64]
+    return notif
+
+
 async def send_app_update_fcm_push(
     tokens: list[str],
     version: str,
@@ -5132,11 +5157,7 @@ async def send_app_update_fcm_push(
                         },
                         "android": {
                             "priority": "HIGH",
-                            "notification": {
-                                "channel_id": "jhatpat_deals_channel",
-                                "sound": "default",
-                                "click_action": "FLUTTER_NOTIFICATION_CLICK",
-                            },
+                            "notification": _build_fcm_android_notification(),
                         },
                     }
                 }
@@ -5158,6 +5179,8 @@ async def send_app_update_fcm_push(
             "notification": {
                 "title": title,
                 "body": body,
+                "icon": _FCM_NOTIFICATION_ICON,
+                "color": _FCM_NOTIFICATION_COLOR,
                 "sound": "default",
                 "android_channel_id": "jhatpat_deals_channel",
             },
@@ -9858,10 +9881,7 @@ async def api_broadcast_deal_notification(request: Request, _admin: str = Depend
                             },
                             "android": {
                                 "priority": "HIGH",
-                                "notification": {
-                                    "channel_id": "jhatpat_deals_channel",
-                                    "sound": "default",
-                                },
+                                "notification": _build_fcm_android_notification(click_action=False),
                             },
                         }
                     }
@@ -9879,7 +9899,14 @@ async def api_broadcast_deal_notification(request: Request, _admin: str = Depend
         fcm_key = os.getenv("FCM_SERVER_KEY", "").strip()
         if fcm_sent == 0 and fcm_key:
             fcm_payload: dict[str, Any] = {
-                "notification": {"title": title, "body": message},
+                "notification": {
+                    "title": title,
+                    "body": message,
+                    "icon": _FCM_NOTIFICATION_ICON,
+                    "color": _FCM_NOTIFICATION_COLOR,
+                    "sound": "default",
+                    "android_channel_id": "jhatpat_deals_channel",
+                },
                 "data": {
                     "deep_link_query": deep_link_query,
                     "deep_link_url": deep_link_url,
@@ -10218,15 +10245,7 @@ async def send_fcm_topic_verified_deal_push(
     access_token, project_id = await asyncio.to_thread(_get_fcm_v1_access_token_and_project, cfg)
     if access_token and project_id:
         v1_url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
-        android_notif: dict[str, Any] = {
-            "channel_id": "jhatpat_deals_channel",
-            "sound": "default",
-            "default_sound": True,
-            "default_vibrate_timings": True,
-            "click_action": "FLUTTER_NOTIFICATION_CLICK",
-        }
-        if tag:
-            android_notif["tag"] = tag[:64]
+        android_notif = _build_fcm_android_notification(include_defaults=True, tag=tag)
         v1_payload = {
             "message": {
                 "topic": "jhatpat_deals",
@@ -10267,6 +10286,8 @@ async def send_fcm_topic_verified_deal_push(
                         "notification": {
                             "title": title[:120],
                             "body": body[:350],
+                            "icon": _FCM_NOTIFICATION_ICON,
+                            "color": _FCM_NOTIFICATION_COLOR,
                             "sound": "default",
                             "android_channel_id": "jhatpat_deals_channel",
                         },
@@ -10311,13 +10332,7 @@ async def send_high_priority_fcm_price_drop_push(
                     },
                     "android": {
                         "priority": "HIGH",
-                        "notification": {
-                            "channel_id": "jhatpat_deals_channel",
-                            "sound": "default",
-                            "default_sound": True,
-                            "default_vibrate_timings": True,
-                            "click_action": "FLUTTER_NOTIFICATION_CLICK",
-                        },
+                        "notification": _build_fcm_android_notification(include_defaults=True),
                     },
                 }
             }
@@ -10344,6 +10359,8 @@ async def send_high_priority_fcm_price_drop_push(
             "notification": {
                 "title": title,
                 "body": body,
+                "icon": _FCM_NOTIFICATION_ICON,
+                "color": _FCM_NOTIFICATION_COLOR,
                 "sound": "default",
                 "android_channel_id": "jhatpat_deals_channel",
             },
