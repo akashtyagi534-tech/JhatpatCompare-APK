@@ -154,7 +154,7 @@ Duration _effectiveRenderTimeout(Duration requested, int attempt) {
   if (_renderBackendAwake && attempt == 0) {
     return requested;
   }
-  final minColdStart = attempt == 0 ? 25 : 30;
+  final minColdStart = attempt == 0 ? 35 : 42;
   return requested.inSeconds < minColdStart
       ? Duration(seconds: minColdStart)
       : requested;
@@ -3026,28 +3026,26 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
           : [
               {'name': widget.alertTitle, 'qty': 1}
             ];
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/alerts/cart'),
-            headers: {
-              'Content-Type': 'application/json',
-              if (widget.authToken != null && widget.authToken!.isNotEmpty)
-                'Authorization': 'Bearer ${widget.authToken}',
-            },
-            body: jsonEncode({
-              'device_id': widget.deviceId,
-              'fcm_token': JhatpatNotificationService.instance.fcmToken ?? '',
-              'pincode': widget.pincode,
-              'alert_type': widget.alertType,
-              'alert_title': widget.alertTitle,
-              'items': cleanItems,
-              'current_price': widget.currentPrice,
-              'target_price': targetVal,
-              'cheapest_platform': widget.cheapestPlatform,
-              'affiliate_url': widget.affiliateUrl,
-            }),
-          )
-          .timeout(const Duration(seconds: 12));
+      final res = await liveApiPost(
+        '/api/alerts/cart',
+        headers: {
+          'Content-Type': 'application/json',
+          if (widget.authToken != null && widget.authToken!.isNotEmpty)
+            'Authorization': 'Bearer ${widget.authToken}',
+        },
+        body: jsonEncode({
+          'device_id': widget.deviceId,
+          'fcm_token': JhatpatNotificationService.instance.fcmToken ?? '',
+          'pincode': widget.pincode,
+          'alert_type': widget.alertType,
+          'alert_title': widget.alertTitle,
+          'items': cleanItems,
+          'current_price': widget.currentPrice,
+          'target_price': targetVal,
+          'cheapest_platform': widget.cheapestPlatform,
+          'affiliate_url': widget.affiliateUrl,
+        }),
+      );
 
       if (!mounted) return;
       if (res.statusCode == 200) {
@@ -3272,15 +3270,15 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
 
   Future<void> _deleteAlert(int id) async {
     try {
-      final res = await http
-          .delete(
-            Uri.parse('${widget.baseUrl}/api/alerts/cart/$id?device_id=${Uri.encodeComponent(widget.deviceId)}'),
-            headers: {
-              if (widget.authToken != null && widget.authToken!.isNotEmpty)
-                'Authorization': 'Bearer ${widget.authToken}',
-            },
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await liveApiDelete(
+        '/api/alerts/cart/$id',
+        baseUrl: widget.baseUrl,
+        query: {'device_id': widget.deviceId},
+        headers: {
+          if (widget.authToken != null && widget.authToken!.isNotEmpty)
+            'Authorization': 'Bearer ${widget.authToken}',
+        },
+      );
       if (res.statusCode == 200 && mounted) {
         setState(() => _alerts.removeWhere((a) => (a['id'] as num).toInt() == id));
         ScaffoldMessenger.of(context).showSnackBar(
@@ -4410,18 +4408,71 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
     super.dispose();
   }
 
+  String _cacheKey(String kind, String pin) => 'jhatpat_home_${kind}_$pin';
+
+  Future<void> _loadLocalCacheForPin(String pin) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final trendRaw = prefs.getString(_cacheKey('trending', pin));
+      if (trendRaw != null && trendRaw.isNotEmpty) {
+        final d = jsonDecode(trendRaw) as Map<String, dynamic>;
+        final items = (d['items'] as List<dynamic>? ?? []);
+        if (items.isNotEmpty && mounted) {
+          setState(() {
+            _activeSlot = (d['slot'] ?? _activeSlot).toString();
+            _trendingItems = items;
+            _loadingFeed = false;
+          });
+        }
+      }
+      final dealsRaw = prefs.getString(_cacheKey('deals', pin));
+      if (dealsRaw != null && dealsRaw.isNotEmpty) {
+        final d = jsonDecode(dealsRaw) as Map<String, dynamic>;
+        final drops = (d['drops'] as List<dynamic>? ?? []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        final offers = (d['offers'] as List<dynamic>? ?? []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        if ((drops.isNotEmpty || offers.isNotEmpty) && mounted) {
+          setState(() {
+            _verifiedLootDeals = drops;
+            _verifiedLiveOffers = offers;
+          });
+        }
+      }
+      final spotRaw = prefs.getString(_cacheKey('spotlight', pin));
+      if (spotRaw != null && spotRaw.isNotEmpty) {
+        final d = jsonDecode(spotRaw) as Map<String, dynamic>;
+        final rows = (d['results'] as List<dynamic>? ?? []);
+        if (rows.isNotEmpty && mounted) {
+          setState(() {
+            _spotlightResults = rows;
+            _spotlightImage = (d['image'] ?? '').toString();
+            _loadingSpotlight = false;
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveLocalCacheJson(String kind, String pin, Map<String, dynamic> payload) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_cacheKey(kind, pin), jsonEncode(payload));
+    } catch (_) {}
+  }
+
   Future<void> _loadDashboard() async {
+    await _loadLocalCacheForPin(widget.pincode);
     await Future.wait([_fetchTrending(), _fetchSpotlight(), _fetchVerifiedHomeDeals()]);
   }
 
   Future<void> _fetchVerifiedHomeDeals() async {
+    final pin = widget.pincode;
     try {
       final res = await liveApiGet(
         '/api/deals/live',
         query: {
-          'pincode': widget.pincode,
+          'pincode': pin,
           'limit': '24',
-          ...DeviceLocationState.queryParamsFor(widget.pincode),
+          ...DeviceLocationState.queryParamsFor(pin),
         },
         timeout: const Duration(seconds: 12),
       );
@@ -4442,24 +4493,32 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
           _verifiedLootDeals = drops;
           _verifiedLiveOffers = offers;
         });
+        unawaited(_saveLocalCacheJson('deals', pin, {'drops': drops, 'offers': offers}));
       }
     } catch (_) {}
   }
 
   Future<void> _fetchTrending() async {
-    setState(() => _loadingFeed = true);
+    final pin = widget.pincode;
+    if (_trendingItems.isEmpty && mounted) {
+      setState(() => _loadingFeed = true);
+    }
     try {
       final res = await liveApiGet(
         '/api/trending-feed',
-        query: {'pincode': widget.pincode, 'slot': _activeSlot},
-        timeout: const Duration(seconds: 10),
+        query: {'pincode': pin, 'slot': _activeSlot},
+        timeout: const Duration(seconds: 12),
       );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final items = (data['items'] as List<dynamic>? ?? []);
         setState(() {
           _activeSlot = (data['slot'] ?? _activeSlot).toString();
-          _trendingItems = (data['items'] as List<dynamic>? ?? []);
+          _trendingItems = items;
         });
+        if (items.isNotEmpty) {
+          unawaited(_saveLocalCacheJson('trending', pin, {'slot': _activeSlot, 'items': items}));
+        }
       }
     } catch (_) {
     } finally {
@@ -4468,29 +4527,36 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
   }
 
   Future<void> _fetchSpotlight() async {
-    if (_spotlightResults.isEmpty) setState(() => _loadingSpotlight = true);
+    final pin = widget.pincode;
+    if (_spotlightResults.isEmpty && mounted) {
+      setState(() => _loadingSpotlight = true);
+    }
     try {
       final res = await liveApiGet(
         '/api/compare',
         query: {
           'q': 'Amul Taaza Toned Milk 1L',
-          'pincode': widget.pincode,
+          'pincode': pin,
           'category': 'grocery',
-          ...DeviceLocationState.queryParamsFor(widget.pincode),
+          ...DeviceLocationState.queryParamsFor(pin),
           if (widget.preferredStore != 'Auto' && widget.preferredStore.isNotEmpty)
             'preferred_store': widget.preferredStore,
         },
-        timeout: const Duration(seconds: 10),
+        timeout: const Duration(seconds: 12),
       );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final rawList = (data['results'] as List<dynamic>? ?? []);
+        final imgUrl = (data['canonical_image_url'] ?? '').toString();
         final myGen = ++_spotlightGen;
         setState(() {
           _spotlightResults = rawList;
-          _spotlightImage = (data['canonical_image_url'] ?? '').toString();
+          _spotlightImage = imgUrl;
           _liveCheckingSpotlight = rawList.isNotEmpty && widget.isActiveTab;
         });
+        if (rawList.isNotEmpty) {
+          unawaited(_saveLocalCacheJson('spotlight', pin, {'results': rawList, 'image': imgUrl}));
+        }
         if (rawList.isNotEmpty && widget.isActiveTab) {
           final fallbackPack = (data['pack_size'] ?? (rawList.first as Map)['pack_size'] ?? '1L Tetra').toString();
           unawaited(
@@ -4499,7 +4565,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
               initialResults: rawList,
               query: 'Amul Taaza Toned Milk 1L',
               fallbackPackSize: fallbackPack,
-              pincode: widget.pincode,
+              pincode: pin,
               preferredStore: widget.preferredStore,
               onProgress: (updated, {required isCheckingLive}) {
                 if (!mounted || _spotlightGen != myGen) return;
@@ -5100,10 +5166,34 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                     ),
                   ],
                 ),
-                if (_loadingFeed)
+                if (_loadingFeed && _trendingItems.isEmpty)
                   const Padding(
                     padding: EdgeInsets.all(20),
                     child: Center(child: CircularProgressIndicator(color: kNavyPrimary)),
+                  )
+                else if (_trendingItems.isEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'Tap Refresh to load latest trending deals.',
+                            style: TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _loadDashboard,
+                          icon: const Icon(Icons.refresh, size: 17),
+                          label: const Text('Retry'),
+                        ),
+                      ],
+                    ),
                   )
                 else if (_trendingItems.isNotEmpty)
                   GridView.builder(
@@ -5623,17 +5713,16 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
       });
     }
     try {
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/share/extract'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'text': clean,
-              'pincode': _pincode,
-              'device_id': _deviceId,
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+      final res = await liveApiPost(
+        '/api/share/extract',
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'text': clean,
+          'pincode': _pincode,
+          'device_id': _deviceId,
+        }),
+        timeout: const Duration(seconds: 20),
+      );
       if (!mounted) return;
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
@@ -6119,17 +6208,15 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
 
   Future<void> _deleteAccountAndData() async {
     try {
-      await http
-          .post(
-            Uri.parse('$kBaseUrl/api/auth/delete-account'),
-            headers: {
-              'Content-Type': 'application/json',
-              if (_authToken != null && _authToken!.isNotEmpty)
-                'Authorization': 'Bearer $_authToken',
-            },
-            body: jsonEncode({'device_id': _deviceId}),
-          )
-          .timeout(const Duration(seconds: 12));
+      await liveApiPost(
+        '/api/auth/delete-account',
+        headers: {
+          'Content-Type': 'application/json',
+          if (_authToken != null && _authToken!.isNotEmpty)
+            'Authorization': 'Bearer $_authToken',
+        },
+        body: jsonEncode({'device_id': _deviceId}),
+      );
     } catch (_) {}
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('jhatpat_auth_token');
@@ -6547,20 +6634,18 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   Future<Map<String, dynamic>?> _refreshWallet([String? applyCode]) async {
     if (_deviceId.isEmpty) return null;
     try {
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/wallet/register'),
-            headers: {
-              if (_authToken != null && _authToken!.isNotEmpty)
-                'Authorization': 'Bearer $_authToken',
-            },
-            body: {
-              'device_id': _deviceId,
-              if (applyCode != null && applyCode.trim().isNotEmpty)
-                'apply_ref_code': applyCode.trim(),
-            },
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await liveApiPost(
+        '/api/wallet/register',
+        headers: {
+          if (_authToken != null && _authToken!.isNotEmpty)
+            'Authorization': 'Bearer $_authToken',
+        },
+        body: {
+          'device_id': _deviceId,
+          if (applyCode != null && applyCode.trim().isNotEmpty)
+            'apply_ref_code': applyCode.trim(),
+        },
+      );
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body) as Map<String, dynamic>;
         final serverSaved = ((decoded['total_money_saved'] ?? 0) as num).round();
@@ -9115,16 +9200,15 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
       if (file == null) return;
       setState(() => _scanningList = true);
       final bytes = await File(file.path).readAsBytes();
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/scan-list'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'image_base64': base64Encode(bytes),
-              'mime_type': 'image/jpeg',
-            }),
-          )
-          .timeout(const Duration(seconds: 25));
+      final res = await liveApiPost(
+        '/api/scan-list',
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'image_base64': base64Encode(bytes),
+          'mime_type': 'image/jpeg',
+        }),
+        timeout: const Duration(seconds: 25),
+      );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final detected = (data['items'] as List<dynamic>? ?? [])
@@ -12517,12 +12601,10 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
       _errorMsg = null;
     });
     try {
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl/api/admin/setup'),
-            body: {'password': pw},
-          )
-          .timeout(const Duration(seconds: 12));
+      final res = await liveApiPost(
+        '/api/admin/setup',
+        body: {'password': pw},
+      );
       if (res.statusCode == 200) {
         final header = _makeBasicHeader(_userCtrl.text.trim(), pw);
         if (mounted) {
@@ -12696,16 +12778,15 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     if (auth == null) return;
     setState(() => _busy = true);
     try {
-      final res = await http
-          .post(
-            Uri.parse('$kBaseUrl$path'),
-            headers: {
-              'Authorization': auth,
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 12));
+      final res = await liveApiPost(
+        path,
+        headers: {
+          'Authorization': auth,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(payload),
+        timeout: const Duration(seconds: 20),
+      );
       if (res.statusCode == 200) {
         await _loadOverview(auth);
         await widget.onConfigUpdated();
@@ -12945,7 +13026,10 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           onChanged: (v) => setState(() => _enableCustomFeed = v),
         ),
         const SizedBox(height: 8),
-        _buildField(_cuelinksPubCtrl, 'Cuelinks Publisher ID (Affiliate Links)'),
+        _buildField(
+          _cuelinksPubCtrl,
+          'Cuelinks Publisher ID (Status: ${secrets['cuelinks_pub_id'] ?? 'none'})',
+        ),
         _buildField(
           _rapidKeyCtrl,
           'Update RapidAPI Key (Status: ${secrets['rapidapi'] ?? 'none'})',
@@ -14201,18 +14285,17 @@ class JhatpatNotificationService {
     if (token.trim().isEmpty) return;
     fcmToken = token.trim();
     try {
-      await http
-          .post(
-            Uri.parse('$baseUrl/api/notifications/register-token'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'device_id': deviceId,
-              'fcm_token': fcmToken,
-              'pincode': pincode,
-              'platform': 'android',
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
+      await liveApiPost(
+        '/api/notifications/register-token',
+        baseUrl: baseUrl,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'device_id': deviceId,
+          'fcm_token': fcmToken,
+          'pincode': pincode,
+          'platform': 'android',
+        }),
+      );
     } catch (_) {}
   }
 
@@ -14345,9 +14428,7 @@ class JhatpatNotificationService {
 
   Future<void> _checkLatestBackendBroadcast(String baseUrl) async {
     try {
-      final res = await http
-          .get(Uri.parse('$baseUrl/api/notifications'))
-          .timeout(const Duration(seconds: 8));
+      final res = await liveApiGet('/api/notifications', baseUrl: baseUrl);
       if (res.statusCode != 200) return;
       final decoded = jsonDecode(res.body) as Map<String, dynamic>;
       final list = (decoded['notifications'] as List<dynamic>? ?? []);
@@ -14472,9 +14553,10 @@ class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
     });
 
     try {
-      final res = await http
-          .get(Uri.parse('${widget.baseUrl}/api/barcode/${Uri.encodeComponent(code)}'))
-          .timeout(const Duration(seconds: 10));
+      final res = await liveApiGet(
+        '/api/barcode/${Uri.encodeComponent(code)}',
+        baseUrl: widget.baseUrl,
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final found = data['found'] == true;
@@ -14646,13 +14728,9 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
     setState(() => _loading = true);
     try {
       final results = await Future.wait([
-        http
-            .get(Uri.parse('${widget.baseUrl}/api/notifications'))
-            .timeout(const Duration(seconds: 10))
+        liveApiGet('/api/notifications', baseUrl: widget.baseUrl)
             .catchError((_) => http.Response('{}', 500)),
-        http
-            .get(Uri.parse('${widget.baseUrl}/api/deals/live?limit=40'))
-            .timeout(const Duration(seconds: 12))
+        liveApiGet('/api/deals/live', baseUrl: widget.baseUrl, query: {'limit': '40'})
             .catchError((_) => http.Response('{}', 500)),
       ]);
       final res = results[0];
@@ -15305,16 +15383,16 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
       });
       final bytes = await File(file.path).readAsBytes();
       final b64 = base64Encode(bytes);
-      final res = await http
-          .post(
-            Uri.parse('${widget.baseUrl}/api/scan-list'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'image_base64': b64,
-              'mime_type': 'image/jpeg',
-            }),
-          )
-          .timeout(const Duration(seconds: 25));
+      final res = await liveApiPost(
+        '/api/scan-list',
+        baseUrl: widget.baseUrl,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'image_base64': b64,
+          'mime_type': 'image/jpeg',
+        }),
+        timeout: const Duration(seconds: 25),
+      );
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -15364,17 +15442,17 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('jhatpat_last_basket', jsonEncode(activeItems));
 
-      final res = await http
-          .post(
-            Uri.parse('${widget.baseUrl}/api/basket/compare'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'pincode': widget.pincode,
-              ...DeviceLocationState.queryParamsFor(widget.pincode),
-              'items': activeItems,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+      final res = await liveApiPost(
+        '/api/basket/compare',
+        baseUrl: widget.baseUrl,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'pincode': widget.pincode,
+          ...DeviceLocationState.queryParamsFor(widget.pincode),
+          'items': activeItems,
+        }),
+        timeout: const Duration(seconds: 22),
+      );
       if (res.statusCode == 200 && mounted) {
         setState(() {
           _comparison = jsonDecode(res.body) as Map<String, dynamic>;
@@ -15941,46 +16019,46 @@ class _CloudAuthScreenState extends State<CloudAuthScreen> {
     try {
       late http.Response res;
       if (_mode == 'signup') {
-        res = await http
-            .post(
-              Uri.parse('${widget.baseUrl}/api/auth/register'),
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'full_name': _nameCtrl.text.trim(),
-                'mobile_number': _mobileCtrl.text.trim(),
-                'password': _passCtrl.text,
-                'device_id': widget.deviceId,
-                'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
-              }),
-            )
-            .timeout(const Duration(seconds: 12));
+        res = await liveApiPost(
+          '/api/auth/register',
+          baseUrl: widget.baseUrl,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'full_name': _nameCtrl.text.trim(),
+            'mobile_number': _mobileCtrl.text.trim(),
+            'password': _passCtrl.text,
+            'device_id': widget.deviceId,
+            'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
+          }),
+          timeout: const Duration(seconds: 25),
+        );
       } else if (_mode == 'google') {
-        res = await http
-            .post(
-              Uri.parse('${widget.baseUrl}/api/auth/google'),
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'full_name': _nameCtrl.text.trim(),
-                'google_email': _emailCtrl.text.trim(),
-                'mobile_number': _mobileCtrl.text.trim(),
-                'password': _passCtrl.text,
-                'device_id': widget.deviceId,
-                'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
-              }),
-            )
-            .timeout(const Duration(seconds: 12));
+        res = await liveApiPost(
+          '/api/auth/google',
+          baseUrl: widget.baseUrl,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'full_name': _nameCtrl.text.trim(),
+            'google_email': _emailCtrl.text.trim(),
+            'mobile_number': _mobileCtrl.text.trim(),
+            'password': _passCtrl.text,
+            'device_id': widget.deviceId,
+            'preferred_store': widget.preferredStore == 'Auto' ? '' : widget.preferredStore,
+          }),
+          timeout: const Duration(seconds: 25),
+        );
       } else {
-        res = await http
-            .post(
-              Uri.parse('${widget.baseUrl}/api/auth/login'),
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'mobile_number': _mobileCtrl.text.trim(),
-                'password': _passCtrl.text,
-                'device_id': widget.deviceId,
-              }),
-            )
-            .timeout(const Duration(seconds: 12));
+        res = await liveApiPost(
+          '/api/auth/login',
+          baseUrl: widget.baseUrl,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'mobile_number': _mobileCtrl.text.trim(),
+            'password': _passCtrl.text,
+            'device_id': widget.deviceId,
+          }),
+          timeout: const Duration(seconds: 25),
+        );
       }
 
       final body = jsonDecode(res.body) as Map<String, dynamic>;
