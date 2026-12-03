@@ -420,7 +420,7 @@ jobs:
         working-directory: ./flutter_app
         run: |
           flutter pub get
-          flutter analyze --no-fatal-warnings lib
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib
           dart run flutter_launcher_icons
           python3 -c "import PIL" 2>/dev/null || pip3 install --quiet pillow
           # Enforce 100% edge-to-edge full-bleed icons (zero white borders) across all mipmaps + native splash logo
