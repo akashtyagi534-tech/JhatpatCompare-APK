@@ -5982,8 +5982,9 @@ async def compare_products(
                 fetch_blinkit_live_items(clean_q, clean_pin, clean_cat, cfg, pack_hint=pack_hint, lat=lat, lng=lng)
             )
         if (
-            clean_cat in ("electronics", "fashion")
+            clean_cat in ("all", "electronics", "fashion")
             or inferred_cat in ("electronics", "fashion")
+            or not matched_seed
             or (matched_seed and "Flipkart" in matched_seed.get("rates", {}))
         ) and not is_food_query(clean_q):
             concurrent_tasks.append(
