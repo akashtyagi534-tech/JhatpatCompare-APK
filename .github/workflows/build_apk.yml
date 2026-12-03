@@ -137,7 +137,7 @@ jobs:
                   txt = re.sub(r'(android\s*\{)', key_loader + '\n\\1', txt, count=1)
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
-              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', txt)
+              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
               txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
               if "isCoreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
@@ -219,8 +219,8 @@ jobs:
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
               txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
               txt = re.sub(r'targetSdkVersion\s+(?:flutter\.targetSdkVersion|\d+)', 'targetSdkVersion 35', txt)
-              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', txt)
-              txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 35', txt)
+              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
+              txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 36', txt)
               if "coreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
                       r'(compileOptions\s*\{)',
