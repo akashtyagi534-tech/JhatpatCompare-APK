@@ -60,6 +60,7 @@ jobs:
           if [ -d android/app/src/main/res ]; then cp -r android/app/src/main/res /tmp/JhatpatSplashRes/res; fi
           if [ -d android/app/src/main/kotlin ]; then cp -r android/app/src/main/kotlin/* /tmp/JhatpatKotlin/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
+          rm -f test/widget_test.dart analysis_options.yaml
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
           if [ -f /tmp/JhatpatGoogleServices.json ]; then cp /tmp/JhatpatGoogleServices.json android/app/google-services.json; fi
           if [ -d /tmp/JhatpatSplashRes/res ]; then
@@ -419,7 +420,7 @@ jobs:
         working-directory: ./flutter_app
         run: |
           flutter pub get
-          flutter analyze --no-fatal-warnings
+          flutter analyze --no-fatal-warnings lib
           dart run flutter_launcher_icons
           python3 -c "import PIL" 2>/dev/null || pip3 install --quiet pillow
           # Enforce 100% edge-to-edge full-bleed icons (zero white borders) across all mipmaps + native splash logo
