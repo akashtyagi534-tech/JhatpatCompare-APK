@@ -55,18 +55,17 @@ jobs:
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
           if [ -f android/app/google-services.json ]; then cp android/app/google-services.json /tmp/JhatpatGoogleServices.json; fi
+          rm -rf /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
           mkdir -p /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
-          if [ -d android/app/src/main/res/drawable ]; then cp -r android/app/src/main/res/drawable /tmp/JhatpatSplashRes/; fi
-          if [ -d android/app/src/main/res/drawable-v21 ]; then cp -r android/app/src/main/res/drawable-v21 /tmp/JhatpatSplashRes/; fi
-          if [ -d android/app/src/main/res/xml ]; then cp -r android/app/src/main/res/xml /tmp/JhatpatSplashRes/; fi
+          if [ -d android/app/src/main/res ]; then cp -r android/app/src/main/res /tmp/JhatpatSplashRes/res; fi
           if [ -d android/app/src/main/kotlin ]; then cp -r android/app/src/main/kotlin/* /tmp/JhatpatKotlin/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
           if [ -f /tmp/JhatpatGoogleServices.json ]; then cp /tmp/JhatpatGoogleServices.json android/app/google-services.json; fi
-          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21 android/app/src/main/res/xml
-          if [ -d /tmp/JhatpatSplashRes/drawable ]; then cp -rf /tmp/JhatpatSplashRes/drawable/* android/app/src/main/res/drawable/; fi
-          if [ -d /tmp/JhatpatSplashRes/drawable-v21 ]; then cp -rf /tmp/JhatpatSplashRes/drawable-v21/* android/app/src/main/res/drawable-v21/; fi
-          if [ -d /tmp/JhatpatSplashRes/xml ]; then cp -rf /tmp/JhatpatSplashRes/xml/* android/app/src/main/res/xml/; fi
+          if [ -d /tmp/JhatpatSplashRes/res ]; then
+            mkdir -p android/app/src/main/res
+            cp -rf /tmp/JhatpatSplashRes/res/* android/app/src/main/res/
+          fi
           if [ -d /tmp/JhatpatKotlin ]; then
             rm -rf android/app/src/main/java/com/jhatpatcompare/jhatpat_compare/MainActivity.java 2>/dev/null || true
             mkdir -p android/app/src/main/kotlin
@@ -138,7 +137,8 @@ jobs:
                   txt = re.sub(r'(android\s*\{)', key_loader + '\n\\1', txt, count=1)
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
-              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
+              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', txt)
+              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
               if "isCoreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
                       r'(compileOptions\s*\{)',
@@ -147,11 +147,11 @@ jobs:
                       count=1,
                   )
 
-              # Enforce 64-bit arm64-v8a only
-              if "abiFilters" not in txt:
+              # Exclude desktop x86/x86_64 native libs while allowing both 32-bit armeabi-v7a & 64-bit arm64-v8a
+              if "jniLibs" not in txt:
                   txt = re.sub(
-                      r'(defaultConfig\s*\{)',
-                      '\\1\n        ndk {\n            abiFilters += listOf("arm64-v8a")\n        }',
+                      r'(android\s*\{)',
+                      '\\1\n    packaging {\n        jniLibs {\n            excludes += listOf("**/x86/**", "**/x86_64/**")\n        }\n    }',
                       txt,
                       count=1,
                   )
@@ -170,6 +170,7 @@ jobs:
                       storePassword = keystoreProperties.getProperty("storePassword") ?: ""
                       enableV1Signing = true
                       enableV2Signing = true
+                      enableV3Signing = true
                   }
               }
           """
@@ -216,8 +217,10 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
-              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
-              txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 36', txt)
+              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
+              txt = re.sub(r'targetSdkVersion\s+(?:flutter\.targetSdkVersion|\d+)', 'targetSdkVersion 35', txt)
+              txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', txt)
+              txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 35', txt)
               if "coreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
                       r'(compileOptions\s*\{)',
@@ -226,10 +229,10 @@ jobs:
                       count=1,
                   )
 
-              if "abiFilters" not in txt:
+              if "jniLibs" not in txt:
                   txt = re.sub(
-                      r'(defaultConfig\s*\{)',
-                      '\\1\n        ndk {\n            abiFilters "arm64-v8a"\n        }',
+                      r'(android\s*\{)',
+                      '\\1\n    packagingOptions {\n        jniLibs {\n            excludes += ["**/x86/**", "**/x86_64/**"]\n        }\n    }',
                       txt,
                       count=1,
                   )
@@ -455,7 +458,7 @@ jobs:
                       subprocess.run(["convert", logo, "-resize", f"{sz}x{sz}!", out_path], check=False)
           PY
 
-      - name: Build Pure 64-bit (arm64-v8a) Client App & Admin Panel App Release APKs
+      - name: Build & Verify Universal + arm64 Release APKs & App Bundle
         working-directory: ./flutter_app
         env:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
@@ -463,7 +466,67 @@ jobs:
           INPUT_NOTES: ${{ github.event.inputs.release_notes }}
           VAR_URL: ${{ vars.RENDER_API_URL }}
           SECRET_URL: ${{ secrets.RENDER_API_URL }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          command -v 7z >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full)
+          BUILD_TOOLS="$(ls -1d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools"/* | sort -V | tail -n1)"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
+          ALIAS_NAME="${KEY_ALIAS:-jhatpat}"
+          ALIAS_PASS="${KEY_PASSWORD:-JhatpatRelease2026!}"
+          KEYSTORE_FILE="$(pwd)/android/app/jhatpat-release.jks"
+
+          finalize_apk() {
+            local raw_apk="$1"
+            local out_apk="$2"
+            local arm64_only="${3:-0}"
+            local clean_zip="${raw_apk%.apk}.clean.apk"
+            local aligned_apk="${raw_apk%.apk}.aligned.apk"
+
+            python3 - "$raw_apk" "$clean_zip" "$arm64_only" <<'PY'
+          import sys, zipfile
+          src, dst, arm64_only = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+              for zi in zin.infolist():
+                  nm = zi.filename
+                  if nm.startswith("META-INF/") and (
+                      nm.endswith(".SF") or nm.endswith(".RSA") or nm.endswith(".DSA")
+                      or nm.endswith(".EC") or nm == "META-INF/MANIFEST.MF"
+                  ):
+                      continue
+                  if arm64_only and nm.startswith("lib/") and not nm.startswith("lib/arm64-v8a/"):
+                      continue
+                  data = zin.read(nm)
+                  # Strip AGP Zipflinger odd/zero extra blobs; preserve clean STORE vs DEFLATE compression
+                  new_zi = zipfile.ZipInfo(filename=nm, date_time=zi.date_time)
+                  new_zi.compress_type = zipfile.ZIP_STORED if zi.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
+                  new_zi.external_attr = zi.external_attr
+                  zout.writestr(new_zi, data, compress_type=new_zi.compress_type)
+          PY
+
+            "$ZIPALIGN" -f -p 4 "$clean_zip" "$aligned_apk"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias "$ALIAS_NAME" \
+              --ks-pass "pass:$STORE_PASS" \
+              --key-pass "pass:$ALIAS_PASS" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$out_apk" \
+              "$aligned_apk"
+
+            echo "=== Verify $out_apk ==="
+            unzip -tq "$out_apk"
+            7z t "$out_apk"
+            "$ZIPALIGN" -c -p 4 "$out_apk"
+            "$APKSIGNER" verify --verbose --print-certs "$out_apk"
+            rm -f "$clean_zip" "$aligned_apk" "${out_apk}.idsig"
+          }
+
           TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare.onrender.com}}}"
           TARGET_URL="${TARGET_URL%/}"
 
@@ -475,17 +538,25 @@ jobs:
           echo "AUTO_VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
           echo "TARGET_URL=${TARGET_URL}" >> "$GITHUB_ENV"
 
-          echo "1/2 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          echo "1/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT arm64 APK"
           flutter build apk --release --target-platform android-arm64 \
             --build-name="${AUTO_VERSION}" \
             --build-number="${AUTO_BUILD_NUM}" \
             --dart-define=API_BASE_URL="${TARGET_URL}" \
             --dart-define=APP_VERSION="${AUTO_VERSION}" \
             --dart-define=APP_MODE=client
-          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
-          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
+          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk" 1
 
-          echo "2/3 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} GOOGLE PLAY STORE BUNDLE (JhatpatCompare-PlayStore-arm64.aab) without REQUEST_INSTALL_PACKAGES"
+          echo "2/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT UNIVERSAL (32+64 bit) APK for Indus Appstore"
+          flutter build apk --release --target-platform android-arm,android-arm64 \
+            --build-name="${AUTO_VERSION}" \
+            --build-number="${AUTO_BUILD_NUM}" \
+            --dart-define=API_BASE_URL="${TARGET_URL}" \
+            --dart-define=APP_VERSION="${AUTO_VERSION}" \
+            --dart-define=APP_MODE=client
+          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk" 0
+
+          echo "3/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} UNIVERSAL APP BUNDLE (.aab, 32+64 bit) for Indus Appstore & Play Store"
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatClientManifestBackup.xml
           python3 - <<'PY'
           m_path = "android/app/src/main/AndroidManifest.xml"
@@ -493,7 +564,7 @@ jobs:
           txt = txt.replace('    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n', '')
           open(m_path, "w", encoding="utf-8").write(txt)
           PY
-          flutter build appbundle --release --target-platform android-arm64 \
+          flutter build appbundle --release --target-platform android-arm,android-arm64 \
             --build-name="${AUTO_VERSION}" \
             --build-number="${AUTO_BUILD_NUM}" \
             --dart-define=API_BASE_URL="${TARGET_URL}" \
@@ -501,9 +572,14 @@ jobs:
             --dart-define=APP_MODE=client \
             --dart-define=PLAY_STORE_BUILD=true
           cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab
+          cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
+          echo "=== Verify AAB ==="
+          unzip -tq build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
+          7z t build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
+          jarsigner -verify -verbose -certs build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab | tail -n 15
           cp /tmp/JhatpatClientManifestBackup.xml android/app/src/main/AndroidManifest.xml
 
-          echo "3/3 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          echo "4/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL arm64 APK"
           python3 - <<'PY'
           import os, re
           manifest = "android/app/src/main/AndroidManifest.xml"
@@ -548,27 +624,34 @@ jobs:
             --dart-define=API_BASE_URL="${TARGET_URL}" \
             --dart-define=APP_VERSION="${AUTO_VERSION}" \
             --dart-define=APP_MODE=admin
-          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
+          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk" 1
 
-      - name: Upload 1. Client App 64-bit APK (JhatpatCompare-Client-arm64-APK)
+      - name: Upload 1. Client App arm64 APK (JhatpatCompare-Client-arm64-APK)
         uses: actions/upload-artifact@v4
         with:
           name: JhatpatCompare-Client-arm64-APK
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           retention-days: 30
 
-      - name: Upload 2. Separate Admin Panel 64-bit APK (JhatpatAdmin-Panel-arm64-APK)
+      - name: Upload 2. Client App Universal APK (JhatpatCompare-Client-Universal-APK)
+        uses: actions/upload-artifact@v4
+        with:
+          name: JhatpatCompare-Client-Universal-APK
+          path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk
+          retention-days: 30
+
+      - name: Upload 3. Separate Admin Panel arm64 APK (JhatpatAdmin-Panel-arm64-APK)
         uses: actions/upload-artifact@v4
         with:
           name: JhatpatAdmin-Panel-arm64-APK
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
           retention-days: 30
 
-      - name: Upload 3. Play Store Ready App Bundle (JhatpatCompare-PlayStore-arm64-AAB)
+      - name: Upload 4. Indus & Play Store Universal AAB (JhatpatCompare-Indus-Universal-AAB)
         uses: actions/upload-artifact@v4
         with:
-          name: JhatpatCompare-PlayStore-arm64-AAB
-          path: flutter_app/build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab
+          name: JhatpatCompare-Indus-Universal-AAB
+          path: flutter_app/build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
           retention-days: 30
 
       - name: Publish GitHub Release & Trigger Auto-Update Notification
@@ -582,7 +665,9 @@ jobs:
           gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
           gh release create "${TAG}" \
             flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk \
+            flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk \
             flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk \
+            flutter_app/build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab \
             flutter_app/build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab \
             --title "JhatpatCompare ${TAG}" \
             --notes "${NOTES}" \
