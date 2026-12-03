@@ -2411,12 +2411,15 @@ LOCKED_CANONICAL_IMAGE_CACHE: dict[str, str] = {}
 
 def extract_pack_size_label(text: str, fallback: str = "1 Pack") -> str:
     m = re.search(
-        r"\b(\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|pack|sachets|tablets|cans|can))\b",
+        r"\b(\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|counts?|units?|pcs|pc|pack|sachets|tablets|cans|can))\b",
         text,
         flags=re.I,
     )
     if m:
         return re.sub(r"\s+", " ", m.group(1)).strip()
+    m_s = re.search(r"(?:^|[\s,(])(\d{1,3})'?s\b", text, flags=re.I)
+    if m_s:
+        return f"{m_s.group(1)} pcs"
     return fallback
 
 
@@ -2448,8 +2451,11 @@ def normalize_single_unit_item(
     raw_selling: float,
     raw_mrp: float,
 ) -> tuple[str, float, float, str]:
-    user_wants_multi = detect_multi_pack_count(user_query) > 1 or bool(
-        re.search(r"\b(multipack|combo|pack of|case of|carton)\b", user_query, flags=re.I)
+    q_cnt_vals = extract_normalized_pack_units(user_query).get("cnt") or []
+    user_wants_multi = (
+        detect_multi_pack_count(user_query) > 1
+        or bool(re.search(r"\b(multipack|combo|pack of|case of|carton)\b", user_query, flags=re.I))
+        or any(v >= 2 for v in q_cnt_vals)
     )
     detected_pack = detect_multi_pack_count(raw_title)
     selling = raw_selling
@@ -3053,16 +3059,16 @@ async def fetch_rapidapi_items(
                 except ValueError:
                     return 0.0
 
+            best_per_store: dict[str, tuple[float, dict[str, Any]]] = {}
             for item in raw_list[:10]:
                 if not isinstance(item, dict):
                     continue
                 prod_title = str(item.get("product_title") or item.get("title") or item.get("name") or "").strip()[:140]
                 if not prod_title:
                     continue
-                # Strict pack-size + meaningful query match: never mix 200ml/500ml/5L into 1L/2L searches
-                if not pack_size_matches_query(prod_title, query):
-                    continue
-                if score_live_product_match(prod_title, query) < 0 and not title_matches_query_meaningfully(prod_title, query):
+                # Strict variant + pack-size match: never leak wrong flavors/models or wrong counts via loose token match
+                match_sc = score_live_product_match(prod_title, query)
+                if match_sc < 0:
                     continue
 
                 raw_offers: list[dict[str, Any]] = []
@@ -3073,7 +3079,6 @@ async def fetch_rapidapi_items(
                 if not raw_offers:
                     raw_offers = [{}]
 
-                seen_item_stores: set[str] = set()
                 for offer in raw_offers:
                     raw_selling = str(
                         offer.get("offer_price")
@@ -3138,9 +3143,8 @@ async def fetch_rapidapi_items(
                         or ""
                     ).strip()
                     store_name = _canonicalize_real_store_name(raw_seller, raw_url, parsed.hostname or "")
-                    if not store_name or store_name.lower() in seen_item_stores:
+                    if not store_name:
                         continue
-                    seen_item_stores.add(store_name.lower())
 
                     norm_title, norm_selling, norm_mrp, pack_size = normalize_single_unit_item(
                         prod_title, query, raw_unit_base, parsed_mrp
@@ -3172,30 +3176,42 @@ async def fetch_rapidapi_items(
                         else store_search_fallback
                     )
                     default_eta = _STORE_ETA_DEFAULTS.get(store_name.lower(), "1–2 days")
-                    extracted.append(
-                        {
-                            "platform": store_name,
-                            "category": category,
-                            "product_name": norm_title,
-                            "pack_size": pack_size,
-                            "image_url": resolved_img,
-                            "mrp": mrp,
-                            "selling_price": selling,
-                            "savings": float(max(0, round(mrp - selling))),
-                            "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
-                            "delivery_time": str(item.get("delivery") or offer.get("shipping") or default_eta)[:30],
-                            "brand_color": (
-                                "#EA580C"
-                                if "amazon" in store_name.lower()
-                                else "#1D4ED8"
-                                if "flipkart" in store_name.lower()
-                                else "#65A30D"
-                                if "bigbasket" in store_name.lower()
-                                else "#059669"
-                            ),
-                            "source": "rapidapi",
-                        }
+                    candidate = {
+                        "platform": store_name,
+                        "category": category,
+                        "product_name": norm_title,
+                        "pack_size": pack_size,
+                        "image_url": resolved_img,
+                        "mrp": mrp,
+                        "selling_price": selling,
+                        "savings": float(max(0, round(mrp - selling))),
+                        "affiliate_url": wrap_cuelinks_affiliate_url(final_direct_url, cfg),
+                        "delivery_time": str(item.get("delivery") or offer.get("shipping") or default_eta)[:30],
+                        "brand_color": (
+                            "#EA580C"
+                            if "amazon" in store_name.lower()
+                            else "#1D4ED8"
+                            if "flipkart" in store_name.lower()
+                            else "#65A30D"
+                            if "bigbasket" in store_name.lower()
+                            else "#059669"
+                        ),
+                        "source": "rapidapi",
+                    }
+                    skey = store_name.lower()
+                    prev_best = best_per_store.get(skey)
+                    if prev_best is None or match_sc > prev_best[0] or (
+                        match_sc == prev_best[0] and selling < prev_best[1]["selling_price"]
+                    ):
+                        best_per_store[skey] = (match_sc, candidate)
+            if best_per_store:
+                extracted = [
+                    pair[1]
+                    for pair in sorted(
+                        best_per_store.values(),
+                        key=lambda p: (-p[0], p[1]["selling_price"]),
                     )
+                ]
             if extracted:
                 RAPIDAPI_PRICE_CACHE[cache_key] = (
                     time.time() + RAPIDAPI_CACHE_TTL_SEC,
@@ -3225,7 +3241,7 @@ PINCODE_ZONE_FALLBACK_COORDS: dict[str, tuple[float, float]] = {
 LIVE_STORE_PRICE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 LIVE_STORE_PRICE_TTL_SEC = 120.0
 PACK_UNIT_STRIP_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|pack|packs|cans|can|sachets|tablets)\b",
+    r"(?:\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|counts?|units?|pcs|pc|pack|packs|cans|can|sachets|tablets)\b|(?:^|(?<=[\s,(]))\d{1,3}'?s\b)",
     flags=re.I,
 )
 LIVE_STOP_TOKENS = {
@@ -3306,11 +3322,17 @@ def extract_normalized_pack_units(text: str) -> dict[str, list[float]]:
             continue
 
     for m in re.finditer(
-        r"\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?|sachets|tablets)\b",
+        r"\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|counts?|units?|pcs|pc|packs?|cans?|sachets|tablets)\b",
         low,
     ):
         try:
             _push(m.group(2), float(m.group(1)))
+        except ValueError:
+            continue
+
+    for m in re.finditer(r"(?:^|[\s,(])(\d{1,3})'?s\b", low):
+        try:
+            _push("pc", float(m.group(1)))
         except ValueError:
             continue
 
@@ -3356,6 +3378,20 @@ MODIFIER_GUARD_WORDS = {
     "lactose",
     "pouch",
     "elite",
+    "smooth",
+    "glide",
+    "invisible",
+    "intense",
+    "dots",
+    "ribbed",
+    "climax",
+    "tango",
+    "spanish",
+    "salted",
+    "cream",
+    "onion",
+    "extra",
+    "air",
 }
 
 
@@ -3456,7 +3492,13 @@ def score_live_product_match(title: str, query: str, pack_hint: str = "") -> flo
         if tok.isdigit() and tok not in t_tokens:
             return -1.0
 
-    matched = [w for w in q_words if w in t_tokens or (len(w) >= 4 and w in t_norm)]
+    matched = [
+        w
+        for w in q_words
+        if w in t_tokens
+        or (len(w) >= 5 and w.rstrip("s") in t_tokens)
+        or (len(w) >= 4 and (w in t_norm or (len(w) >= 5 and w.rstrip("s") in t_norm)))
+    ]
     if len(q_words) <= 2:
         if len(matched) < len(q_words):
             return -1.0
@@ -3464,7 +3506,8 @@ def score_live_product_match(title: str, query: str, pack_hint: str = "") -> flo
         ratio = len(matched) / len(q_words)
         if ratio < 0.65:
             return -1.0
-        if len(q_words[0]) >= 3 and q_words[0] not in t_tokens and q_words[0] not in t_norm:
+        lead = q_words[0].rstrip("s") if len(q_words[0]) >= 5 else q_words[0]
+        if len(q_words[0]) >= 3 and lead not in t_tokens and lead not in t_norm:
             return -1.0
 
     score = (len(matched) / len(q_words)) * 100.0
@@ -6210,6 +6253,31 @@ async def compare_products(
             if sell_f > 0 and mrp_f > sell_f * 2.2:
                 r["mrp"] = sell_f
                 r["savings"] = 0.0
+
+        # Deduplicate per store platform (keep highest-trust / best-priced entry once per store)
+        _src_rank = {
+            "live_blinkit": 4,
+            "live_flipkart": 4,
+            "live_amazon": 4,
+            "custom_feed": 4,
+            "live_observed": 3,
+            "rapidapi": 2,
+            "catalog": 1,
+        }
+        deduped_by_store: dict[str, dict[str, Any]] = {}
+        for r in results:
+            pkey = str(r.get("platform") or "").strip().lower()
+            if not pkey:
+                continue
+            existing = deduped_by_store.get(pkey)
+            if existing is None:
+                deduped_by_store[pkey] = r
+                continue
+            r_pri = (_src_rank.get(str(r.get("source") or "").lower(), 0), 1 if r.get("in_stock", True) else 0, -float(r.get("selling_price") or 99999999.0))
+            e_pri = (_src_rank.get(str(existing.get("source") or "").lower(), 0), 1 if existing.get("in_stock", True) else 0, -float(existing.get("selling_price") or 99999999.0))
+            if r_pri > e_pri:
+                deduped_by_store[pkey] = r
+        results = list(deduped_by_store.values())
 
         results.sort(
             key=lambda item: (

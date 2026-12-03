@@ -1364,10 +1364,14 @@ Map<String, List<double>> _dartExtractPackUnits(String text) {
     push(u, single);
     push(u, mult * single);
   }
-  for (final m in RegExp(r'\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs|pc|packs?|cans?)\b').allMatches(low)) {
+  for (final m in RegExp(r'\b(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|counts?|units?|pcs|pc|packs?|cans?)\b').allMatches(low)) {
     final v = double.tryParse(m.group(1) ?? '') ?? 0;
     final u = m.group(2) ?? '';
     push(u, v);
+  }
+  for (final m in RegExp(r"(?:^|[\s,(])(\d{1,3})'?s\b").allMatches(low)) {
+    final v = double.tryParse(m.group(1) ?? '') ?? 0;
+    push('pc', v);
   }
   return out;
 }
@@ -1471,6 +1475,8 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
     const guardMods = {
       'mini', 'plus', 'pro', 'max', 'ultra', 'fe', 'lite', 'everyday', 'special', 'double',
       'garlic', 'herbs', 'gold', 'moti', 'calci', 'cow', 'buffalo', 'lactose', 'pouch', 'elite',
+      'smooth', 'glide', 'invisible', 'intense', 'dots', 'ribbed', 'climax', 'tango', 'spanish',
+      'salted', 'cream', 'onion', 'extra', 'air',
     };
     final qRefNorm = '$cleanQ $fallbackPackSize'
         .toLowerCase()
@@ -1481,9 +1487,10 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
         .toLowerCase()
         .replaceAll(RegExp(r"['’](?=[a-z0-9])"), '')
         .replaceAll(
-          RegExp(r'\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|pcs?|packs?|cans?)\b'),
+          RegExp(r'\b\d+(?:\.\d+)?\s*(?:kgs?|grams?|gms?|gm|g|ml|litres?|liters?|ltrs?|ltr|l|gb|tb|counts?|units?|pcs?|packs?|cans?)\b'),
           ' ',
-        );
+        )
+        .replaceAll(RegExp(r"(?:^|(?<=[\s,(]))\d{1,3}'?s\b"), ' ');
     final qWords = qStripped
         .replaceAll(RegExp(r'[^a-z0-9\s]+'), ' ')
         .split(RegExp(r'\s+'))
@@ -1532,12 +1539,18 @@ Future<List<dynamic>?> enrichWithDeviceBlinkitLive({
       if (qRefTokens.contains('tetra') && tTokens.contains('pouch')) continue;
       if (qRefTokens.contains('pouch') && tTokens.contains('tetra')) continue;
       if (qWords.any((w) => RegExp(r'^\d+$').hasMatch(w) && !tTokens.contains(w))) continue;
-      final matchedCnt = qWords.where((w) => tTokens.contains(w) || (w.length >= 4 && tNorm.contains(w))).length;
+      final matchedCnt = qWords
+          .where((w) =>
+              tTokens.contains(w) ||
+              (w.length >= 5 && tTokens.contains(w.substring(0, w.length - 1))) ||
+              (w.length >= 4 && (tNorm.contains(w) || (w.length >= 5 && w.endsWith('s') && tNorm.contains(w.substring(0, w.length - 1))))))
+          .length;
       if (qWords.length <= 2) {
         if (matchedCnt < qWords.length) continue;
       } else {
         if (matchedCnt / qWords.length < 0.65) continue;
-        if (qWords[0].length >= 3 && !tTokens.contains(qWords[0]) && !tNorm.contains(qWords[0])) continue;
+        final lead = (qWords[0].length >= 5 && qWords[0].endsWith('s')) ? qWords[0].substring(0, qWords[0].length - 1) : qWords[0];
+        if (qWords[0].length >= 3 && !tTokens.contains(lead) && !tNorm.contains(lead)) continue;
       }
 
       num parseNum(dynamic raw) {
