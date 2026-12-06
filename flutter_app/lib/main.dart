@@ -12940,17 +12940,39 @@ class AdminPanelTab extends StatefulWidget {
 }
 
 class _AdminPanelTabState extends State<AdminPanelTab> {
+  static const String _kAdminAuthPrefKey = 'jhatpat_admin_auth_header';
+  static const String _kAdminUserPrefKey = 'jhatpat_admin_username';
+
   final TextEditingController _userCtrl = TextEditingController(text: 'admin');
   final TextEditingController _passCtrl = TextEditingController();
   final TextEditingController _confirmPassCtrl = TextEditingController();
 
-  // Marketplace & Markup controllers
+  // Marketplace, Affiliate Tags & Markup controllers
   final TextEditingController _rapidKeyCtrl = TextEditingController();
   final TextEditingController _cuelinksPubCtrl = TextEditingController();
   final TextEditingController _cuelinksKeyCtrl = TextEditingController();
+  final TextEditingController _amazonTagCtrl = TextEditingController();
+  final TextEditingController _flipkartAffIdCtrl = TextEditingController();
+  final TextEditingController _flipkartAffTokenCtrl = TextEditingController();
+  final TextEditingController _meeshoAffCtrl = TextEditingController();
+  final TextEditingController _myntraAffCtrl = TextEditingController();
+  final TextEditingController _jiomartAffCtrl = TextEditingController();
+  final TextEditingController _earnkaroKeyCtrl = TextEditingController();
   final TextEditingController _firebaseSaCtrl = TextEditingController();
   final TextEditingController _markupValCtrl = TextEditingController(text: '0');
   final TextEditingController _mrpExtraCtrl = TextEditingController(text: '0');
+
+  // CMS Banner / Deal / Trending controllers
+  final TextEditingController _cmsTitleCtrl = TextEditingController();
+  final TextEditingController _cmsSubtitleCtrl = TextEditingController();
+  final TextEditingController _cmsBadgeCtrl = TextEditingController();
+  final TextEditingController _cmsStoreCtrl = TextEditingController();
+  final TextEditingController _cmsOfferPriceCtrl = TextEditingController();
+  final TextEditingController _cmsMrpCtrl = TextEditingController();
+  final TextEditingController _cmsImgCtrl = TextEditingController();
+  final TextEditingController _cmsQueryCtrl = TextEditingController();
+  final TextEditingController _cmsUrlCtrl = TextEditingController();
+  String _cmsType = 'banner';
 
   // Payments & Ads controllers
   final TextEditingController _rzpKeyIdCtrl = TextEditingController();
@@ -12995,9 +13017,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   String? _errorMsg;
   int _sectionIndex = 0;
 
+  Map<String, dynamic> _analytics = {};
   Map<String, dynamic> _config = {};
   List<dynamic> _stores = [];
   List<dynamic> _vouchers = [];
+  List<dynamic> _cmsItems = [];
   List<dynamic> _users = [];
   List<dynamic> _leads = [];
   List<dynamic> _withdrawals = [];
@@ -13033,7 +13057,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
   @override
   void initState() {
     super.initState();
-    _checkAdminStatus();
+    _restoreAdminSessionAndCheckStatus();
   }
 
   @override
@@ -13044,9 +13068,25 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     _rapidKeyCtrl.dispose();
     _cuelinksPubCtrl.dispose();
     _cuelinksKeyCtrl.dispose();
+    _amazonTagCtrl.dispose();
+    _flipkartAffIdCtrl.dispose();
+    _flipkartAffTokenCtrl.dispose();
+    _meeshoAffCtrl.dispose();
+    _myntraAffCtrl.dispose();
+    _jiomartAffCtrl.dispose();
+    _earnkaroKeyCtrl.dispose();
     _firebaseSaCtrl.dispose();
     _markupValCtrl.dispose();
     _mrpExtraCtrl.dispose();
+    _cmsTitleCtrl.dispose();
+    _cmsSubtitleCtrl.dispose();
+    _cmsBadgeCtrl.dispose();
+    _cmsStoreCtrl.dispose();
+    _cmsOfferPriceCtrl.dispose();
+    _cmsMrpCtrl.dispose();
+    _cmsImgCtrl.dispose();
+    _cmsQueryCtrl.dispose();
+    _cmsUrlCtrl.dispose();
     _rzpKeyIdCtrl.dispose();
     _rzpSecretCtrl.dispose();
     _voucherCommCtrl.dispose();
@@ -13090,6 +13130,30 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  Future<void> _restoreAdminSessionAndCheckStatus() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedUser = (prefs.getString(_kAdminUserPrefKey) ?? '').trim();
+      final savedAuth = (prefs.getString(_kAdminAuthPrefKey) ?? '').trim();
+      if (savedUser.isNotEmpty && mounted) {
+        _userCtrl.text = savedUser;
+      }
+      if (savedAuth.isNotEmpty) {
+        final ok = await _loadOverview(savedAuth);
+        if (ok && mounted) {
+          setState(() {
+            _authHeader = savedAuth;
+            _checkingStatus = false;
+            _errorMsg = null;
+          });
+          return;
+        }
+        await prefs.remove(_kAdminAuthPrefKey);
+      }
+    } catch (_) {}
+    await _checkAdminStatus();
+  }
+
   Future<void> _checkAdminStatus() async {
     setState(() {
       _checkingStatus = true;
@@ -13103,7 +13167,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         if (mounted) {
           setState(() {
             _needsSetup = data['needs_setup'] == true;
-            _userCtrl.text = expectedUser;
+            if (_userCtrl.text.trim().isEmpty) {
+              _userCtrl.text = expectedUser;
+            }
           });
         }
       }
@@ -13139,7 +13205,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         body: {'password': pw},
       );
       if (res.statusCode == 200) {
-        final header = _makeBasicHeader(_userCtrl.text.trim(), pw);
+        final normUser = _userCtrl.text.trim().toLowerCase();
+        final header = _makeBasicHeader(normUser.isEmpty ? 'admin' : normUser, pw);
+        await _saveAdminSession(header, normUser.isEmpty ? 'admin' : normUser);
         if (mounted) {
           setState(() {
             _needsSetup = false;
@@ -13159,11 +13227,27 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     }
   }
 
+  Future<void> _saveAdminSession(String authHeader, String username) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kAdminAuthPrefKey, authHeader);
+      await prefs.setString(_kAdminUserPrefKey, username);
+    } catch (_) {}
+  }
+
+  Future<void> _clearAdminSession() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kAdminAuthPrefKey);
+    } catch (_) {}
+  }
+
   Future<void> _loginAdmin() async {
-    final user = _userCtrl.text.trim().isEmpty ? 'admin' : _userCtrl.text.trim();
+    final rawUser = _userCtrl.text.trim().toLowerCase();
+    final user = rawUser.isEmpty ? 'admin' : rawUser;
     final pw = _passCtrl.text.trim();
     if (pw.isEmpty) {
-      setState(() => _errorMsg = 'ADMIN_PASSWORD enter karein.');
+      setState(() => _errorMsg = 'Admin password enter karein.');
       return;
     }
     setState(() {
@@ -13184,6 +13268,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         final token = (decoded['token'] ?? '').toString().trim();
         final header = token.isNotEmpty ? 'Bearer $token' : _makeBasicHeader(user, pw);
         final ok = await _loadOverview(header);
+        if (ok) {
+          await _saveAdminSession(header, user);
+        }
         if (mounted) {
           setState(() {
             _busy = false;
@@ -13199,6 +13286,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         // Backward compatibility if backend is still rolling out /api/admin/login
         final fallbackHeader = _makeBasicHeader(user, pw);
         final ok = await _loadOverview(fallbackHeader);
+        if (ok) {
+          await _saveAdminSession(fallbackHeader, user);
+        }
         if (mounted) {
           setState(() {
             _busy = false;
@@ -13208,7 +13298,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         return;
       }
 
-      String detail = 'Galat Admin Password.';
+      String detail = 'Galat username ya password. Dobara check karein.';
       try {
         final err = jsonDecode(loginRes.body);
         if (err['detail'] != null) detail = err['detail'].toString();
@@ -13241,9 +13331,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         final cfg = (data['config'] as Map<String, dynamic>?) ?? {};
         if (!mounted) return true;
         setState(() {
+          _analytics = (data['analytics'] as Map<String, dynamic>?) ?? {};
           _config = cfg;
           _stores = (data['stores'] as List<dynamic>?) ?? [];
           _vouchers = (data['vouchers'] as List<dynamic>?) ?? [];
+          _cmsItems = (data['cms_items'] as List<dynamic>?) ?? [];
           _users = (data['users'] as List<dynamic>?) ?? [];
           _leads = (data['leads'] as List<dynamic>?) ?? [];
           _withdrawals = (data['withdrawals'] as List<dynamic>?) ?? [];
@@ -13252,6 +13344,11 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           _markupValCtrl.text = (cfg['markup_value'] ?? 0).toString();
           _mrpExtraCtrl.text = (cfg['fake_mrp_extra'] ?? 0).toString();
           _cuelinksPubCtrl.text = (cfg['cuelinks_pub_id'] ?? '').toString();
+          _amazonTagCtrl.text = (cfg['amazon_associate_tag'] ?? '').toString();
+          _flipkartAffIdCtrl.text = (cfg['flipkart_affiliate_id'] ?? '').toString();
+          _meeshoAffCtrl.text = (cfg['meesho_affiliate_id'] ?? '').toString();
+          _myntraAffCtrl.text = (cfg['myntra_affiliate_id'] ?? '').toString();
+          _jiomartAffCtrl.text = (cfg['jiomart_affiliate_id'] ?? '').toString();
           _enableRapidApi = cfg['enable_rapidapi_scraper'] == true;
           _enableCustomFeed = cfg['enable_custom_json_feed'] == true;
 
@@ -13466,7 +13563,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                         controller: _userCtrl,
                         enabled: !_needsSetup,
                         decoration: InputDecoration(
-                          labelText: 'Admin Username',
+                          labelText: 'Admin Username or Email',
                           filled: true,
                           fillColor: const Color(0xFFF8FAFC),
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
@@ -13546,6 +13643,34 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const Text('Affiliate Tags & API Keys Manager (No-Code)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        _buildField(_amazonTagCtrl, 'Amazon Associate Tag (e.g. jhatpat-21)'),
+        _buildField(_flipkartAffIdCtrl, 'Flipkart Affiliate ID (affid=...)'),
+        _buildField(
+          _flipkartAffTokenCtrl,
+          'Update Flipkart Affiliate Token (Status: ${secrets['flipkart_token'] ?? 'none'})',
+          obscure: true,
+        ),
+        _buildField(_meeshoAffCtrl, 'Meesho Affiliate Tracking ID'),
+        _buildField(_myntraAffCtrl, 'Myntra Affiliate Tracking ID'),
+        _buildField(_jiomartAffCtrl, 'JioMart Affiliate Tracking ID'),
+        _buildField(
+          _earnkaroKeyCtrl,
+          'Update EarnKaro API Key (Status: ${secrets['earnkaro'] ?? 'none'})',
+          obscure: true,
+        ),
+        _buildField(
+          _cuelinksPubCtrl,
+          'Cuelinks Publisher ID (Status: ${secrets['cuelinks_pub_id'] ?? 'none'})',
+        ),
+        _buildField(
+          _cuelinksKeyCtrl,
+          'Update Cuelinks API Key (Status: ${secrets['cuelinks'] ?? 'none'})',
+          obscure: true,
+        ),
+        const Divider(height: 22),
+        const Text('Scrapers & Dynamic Price Markup', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Enable Unified RapidAPI Scraper', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
@@ -13560,17 +13685,8 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
         ),
         const SizedBox(height: 8),
         _buildField(
-          _cuelinksPubCtrl,
-          'Cuelinks Publisher ID (Status: ${secrets['cuelinks_pub_id'] ?? 'none'})',
-        ),
-        _buildField(
           _rapidKeyCtrl,
           'Update RapidAPI Key (Status: ${secrets['rapidapi'] ?? 'none'})',
-          obscure: true,
-        ),
-        _buildField(
-          _cuelinksKeyCtrl,
-          'Update Cuelinks API Key (Status: ${secrets['cuelinks'] ?? 'none'})',
           obscure: true,
         ),
         _buildField(
@@ -13594,6 +13710,13 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                   await _postAdminJson(
                     '/api/admin/settings/marketplace',
                     {
+                      'amazon_associate_tag': _amazonTagCtrl.text.trim(),
+                      'flipkart_affiliate_id': _flipkartAffIdCtrl.text.trim(),
+                      'flipkart_affiliate_token': _flipkartAffTokenCtrl.text.trim(),
+                      'meesho_affiliate_id': _meeshoAffCtrl.text.trim(),
+                      'myntra_affiliate_id': _myntraAffCtrl.text.trim(),
+                      'jiomart_affiliate_id': _jiomartAffCtrl.text.trim(),
+                      'earnkaro_api_key': _earnkaroKeyCtrl.text.trim(),
                       'cuelinks_pub_id': _cuelinksPubCtrl.text.trim(),
                       'rapidapi_key': _rapidKeyCtrl.text.trim(),
                       'cuelinks_api_key': _cuelinksKeyCtrl.text.trim(),
@@ -13604,10 +13727,12 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                       'enable_rapidapi_scraper': _enableRapidApi,
                       'enable_custom_json_feed': _enableCustomFeed,
                     },
-                    'Marketplace & markup settings saved!',
+                    'Affiliates, API keys & markup saved!',
                   );
                   _rapidKeyCtrl.clear();
                   _cuelinksKeyCtrl.clear();
+                  _flipkartAffTokenCtrl.clear();
+                  _earnkaroKeyCtrl.clear();
                   _firebaseSaCtrl.clear();
                 },
           style: FilledButton.styleFrom(
@@ -13615,7 +13740,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
             padding: const EdgeInsets.symmetric(vertical: 14),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
-          child: const Text('Save Marketplace Settings', style: TextStyle(fontWeight: FontWeight.w700)),
+          child: const Text('Save Affiliates & Scraper Settings', style: TextStyle(fontWeight: FontWeight.w700)),
         ),
       ],
     );
@@ -14306,6 +14431,246 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     );
   }
 
+  Widget _buildAnalyticsKpisCard() {
+    final regUsers = (_analytics['total_registered_users'] ?? 0).toString();
+    final guestUsers = (_analytics['total_guest_users'] ?? 0).toString();
+    final dailySearches = (_analytics['daily_active_searches'] ?? 0).toString();
+    final totalSearches = (_analytics['total_searches_all_time'] ?? 0).toString();
+    final affClicks = (_analytics['total_affiliate_clicks'] ?? 0).toString();
+    final activeAlerts = (_analytics['active_price_drop_alerts'] ?? 0).toString();
+    final topProducts = (_analytics['most_compared_products'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+
+    Widget kpiBox(String label, String val, String sub, Color accent) {
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+              const SizedBox(height: 4),
+              Text(val, style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: accent)),
+              const SizedBox(height: 2),
+              Text(sub, style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B))),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            kpiBox('Registered Users', regUsers, '$guestUsers Guest devices', kNavyPrimary),
+            const SizedBox(width: 10),
+            kpiBox('Daily Searches', dailySearches, '$totalSearches all-time', const Color(0xFF059669)),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            kpiBox('Affiliate Clicks', affClicks, 'Store & deal click-outs', const Color(0xFF2563EB)),
+            const SizedBox(width: 10),
+            kpiBox('Price Drop Alerts', activeAlerts, 'Active alert watchers', const Color(0xFFD97706)),
+          ],
+        ),
+        if (topProducts.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Most Compared Products', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavyPrimary)),
+                const SizedBox(height: 8),
+                ...topProducts.take(6).map((p) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        children: [
+                          Expanded(child: Text((p['query'] ?? '').toString(), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
+                          Text('${p['count'] ?? 0} searches', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF059669))),
+                        ],
+                      ),
+                    )),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+      ],
+    );
+  }
+
+  Widget _buildCmsSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Home Banners, Deals & Trending CMS', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        _buildChoiceRow(
+          'CMS Item Type',
+          const [
+            MapEntry('banner', 'Home Banner'),
+            MapEntry('deal', 'Deal of the Day'),
+            MapEntry('trending', 'Trending Product'),
+          ],
+          _cmsType,
+          (v) => setState(() => _cmsType = v),
+        ),
+        const SizedBox(height: 10),
+        _buildField(_cmsTitleCtrl, 'Title (e.g. Super Saver Atta Deal)'),
+        _buildField(_cmsSubtitleCtrl, 'Subtitle (e.g. Save up to ₹90 across apps)'),
+        Row(
+          children: [
+            Expanded(child: _buildField(_cmsStoreCtrl, 'Store (Amazon / Blinkit)')),
+            const SizedBox(width: 8),
+            Expanded(child: _buildField(_cmsBadgeCtrl, 'Badge (HOT / 30% OFF)')),
+          ],
+        ),
+        Row(
+          children: [
+            Expanded(child: _buildField(_cmsOfferPriceCtrl, 'Offer ₹ (0 if none)', type: TextInputType.number)),
+            const SizedBox(width: 8),
+            Expanded(child: _buildField(_cmsMrpCtrl, 'MRP ₹ (0 if none)', type: TextInputType.number)),
+          ],
+        ),
+        _buildField(_cmsImgCtrl, 'Image URL (Optional)'),
+        _buildField(_cmsQueryCtrl, 'Search Query on Tap (e.g. aashirvaad atta 5kg)'),
+        _buildField(_cmsUrlCtrl, 'Direct Action URL (Optional)'),
+        FilledButton.icon(
+          onPressed: _busy
+              ? null
+              : () async {
+                  if (_cmsTitleCtrl.text.trim().isEmpty) {
+                    _showSnack('Title zaroori hai.');
+                    return;
+                  }
+                  await _postAdminJson(
+                    '/api/admin/cms',
+                    {
+                      'section_type': _cmsType,
+                      'title': _cmsTitleCtrl.text.trim(),
+                      'subtitle': _cmsSubtitleCtrl.text.trim(),
+                      'badge_text': _cmsBadgeCtrl.text.trim(),
+                      'store_name': _cmsStoreCtrl.text.trim(),
+                      'offer_price': double.tryParse(_cmsOfferPriceCtrl.text.trim()) ?? 0.0,
+                      'mrp': double.tryParse(_cmsMrpCtrl.text.trim()) ?? 0.0,
+                      'image_url': _cmsImgCtrl.text.trim(),
+                      'action_query': _cmsQueryCtrl.text.trim(),
+                      'action_url': _cmsUrlCtrl.text.trim(),
+                      'is_active': true,
+                    },
+                    'CMS item published live!',
+                  );
+                  _cmsTitleCtrl.clear();
+                  _cmsSubtitleCtrl.clear();
+                  _cmsBadgeCtrl.clear();
+                  _cmsStoreCtrl.clear();
+                  _cmsOfferPriceCtrl.clear();
+                  _cmsMrpCtrl.clear();
+                  _cmsImgCtrl.clear();
+                  _cmsQueryCtrl.clear();
+                  _cmsUrlCtrl.clear();
+                },
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF059669),
+            padding: const EdgeInsets.symmetric(vertical: 13),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          icon: const Icon(Icons.publish_rounded),
+          label: const Text('Publish CMS Item', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        const Divider(height: 24),
+        Text('Published CMS Items (${_cmsItems.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        if (_cmsItems.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Center(child: Text('No CMS banners or deals added yet.', style: TextStyle(color: Color(0xFF64748B)))),
+          )
+        else
+          ..._cmsItems.map((raw) {
+            final item = Map<String, dynamic>.from(raw as Map);
+            final id = (item['id'] as num).toInt();
+            final isActive = item['is_active'] == true;
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${(item['section_type'] ?? 'banner').toString().toUpperCase()} · ${item['title'] ?? ''}',
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                        ),
+                        if ((item['subtitle'] ?? '').toString().isNotEmpty)
+                          Text(item['subtitle'].toString(), style: const TextStyle(fontSize: 11.5, color: Color(0xFF475569))),
+                        Text(
+                          'Store: ${item['store_name'] ?? '-'} · Badge: ${item['badge_text'] ?? '-'}',
+                          style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: isActive,
+                    onChanged: _busy
+                        ? null
+                        : (v) => _postAdminJson('/api/admin/cms/$id', {'is_active': v}, v ? 'Item shown!' : 'Item hidden!'),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete CMS item',
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            final auth = _authHeader;
+                            if (auth == null) return;
+                            setState(() => _busy = true);
+                            try {
+                              final res = await liveApiDelete('/api/admin/cms/$id', headers: {'Authorization': auth});
+                              if (res.statusCode == 200) {
+                                await _loadOverview(auth);
+                                _showSnack('CMS item deleted.');
+                              }
+                            } catch (_) {
+                              _showSnack('Delete failed.');
+                            } finally {
+                              if (mounted) setState(() => _busy = false);
+                            }
+                          },
+                    icon: const Icon(Icons.delete_outline, color: Color(0xFFDC2626), size: 20),
+                  ),
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
   Widget _buildHealthAndMaintenanceSection() {
     final checks = (_systemHealth?['checks'] as List<dynamic>? ?? [])
         .whereType<Map>()
@@ -14326,6 +14691,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _buildAnalyticsKpisCard(),
         // CARD 1: LIVE API KEYS & SYSTEM HEALTH
         Container(
           padding: const EdgeInsets.all(14),
@@ -14695,8 +15061,9 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
     }
 
     const tabs = [
-      'Health & Maint',
-      'Scrapers',
+      'Overview',
+      'Affiliates & APIs',
+      'CMS Banners',
       'Stores',
       'Payments & Ads',
       'Vouchers',
@@ -14727,6 +15094,7 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
           IconButton(
             tooltip: 'Lock Admin',
             onPressed: () {
+              unawaited(_clearAdminSession());
               setState(() {
                 _authHeader = null;
                 _passCtrl.clear();
@@ -14768,17 +15136,18 @@ class _AdminPanelTabState extends State<AdminPanelTab> {
                 children: [
                   if (_sectionIndex == 0) _buildHealthAndMaintenanceSection(),
                   if (_sectionIndex == 1) _buildScrapersSection(),
-                  if (_sectionIndex == 2) _buildStoresSection(),
-                  if (_sectionIndex == 3) _buildPaymentsAndAdsSection(),
-                  if (_sectionIndex == 4) _buildVouchersSection(),
-                  if (_sectionIndex == 5) _buildPayoutsSection(),
-                  if (_sectionIndex == 6)
+                  if (_sectionIndex == 2) _buildCmsSection(),
+                  if (_sectionIndex == 3) _buildStoresSection(),
+                  if (_sectionIndex == 4) _buildPaymentsAndAdsSection(),
+                  if (_sectionIndex == 5) _buildVouchersSection(),
+                  if (_sectionIndex == 6) _buildPayoutsSection(),
+                  if (_sectionIndex == 7)
                     AdminBroadcastsSection(
                       baseUrl: kBaseUrl,
                       authHeader: _authHeader!,
                       onMessage: _showSnack,
                     ),
-                  if (_sectionIndex == 7)
+                  if (_sectionIndex == 8)
                     AdminLeadsSection(
                       baseUrl: kBaseUrl,
                       authHeader: _authHeader!,
@@ -17306,13 +17675,28 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
     }
   }
 
+  void _openClientInspector(Map<String, dynamic> summaryUser) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _ClientInspectorSheet(
+        baseUrl: widget.baseUrl,
+        authHeader: widget.authHeader,
+        userId: summaryUser['id'],
+        onRefreshParent: widget.onRefresh,
+        onMessage: widget.onMessage,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final filtered = widget.leads.where((raw) {
       if (_search.trim().isEmpty) return true;
       final q = _search.trim().toLowerCase();
       final u = raw as Map<String, dynamic>;
-      return '${u['full_name'] ?? ''} ${u['mobile_number'] ?? ''} ${u['google_email'] ?? u['email'] ?? ''} ${u['preferred_store'] ?? ''}'
+      return '${u['full_name'] ?? ''} ${u['mobile_number'] ?? ''} ${u['google_email'] ?? u['email'] ?? ''} ${u['preferred_store'] ?? ''} ${u['device_id'] ?? ''}'
           .toLowerCase()
           .contains(q);
     }).toList();
@@ -17323,7 +17707,7 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('Registered Users & Leads (${widget.leads.length})',
+            Text('Users & Leads (${widget.leads.length})',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
             OutlinedButton.icon(
               onPressed: () {
@@ -17331,7 +17715,7 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
                 if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
               },
               icon: const Icon(Icons.download_rounded, size: 16),
-              label: const Text('CSV Export', style: TextStyle(fontSize: 12)),
+              label: const Text('Web CSV / Portal', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),
@@ -17355,45 +17739,425 @@ class _AdminLeadsSectionState extends State<AdminLeadsSection> {
           )
         else
           ...filtered.map((raw) {
-            final u = raw as Map<String, dynamic>;
+            final u = Map<String, dynamic>.from(raw as Map);
             final name = (u['full_name'] ?? 'Guest User').toString();
-            final mobile = (u['mobile_number'] ?? 'N/A').toString();
+            final mobile = (u['mobile_number'] ?? '').toString();
             final email = (u['google_email'] ?? u['email'] ?? '').toString();
             final pref = (u['preferred_store'] ?? 'Auto').toString();
-            return Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('$name • $mobile', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
-                        if (email.isNotEmpty)
-                          Text(email, style: const TextStyle(fontSize: 11, color: Color(0xFF475569))),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Wallet: ₹${u['balance'] ?? 0} · Saved: ₹${u['total_money_saved'] ?? 0} · Usual: ${pref.isEmpty ? 'Auto' : pref}',
-                          style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600),
-                        ),
-                      ],
+            final blocked = u['is_blocked'] == true;
+            final accType = (u['account_type'] ?? (mobile.isNotEmpty ? 'Registered' : 'Guest')).toString();
+            final searches = u['total_searches'] ?? 0;
+            final clicks = u['deals_clicked_count'] ?? 0;
+            return InkWell(
+              onTap: () => _openClientInspector(u),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: blocked ? const Color(0xFFFCA5A5) : const Color(0xFFE2E8F0)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '$name • ${mobile.isNotEmpty ? mobile : (u['device_id'] ?? 'Guest')}',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: blocked
+                                      ? const Color(0xFFFEE2E2)
+                                      : (accType == 'Registered' ? const Color(0xFFDCFCE7) : const Color(0xFFF1F5F9)),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  blocked ? 'BLOCKED' : accType,
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: blocked
+                                        ? const Color(0xFF991B1B)
+                                        : (accType == 'Registered' ? const Color(0xFF166534) : const Color(0xFF475569)),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (email.isNotEmpty)
+                            Text(email, style: const TextStyle(fontSize: 11, color: Color(0xFF475569))),
+                          const SizedBox(height: 3),
+                          Text(
+                            'Wallet: ₹${u['balance'] ?? 0} · Saved: ₹${u['total_money_saved'] ?? 0} · Searches: $searches · Clicks: $clicks · Store: ${pref.isEmpty ? 'Auto' : pref}',
+                            style: const TextStyle(fontSize: 11, color: Color(0xFF047857), fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: () => _resetUserPassword(u['id'], name),
-                    child: const Text('Reset PW', style: TextStyle(fontSize: 11)),
-                  ),
-                ],
+                    TextButton(
+                      onPressed: () => _resetUserPassword(u['id'], name),
+                      child: const Text('Reset PW', style: TextStyle(fontSize: 11)),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, color: Color(0xFF64748B), size: 20),
+                  ],
+                ),
               ),
             );
           }),
       ],
+    );
+  }
+}
+
+class _ClientInspectorSheet extends StatefulWidget {
+  final String baseUrl;
+  final String authHeader;
+  final dynamic userId;
+  final VoidCallback onRefreshParent;
+  final ValueChanged<String> onMessage;
+
+  const _ClientInspectorSheet({
+    required this.baseUrl,
+    required this.authHeader,
+    required this.userId,
+    required this.onRefreshParent,
+    required this.onMessage,
+  });
+
+  @override
+  State<_ClientInspectorSheet> createState() => _ClientInspectorSheetState();
+}
+
+class _ClientInspectorSheetState extends State<_ClientInspectorSheet> {
+  bool _loading = true;
+  bool _busy = false;
+  String? _error;
+  Map<String, dynamic> _data = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchDetails();
+  }
+
+  Future<void> _fetchDetails() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final res = await liveApiGet(
+        '/api/admin/users/${widget.userId}/details',
+        baseUrl: widget.baseUrl,
+        headers: {'Authorization': widget.authHeader},
+        timeout: const Duration(seconds: 15),
+      );
+      if (res.statusCode == 200) {
+        if (mounted) {
+          setState(() {
+            _data = jsonDecode(res.body) as Map<String, dynamic>;
+            _loading = false;
+          });
+        }
+      } else {
+        if (mounted) {
+          setState(() {
+            _error = 'Failed to load profile (${res.statusCode}).';
+            _loading = false;
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _error = 'Network error loading customer details.';
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _toggleBlock(bool targetBlocked) async {
+    setState(() => _busy = true);
+    try {
+      final res = await liveApiPost(
+        '/api/admin/users/${widget.userId}/block',
+        baseUrl: widget.baseUrl,
+        headers: {
+          'Authorization': widget.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({'is_blocked': targetBlocked}),
+      );
+      if (res.statusCode == 200) {
+        widget.onRefreshParent();
+        await _fetchDetails();
+        widget.onMessage(targetBlocked ? 'User blocked.' : 'User unblocked.');
+      } else {
+        widget.onMessage('Action failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      widget.onMessage('Network error.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _resetPassword(String userName) async {
+    final ctrl = TextEditingController();
+    final newPass = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Reset Password for $userName', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(labelText: 'New Temporary Password (min 6 chars)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF059669)),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (newPass == null || newPass.length < 6) return;
+
+    setState(() => _busy = true);
+    try {
+      final res = await liveApiPost(
+        '/api/admin/users/${widget.userId}/reset-password',
+        baseUrl: widget.baseUrl,
+        headers: {
+          'Authorization': widget.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({'new_password': newPass}),
+      );
+      if (res.statusCode == 200) {
+        widget.onMessage('Password reset for $userName.');
+      } else {
+        widget.onMessage('Reset failed (${res.statusCode}).');
+      }
+    } catch (_) {
+      widget.onMessage('Network error resetting password.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profile = (_data['profile'] as Map<String, dynamic>?) ?? {};
+    final wallet = (_data['wallet'] as Map<String, dynamic>?) ?? {};
+    final history = (_data['activity_history'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final alerts = (_data['price_alerts'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final isBlocked = profile['is_blocked'] == true;
+    final fullName = (profile['full_name'] ?? 'Customer').toString();
+
+    return DraggableScrollableSheet(
+      initialChildSize: 0.85,
+      minChildSize: 0.5,
+      maxChildSize: 0.96,
+      builder: (_, scrollCtrl) => Container(
+        decoration: const BoxDecoration(
+          color: Color(0xFFF8FAFC),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _error != null
+                ? Center(child: Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w700)))
+                : ListView(
+                    controller: scrollCtrl,
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(fullName, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kNavyPrimary)),
+                                Text(
+                                  'ID #${profile['id'] ?? ''} · ${profile['account_type'] ?? 'Guest'} · ${profile['device_id'] ?? ''}',
+                                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => Navigator.pop(context),
+                            icon: const Icon(Icons.close),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: _busy ? null : () => _resetPassword(fullName),
+                              style: FilledButton.styleFrom(backgroundColor: kNavyPrimary),
+                              icon: const Icon(Icons.key_rounded, size: 16),
+                              label: const Text('Reset Password', style: TextStyle(fontSize: 12)),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: _busy ? null : () => _toggleBlock(!isBlocked),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: isBlocked ? const Color(0xFF059669) : const Color(0xFFDC2626),
+                              ),
+                              icon: Icon(isBlocked ? Icons.check_circle_outline : Icons.block, size: 16),
+                              label: Text(isBlocked ? 'Unblock User' : 'Block User', style: const TextStyle(fontSize: 12)),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      _inspectorSectionCard(
+                        'Identity & Contact',
+                        [
+                          'Mobile: ${(profile['mobile_number'] ?? '').toString().isNotEmpty ? profile['mobile_number'] : 'Not linked'}',
+                          'Email: ${(profile['google_email'] ?? '').toString().isNotEmpty ? profile['google_email'] : 'Not linked'}',
+                          'Account Type: ${profile['account_type'] ?? 'Guest'} (${profile['login_method'] ?? 'guest'})',
+                          'Joined: ${(profile['created_at'] ?? '').toString().split('T').first}',
+                          'Last Active: ${(profile['last_active_at'] ?? '').toString().replaceAll('T', ' ').split('.').first}',
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      _inspectorSectionCard(
+                        'Wallet & Savings',
+                        [
+                          'Wallet Balance: ₹${wallet['balance'] ?? 0}',
+                          'Total Money Saved: ₹${wallet['total_money_saved'] ?? 0}',
+                          'Preferred Store: ${wallet['preferred_store'] ?? 'Auto'}',
+                          'Total Searches: ${wallet['total_searches'] ?? 0} · Store Clicks: ${wallet['deals_clicked_count'] ?? 0}',
+                          'Referrals: ${wallet['referral_count'] ?? 0} · Verified Orders: ${wallet['referred_orders_count'] ?? 0}',
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      _inspectorSectionCard(
+                        'Saved Price Drop Alerts (${alerts.length})',
+                        alerts.isEmpty
+                            ? ['No price drop alerts created yet.']
+                            : alerts
+                                .map((al) =>
+                                    '${al['query'] ?? ''} · Target ₹${al['target_price'] ?? 0} (Best ₹${al['last_best_price'] ?? 0} on ${al['last_best_platform'] ?? '-'})')
+                                .toList(),
+                      ),
+                      const SizedBox(height: 12),
+                      Text('Search & Store Click History (${history.length})',
+                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: kNavyPrimary)),
+                      const SizedBox(height: 6),
+                      if (history.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.all(14),
+                          child: Text('No searches or deal clicks recorded yet.', style: TextStyle(color: Color(0xFF64748B), fontSize: 12)),
+                        )
+                      else
+                        ...history.map((h) {
+                          final isClick = h['event_type'] == 'click';
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 6),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: const Color(0xFFE2E8F0)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: isClick ? const Color(0xFFDBEAFE) : const Color(0xFFECFDF5),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        isClick ? 'CLICK' : 'SEARCH',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w800,
+                                          color: isClick ? const Color(0xFF1E40AF) : const Color(0xFF065F46),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        (h['matched_product'] ?? '').toString().isNotEmpty
+                                            ? h['matched_product'].toString()
+                                            : (h['query'] ?? '-').toString(),
+                                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Query: ${h['query'] ?? '-'} · Store: ${(h['clicked_store'] ?? '').toString().isEmpty ? '-' : h['clicked_store']} · Pin: ${(h['pincode'] ?? '').toString().isEmpty ? '-' : h['pincode']}${(h['saved_amount'] ?? 0) > 0 ? ' · Saved ₹${h['saved_amount']}' : ''}',
+                                  style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                                ),
+                                Text(
+                                  (h['created_at'] ?? '').toString().replaceAll('T', ' ').split('.').first,
+                                  style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                    ],
+                  ),
+      ),
+    );
+  }
+
+  Widget _inspectorSectionCard(String title, List<String> lines) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavyPrimary)),
+          const SizedBox(height: 6),
+          ...lines.map((l) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(l, style: const TextStyle(fontSize: 12, color: Color(0xFF334155))),
+              )),
+        ],
+      ),
     );
   }
 }

@@ -17,9 +17,9 @@ from urllib.parse import quote, quote_plus, urlencode, urlparse
 import json
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 APP_ADS_TXT_LINE = "google.com, pub-8854269216923512, DIRECT, f08c47fec0942fa0"
@@ -167,6 +167,13 @@ class AppConfig(Base):
     # Write-Only Admin Key Overrides (Server Env Variables always take priority if set)
     rapidapi_key_db = Column(String(256), default="")
     cuelinks_api_key_db = Column(String(256), default="")
+    amazon_associate_tag = Column(String(80), default="")
+    flipkart_affiliate_id = Column(String(80), default="")
+    flipkart_affiliate_token = Column(String(160), default="")
+    meesho_affiliate_id = Column(String(80), default="")
+    myntra_affiliate_id = Column(String(80), default="")
+    jiomart_affiliate_id = Column(String(80), default="")
+    earnkaro_api_key_db = Column(String(256), default="")
     firebase_sa_json_db = Column(Text, default="")
     razorpay_key_secret_db = Column(String(256), default="")
     woohoo_api_key_db = Column(String(256), default="")
@@ -229,6 +236,8 @@ class UserWallet(Base):
     ad_share_count = Column(Integer, default=0)
     referral_count = Column(Integer, default=0)
     referred_orders_count = Column(Integer, default=0)
+    is_blocked = Column(Boolean, default=False)
+    last_active_at = Column(DateTime, nullable=True)
     last_ad_reward_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -237,7 +246,41 @@ class UserSession(Base):
     __tablename__ = "user_sessions"
     token = Column(String(80), primary_key=True, index=True)
     user_id = Column(Integer, index=True, nullable=False)
-    expires_at_ms = Column(Integer, nullable=False)
+    expires_at_ms = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class UserActivityLog(Base):
+    __tablename__ = "user_activity_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=True)
+    device_id = Column(String(40), index=True, default="")
+    mobile_number = Column(String(20), index=True, default="")
+    event_type = Column(String(24), index=True, default="search")  # "search" or "click"
+    query = Column(String(160), default="")
+    matched_product = Column(String(200), default="")
+    pincode = Column(String(12), default="")
+    clicked_store = Column(String(48), default="")
+    saved_amount = Column(Float, default=0.0)
+    target_url = Column(String(500), default="")
+    created_at = Column(DateTime, index=True, default=datetime.utcnow)
+
+
+class AdminCmsItem(Base):
+    __tablename__ = "admin_cms_items"
+    id = Column(Integer, primary_key=True, index=True)
+    section_type = Column(String(24), index=True, default="banner")  # "banner", "deal", "trending"
+    title = Column(String(160), nullable=False)
+    subtitle = Column(String(280), default="")
+    badge_text = Column(String(48), default="")
+    image_url = Column(Text, default="")
+    action_query = Column(String(160), default="")
+    action_url = Column(String(500), default="")
+    store_name = Column(String(48), default="")
+    offer_price = Column(Float, default=0.0)
+    mrp = Column(Float, default=0.0)
+    sort_order = Column(Integer, default=0)
+    is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -385,9 +428,20 @@ async def scoped_public_cors(request: Request, call_next):
 
 def ensure_schema_migrations() -> None:
     try:
+        Base.metadata.create_all(bind=engine)
+    except Exception:
+        pass
+    try:
         cols = {c["name"] for c in inspect(engine).get_columns("app_config")}
         migrations = [
             ("admin_password_hash", "ALTER TABLE app_config ADD COLUMN admin_password_hash VARCHAR(256) DEFAULT ''"),
+            ("amazon_associate_tag", "ALTER TABLE app_config ADD COLUMN amazon_associate_tag VARCHAR(80) DEFAULT ''"),
+            ("flipkart_affiliate_id", "ALTER TABLE app_config ADD COLUMN flipkart_affiliate_id VARCHAR(80) DEFAULT ''"),
+            ("flipkart_affiliate_token", "ALTER TABLE app_config ADD COLUMN flipkart_affiliate_token VARCHAR(160) DEFAULT ''"),
+            ("meesho_affiliate_id", "ALTER TABLE app_config ADD COLUMN meesho_affiliate_id VARCHAR(80) DEFAULT ''"),
+            ("myntra_affiliate_id", "ALTER TABLE app_config ADD COLUMN myntra_affiliate_id VARCHAR(80) DEFAULT ''"),
+            ("jiomart_affiliate_id", "ALTER TABLE app_config ADD COLUMN jiomart_affiliate_id VARCHAR(80) DEFAULT ''"),
+            ("earnkaro_api_key_db", "ALTER TABLE app_config ADD COLUMN earnkaro_api_key_db VARCHAR(256) DEFAULT ''"),
             ("ads_enabled", "ALTER TABLE app_config ADD COLUMN ads_enabled BOOLEAN DEFAULT TRUE"),
             (
                 "admob_app_id",
@@ -454,6 +508,8 @@ def ensure_schema_migrations() -> None:
             ("login_method", "ALTER TABLE users ADD COLUMN login_method VARCHAR(20) DEFAULT 'guest'"),
             ("preferred_store", "ALTER TABLE users ADD COLUMN preferred_store VARCHAR(40) DEFAULT ''"),
             ("total_searches", "ALTER TABLE users ADD COLUMN total_searches INTEGER DEFAULT 0"),
+            ("is_blocked", "ALTER TABLE users ADD COLUMN is_blocked BOOLEAN DEFAULT FALSE"),
+            ("last_active_at", "ALTER TABLE users ADD COLUMN last_active_at TIMESTAMP"),
         ]
         for col_name, ddl in user_migrations:
             if col_name not in user_cols:
@@ -462,6 +518,12 @@ def ensure_schema_migrations() -> None:
                         conn.execute(text(ddl))
                 except Exception:
                     pass
+        if not DATABASE_URL.startswith("sqlite"):
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE user_sessions ALTER COLUMN expires_at_ms TYPE BIGINT"))
+            except Exception:
+                pass
         coupon_cols = {c["name"] for c in inspect(engine).get_columns("promo_coupons")}
         coupon_migrations = [
             ("end_date", "ALTER TABLE promo_coupons ADD COLUMN end_date VARCHAR(40) DEFAULT ''"),
@@ -484,7 +546,9 @@ def init_db() -> None:
     try:
         cfg = db.query(AppConfig).first()
         if not cfg:
-            db.add(AppConfig())
+            cfg = AppConfig()
+            db.add(cfg)
+            db.flush()
         else:
             # Auto-upgrade legacy Google test IDs or blanks to live production AdMob IDs
             if not (cfg.admob_app_id or "").strip() or (cfg.admob_app_id or "").strip() in LEGACY_TEST_ADMOB_IDS:
@@ -631,21 +695,34 @@ def init_db() -> None:
                     )
                 )
 
-            for food_name, food_url, food_eta, food_color in (
-                ("Swiggy", "https://www.swiggy.com/search?query=", "25–35 mins", "#FC8019"),
-                ("Zomato", "https://www.zomato.com/search?q=", "25–40 mins", "#E23744"),
+            for extra_name, extra_cat, extra_url, extra_eta, extra_color in (
+                ("Swiggy", "food", "https://www.swiggy.com/search?query=", "25–35 mins", "#FC8019"),
+                ("Zomato", "food", "https://www.zomato.com/search?q=", "25–40 mins", "#E23744"),
+                ("JioMart", "grocery", "https://www.jiomart.com/search/", "2-4 Hours", "#0078AD"),
+                ("Ajio", "fashion", "https://www.ajio.com/search/?text=", "2-4 Days", "#2C4152"),
+                ("Croma", "electronics", "https://www.croma.com/searchB?q=", "1-2 Days", "#12B886"),
+                ("Reliance Digital", "electronics", "https://www.reliancedigital.in/search?q=", "1-3 Days", "#E42529"),
             ):
-                if not db.query(MarketplaceStore).filter(MarketplaceStore.name == food_name).first():
+                if not db.query(MarketplaceStore).filter(MarketplaceStore.name == extra_name).first():
                     db.add(
                         MarketplaceStore(
-                            name=food_name,
-                            category="food",
-                            base_search_url=food_url,
-                            eta_label=food_eta,
-                            brand_color=food_color,
+                            name=extra_name,
+                            category=extra_cat,
+                            base_search_url=extra_url,
+                            eta_label=extra_eta,
+                            brand_color=extra_color,
                             is_active=True,
                         )
                     )
+
+        # Seed default fallback Admin credential only when no ENV password or DB hash exists
+        try:
+            env_admin_pw = os.getenv("ADMIN_PASSWORD", "").strip()
+            fallback_pw = os.getenv("ADMIN_FALLBACK_PASSWORD", "Jhatpat@2026").strip()
+            if cfg and not env_admin_pw and not (cfg.admin_password_hash or "").strip() and fallback_pw:
+                cfg.admin_password_hash = hash_admin_password(fallback_pw)
+        except Exception:
+            pass
 
         # Purge ALL legacy hardcoded fake vouchers, fake promo codes (BLINKUPI50 etc.),
         # legacy coupon scratch claims, and placeholder flash deals cleanly on startup
@@ -670,9 +747,6 @@ def init_db() -> None:
         db.close()
 
 
-init_db()
-
-
 # ---------------------------------------------------------------------------
 # Security, Secret Resolution & SSRF Helpers
 # ---------------------------------------------------------------------------
@@ -689,6 +763,9 @@ def hash_admin_password(password: str) -> str:
     return f"{salt.hex()}:{dk.hex()}"
 
 
+init_db()
+
+
 def verify_admin_password_hash(password: str, stored_hash: str) -> bool:
     if not stored_hash or ":" not in stored_hash:
         return False
@@ -702,9 +779,26 @@ def verify_admin_password_hash(password: str, stored_hash: str) -> bool:
         return False
 
 
+ADMIN_SESSION_COOKIE_NAME = "jhatpat_admin_token"
+ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
+
+
+def admin_username_matches(submitted: Optional[str], expected_user: str) -> bool:
+    clean = (submitted or "").strip().lower()
+    if not clean:
+        return False
+    allowed = {expected_user.strip().lower()}
+    admin_email = os.getenv("ADMIN_EMAIL", "akashtyagi534@gmail.com").strip().lower()
+    if admin_email:
+        allowed.add(admin_email)
+    if expected_user.strip().lower() == "admin":
+        allowed.add("admin@jhatpatcompare.com")
+    return any(secrets.compare_digest(clean.encode("utf-8"), candidate.encode("utf-8")) for candidate in allowed)
+
+
 def get_active_admin_secret() -> tuple[str, str, str]:
     """Returns (expected_username, env_password, db_password_hash)."""
-    expected_user = os.getenv("ADMIN_USERNAME", "admin")
+    expected_user = os.getenv("ADMIN_USERNAME", "admin").strip() or "admin"
     env_pass = os.getenv("ADMIN_PASSWORD", "").strip()
     if env_pass:
         return expected_user, env_pass, ""
@@ -718,16 +812,23 @@ def get_active_admin_secret() -> tuple[str, str, str]:
 
 
 def check_admin_password(password: str, env_pass: str, stored_hash: str) -> bool:
-    if env_pass:
-        return secrets.compare_digest(password.encode("utf-8"), env_pass.encode("utf-8"))
-    if stored_hash:
-        return verify_admin_password_hash(password, stored_hash)
+    raw = password or ""
+    candidates = [raw]
+    stripped = raw.strip()
+    if stripped and stripped != raw:
+        candidates.append(stripped)
+    for pw in candidates:
+        if env_pass and secrets.compare_digest(pw.encode("utf-8"), env_pass.encode("utf-8")):
+            return True
+        if not env_pass and stored_hash and verify_admin_password_hash(pw, stored_hash):
+            return True
     return False
 
 
 def create_admin_session_token(username: str, signing_material: str) -> str:
-    exp = int(time.time()) + 86400
-    payload = f"{username}:{exp}"
+    exp = int(time.time()) + ADMIN_SESSION_TTL_SECONDS
+    norm_user = (username or "admin").strip().lower()
+    payload = f"{norm_user}:{exp}"
     sig = hmac.new(signing_material.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     raw = f"{payload}:{sig}".encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii")
@@ -742,7 +843,7 @@ def verify_admin_session_token(token: str, expected_user: str, signing_material:
         user, exp_str, sig = parts
         if int(exp_str) < int(time.time()):
             return False
-        if not secrets.compare_digest(user.encode("utf-8"), expected_user.encode("utf-8")):
+        if not admin_username_matches(user, expected_user):
             return False
         expected_sig = hmac.new(
             signing_material.encode("utf-8"), f"{user}:{exp_str}".encode("utf-8"), hashlib.sha256
@@ -750,6 +851,45 @@ def verify_admin_session_token(token: str, expected_user: str, signing_material:
         return hmac.compare_digest(sig, expected_sig)
     except Exception:
         return False
+
+
+def try_verify_admin(
+    request: Request,
+    credentials: Optional[HTTPBasicCredentials] = None,
+) -> Optional[str]:
+    expected_user, env_pass, stored_hash = get_active_admin_secret()
+    signing_material = env_pass or stored_hash
+    if not signing_material:
+        return None
+
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token and verify_admin_session_token(token, expected_user, signing_material):
+            return expected_user
+        return None
+
+    cookie_token = (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+    if cookie_token and verify_admin_session_token(cookie_token, expected_user, signing_material):
+        return expected_user
+
+    if credentials is not None:
+        user_ok = admin_username_matches(credentials.username, expected_user)
+        pass_ok = check_admin_password(credentials.password, env_pass, stored_hash)
+        if user_ok and pass_ok:
+            return (credentials.username or expected_user).strip().lower()
+
+    if auth_header.lower().startswith("basic "):
+        try:
+            raw_b64 = auth_header[6:].strip()
+            decoded = base64.b64decode(raw_b64).decode("utf-8")
+            if ":" in decoded:
+                u, p = decoded.split(":", 1)
+                if admin_username_matches(u, expected_user) and check_admin_password(p, env_pass, stored_hash):
+                    return u.strip().lower()
+        except Exception:
+            pass
+    return None
 
 
 def verify_admin(
@@ -764,26 +904,20 @@ def verify_admin(
             detail="Admin password not configured yet. Set ADMIN_PASSWORD in Render or complete one-time setup in the app.",
         )
 
+    authed = try_verify_admin(request, credentials)
+    if authed:
+        return authed
+
     auth_header = request.headers.get("authorization", "").strip()
     if auth_header.lower().startswith("bearer "):
-        token = auth_header[7:].strip()
-        if verify_admin_session_token(token, expected_user, signing_material):
-            return expected_user
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin session expired or invalid. Please log in again.",
         )
 
-    if credentials is not None:
-        user_ok = secrets.compare_digest(credentials.username.encode("utf-8"), expected_user.encode("utf-8"))
-        pass_ok = check_admin_password(credentials.password, env_pass, stored_hash)
-        if user_ok and pass_ok:
-            return credentials.username
-
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid admin credentials.",
-        headers={"WWW-Authenticate": "Basic"},
+        detail="Invalid admin username or password.",
     )
 
 
@@ -848,16 +982,56 @@ def _resolve_cuelinks_pub_id(cfg: Optional[AppConfig] = None) -> str:
     return os.getenv("CUELINKS_PUB_ID", "").strip()
 
 
+def _apply_store_affiliate_tags(target_url: str, cfg: Optional[AppConfig]) -> str:
+    """Injects configured direct store affiliate tags (Amazon/Flipkart/Meesho/Myntra/JioMart)."""
+    if not cfg or not is_safe_http_url(target_url):
+        return target_url
+    try:
+        from urllib.parse import parse_qsl, urlunparse
+        parsed = urlparse(target_url)
+        host = (parsed.netloc or "").lower()
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        changed = False
+        amz_tag = (getattr(cfg, "amazon_associate_tag", "") or os.getenv("AMAZON_ASSOCIATE_TAG", "")).strip()
+        fk_aff = (getattr(cfg, "flipkart_affiliate_id", "") or os.getenv("FLIPKART_AFFILIATE_ID", "")).strip()
+        meesho_aff = (getattr(cfg, "meesho_affiliate_id", "") or os.getenv("MEESHO_AFFILIATE_ID", "")).strip()
+        myntra_aff = (getattr(cfg, "myntra_affiliate_id", "") or os.getenv("MYNTRA_AFFILIATE_ID", "")).strip()
+        jiomart_aff = (getattr(cfg, "jiomart_affiliate_id", "") or os.getenv("JIOMART_AFFILIATE_ID", "")).strip()
+
+        if "amazon." in host and amz_tag and not params.get("tag"):
+            params["tag"] = amz_tag
+            changed = True
+        elif "flipkart." in host and fk_aff and not params.get("affid"):
+            params["affid"] = fk_aff
+            changed = True
+        elif "meesho." in host and meesho_aff and not params.get("utm_source"):
+            params["utm_source"] = meesho_aff
+            changed = True
+        elif "myntra." in host and myntra_aff and not params.get("utm_source"):
+            params["utm_source"] = myntra_aff
+            changed = True
+        elif "jiomart." in host and jiomart_aff and not params.get("utm_source"):
+            params["utm_source"] = jiomart_aff
+            changed = True
+
+        if not changed:
+            return target_url
+        return urlunparse(parsed._replace(query=urlencode(params)))
+    except Exception:
+        return target_url
+
+
 def wrap_cuelinks_affiliate_url(target_url: str, cfg: AppConfig) -> str:
-    """Wraps every outgoing store link in Cuelinks redirector so 100% of orders credit commission."""
+    """Applies store affiliate tags and wraps outgoing store links in Cuelinks redirector."""
     if not is_safe_http_url(target_url):
         return ""
+    tagged_url = _apply_store_affiliate_tags(target_url, cfg)
     pub_id = _resolve_cuelinks_pub_id(cfg)
     if not pub_id:
-        return target_url
-    if "linksredirect.com" in target_url:
-        return target_url
-    encoded = quote(target_url, safe="")
+        return tagged_url
+    if "linksredirect.com" in tagged_url:
+        return tagged_url
+    encoded = quote(tagged_url, safe="")
     return f"https://linksredirect.com/?cid={quote_plus(pub_id)}&source=linkkit&url={encoded}"
 
 
@@ -5878,11 +6052,13 @@ async def compare_products(
             clean_preferred = authed_user.preferred_store
         if authed_user:
             authed_user.total_searches = (authed_user.total_searches or 0) + 1
+            authed_user.last_active_at = datetime.utcnow()
             db.commit()
         elif device_id and DEVICE_ID_PATTERN.match(device_id.strip()):
             u_dev = db.query(UserWallet).filter(UserWallet.device_id == device_id.strip()).first()
             if u_dev:
                 u_dev.total_searches = (u_dev.total_searches or 0) + 1
+                u_dev.last_active_at = datetime.utcnow()
                 if not clean_preferred and u_dev.preferred_store:
                     clean_preferred = u_dev.preferred_store
                 db.commit()
@@ -5942,9 +6118,19 @@ async def compare_products(
                     item["is_cheapest"] = False
                     item["cheapest_save_amount"] = item["savings"]
 
+            matched_food = food_results[0]["product_name"] if food_results else clean_q
+            record_user_activity_log_py(
+                db,
+                user=authed_user,
+                device_id=device_id,
+                event_type="search",
+                query=clean_q,
+                matched_product=str(matched_food or "")[:200],
+                pincode=clean_pin,
+            )
             return {
                 "query": clean_q,
-                "matched_product": food_results[0]["product_name"] if food_results else clean_q,
+                "matched_product": matched_food,
                 "canonical_image_url": food_results[0]["image_url"] if food_results else None,
                 "pincode": clean_pin,
                 "category": "food",
@@ -6403,9 +6589,19 @@ async def compare_products(
 
         no_exact_match = len(results) == 0
         live_stores_count = sum(1 for r in results if r.get("is_live_price"))
+        matched_title = matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else None)
+        record_user_activity_log_py(
+            db,
+            user=authed_user,
+            device_id=device_id,
+            event_type="search",
+            query=clean_q,
+            matched_product=str(matched_title or "")[:200],
+            pincode=clean_pin,
+        )
         return {
             "query": clean_q,
-            "matched_product": matched_seed["title"] if matched_seed else (results[0]["product_name"] if results else None),
+            "matched_product": matched_title,
             "pack_size": canonical_pack_size,
             "canonical_image_url": canonical_image,
             "preferred_store": clean_preferred,
@@ -7121,6 +7317,11 @@ async def claim_scratch_card(request: Request):
 async def track_user_saving(request: Request):
     body = await request.json()
     clean_dev = str(body.get("device_id") or "").strip()
+    platform = str(body.get("platform") or body.get("clicked_store") or body.get("store") or "").strip()[:48]
+    query_txt = str(body.get("query") or "").strip()[:160]
+    product_txt = str(body.get("product_name") or "").strip()[:200]
+    pincode_txt = str(body.get("pincode") or "").strip()[:12]
+    target_url = str(body.get("url") or body.get("affiliate_url") or "").strip()[:500]
     try:
         raw_val = body.get("saved_amount") if body.get("saved_amount") is not None else body.get("saving_amount")
         saved = max(0.0, min(25000.0, round(float(raw_val or 0), 2)))
@@ -7144,10 +7345,112 @@ async def track_user_saving(request: Request):
             db.flush()
         user.total_money_saved = round((user.total_money_saved or 0.0) + saved, 2)
         user.deals_clicked_count = (user.deals_clicked_count or 0) + 1
+        user.last_active_at = datetime.utcnow()
+        if platform and not user.preferred_store:
+            user.preferred_store = platform[:40]
         db.commit()
+        record_user_activity_log_py(
+            db,
+            user=user,
+            device_id=effective_dev,
+            event_type="click",
+            query=query_txt or product_txt or platform,
+            matched_product=product_txt,
+            pincode=pincode_txt,
+            clicked_store=platform,
+            saved_amount=saved,
+            target_url=target_url,
+        )
         return {
             "total_money_saved": user.total_money_saved,
             "deals_clicked_count": user.deals_clicked_count,
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/track-click")
+async def track_store_click_py(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    clean_dev = str(body.get("device_id") or "").strip()
+    store_name = str(body.get("clicked_store") or body.get("platform") or body.get("store") or "").strip()[:48]
+    query_txt = str(body.get("query") or "").strip()[:160]
+    product_txt = str(body.get("product_name") or "").strip()[:200]
+    pincode_txt = str(body.get("pincode") or "").strip()[:12]
+    target_url = str(body.get("url") or body.get("affiliate_url") or "").strip()[:500]
+    try:
+        saved = max(0.0, min(25000.0, round(float(body.get("saved_amount") or 0), 2)))
+    except Exception:
+        saved = 0.0
+    db = SessionLocal()
+    try:
+        authed = resolve_authenticated_user_py(request, db)
+        user = authed or (
+            db.query(UserWallet).filter(UserWallet.device_id == clean_dev).first()
+            if DEVICE_ID_PATTERN.match(clean_dev)
+            else None
+        )
+        if user:
+            user.deals_clicked_count = (user.deals_clicked_count or 0) + 1
+            user.last_active_at = datetime.utcnow()
+            db.commit()
+        record_user_activity_log_py(
+            db,
+            user=user,
+            device_id=user.device_id if user else clean_dev,
+            event_type="click",
+            query=query_txt or product_txt or store_name,
+            matched_product=product_txt,
+            pincode=pincode_txt,
+            clicked_store=store_name,
+            saved_amount=saved,
+            target_url=target_url,
+        )
+        return {"status": "ok"}
+    finally:
+        db.close()
+
+
+def _serialize_cms_item(item: AdminCmsItem) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "section_type": item.section_type or "banner",
+        "title": item.title or "",
+        "subtitle": item.subtitle or "",
+        "badge_text": item.badge_text or "",
+        "image_url": item.image_url or "",
+        "action_query": item.action_query or "",
+        "action_url": item.action_url or "",
+        "store_name": item.store_name or "",
+        "offer_price": item.offer_price or 0.0,
+        "mrp": item.mrp or 0.0,
+        "sort_order": item.sort_order or 0,
+        "is_active": bool(item.is_active),
+        "created_at": item.created_at.isoformat() if item.created_at else "",
+    }
+
+
+@app.get("/api/cms")
+def public_cms_feed():
+    db = SessionLocal()
+    try:
+        items = (
+            db.query(AdminCmsItem)
+            .filter(AdminCmsItem.is_active == True)
+            .order_by(AdminCmsItem.sort_order.asc(), AdminCmsItem.id.desc())
+            .all()
+        )
+        serialized = [_serialize_cms_item(i) for i in items]
+        return {
+            "banners": [i for i in serialized if i["section_type"] == "banner"],
+            "deals": [i for i in serialized if i["section_type"] == "deal"],
+            "trending": [i for i in serialized if i["section_type"] == "trending"],
+            "items": serialized,
         }
     finally:
         db.close()
@@ -7503,6 +7806,90 @@ def request_withdrawal(request: Request, device_id: str = Form(...), upi_id: str
         db.close()
 
 
+ADMIN_LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>JhatpatCompare — Master Admin Login</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: linear-gradient(135deg, #0A1E3D 0%, #102D5A 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; color: #0F172A; }
+    .login-card { width: 100%; max-width: 420px; background: #fff; border-radius: 18px; padding: 28px; box-shadow: 0 24px 48px rgba(0,0,0,0.28); }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .pill { background: #F7C948; color: #0A1E3D; font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 6px; }
+    h1 { margin: 0; font-size: 21px; color: #0A1E3D; }
+    .sub { font-size: 13px; color: #64748B; margin-bottom: 20px; }
+    label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 5px; }
+    input { width: 100%; padding: 11px 12px; border: 1px solid #CBD5E1; border-radius: 10px; font-size: 14px; background: #F8FAFC; margin-bottom: 14px; }
+    input:focus { outline: none; border-color: #059669; background: #fff; }
+    .err { display: none; background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
+    button { width: 100%; background: #059669; color: #fff; border: none; padding: 12px 16px; border-radius: 10px; font-weight: 700; font-size: 14px; cursor: pointer; }
+    button:hover { background: #047857; }
+    button:disabled { opacity: 0.65; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="login-card">
+    <div class="brand">
+      <h1>JhatpatCompare Admin</h1>
+      <span class="pill">MASTER</span>
+    </div>
+    <div class="sub">Sign in with your Admin username or email to access Analytics, Affiliates, CMS &amp; Client Inspector.</div>
+    <div id="login-err" class="err"></div>
+    <form id="admin-login-form" onsubmit="return submitAdminLogin(event)">
+      <label>Admin Username or Email</label>
+      <input type="text" id="adm_user" value="admin" autocomplete="username" required />
+      <label>Admin Password</label>
+      <input type="password" id="adm_pass" placeholder="Enter admin password" autocomplete="current-password" required />
+      <button type="submit" id="adm_btn">Sign In to Master Admin</button>
+    </form>
+  </div>
+  <script>
+    function showLoginErr(msg) {
+      const el = document.getElementById('login-err');
+      el.textContent = msg || 'Login failed.';
+      el.style.display = 'block';
+    }
+    async function submitAdminLogin(e) {
+      e.preventDefault();
+      const btn = document.getElementById('adm_btn');
+      const err = document.getElementById('login-err');
+      err.style.display = 'none';
+      const username = (document.getElementById('adm_user').value || '').trim().toLowerCase() || 'admin';
+      const password = document.getElementById('adm_pass').value || '';
+      if (!password.trim()) { showLoginErr('Please enter your admin password.'); return false; }
+      btn.disabled = true;
+      btn.textContent = 'Signing in...';
+      try {
+        const resp = await fetch('/api/admin/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: username, password: password })
+        });
+        const data = await resp.json().catch(function() { return {}; });
+        if (!resp.ok) {
+          showLoginErr(data.detail || ('Login failed (HTTP ' + resp.status + ').'));
+          return false;
+        }
+        if (data.token) {
+          try { localStorage.setItem('jhatpat_admin_token', data.token); } catch (_) {}
+          try { localStorage.setItem('jhatpat_admin_user', username); } catch (_) {}
+        }
+        window.location.href = '/admin';
+      } catch (ex) {
+        showLoginErr('Could not connect to server: ' + ex.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sign In to Master Admin';
+      }
+      return false;
+    }
+  </script>
+</body>
+</html>"""
+
 ADMIN_DASHBOARD_EXTRA_JS = """
 <script>
 function badgeForStatus(status, customLabel) {
@@ -7523,6 +7910,308 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function adminAuthHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  try {
+    const tok = localStorage.getItem('jhatpat_admin_token');
+    if (tok && !h['Authorization']) h['Authorization'] = 'Bearer ' + tok;
+  } catch (_) {}
+  return h;
+}
+
+function switchAdminTab(tabName) {
+  const panels = document.querySelectorAll('.admin-tab-panel');
+  const btns = document.querySelectorAll('.admin-tab-btn');
+  if (tabName === 'all') {
+    panels.forEach(function(p) { p.style.display = 'block'; });
+  } else {
+    panels.forEach(function(p) {
+      p.style.display = (p.getAttribute('data-tab') === tabName) ? 'block' : 'none';
+    });
+  }
+  btns.forEach(function(b) {
+    if (b.getAttribute('data-tab') === tabName) {
+      b.style.background = '#059669';
+      b.style.color = '#ffffff';
+      b.style.borderColor = '#059669';
+    } else {
+      b.style.background = '#ffffff';
+      b.style.color = '#334155';
+      b.style.borderColor = '#cbd5e1';
+    }
+  });
+  try { localStorage.setItem('jhatpat_admin_active_tab', tabName); } catch (_) {}
+}
+
+let _OVERVIEW_CACHE = null;
+
+async function loadAdminOverviewData() {
+  try {
+    const resp = await fetch('/api/admin/overview', {
+      credentials: 'same-origin',
+      headers: adminAuthHeaders()
+    });
+    if (resp.status === 401) {
+      try { localStorage.removeItem('jhatpat_admin_token'); } catch (_) {}
+      return;
+    }
+    if (!resp.ok) return;
+    const data = await resp.json();
+    _OVERVIEW_CACHE = data;
+    renderAnalyticsOverview(data.analytics || {});
+    renderLeadsTable(data.leads || []);
+    renderCmsTable(data.cms_items || []);
+  } catch (err) {
+    console.error('Overview load failed:', err);
+  }
+}
+
+function renderAnalyticsOverview(a) {
+  const setTxt = function(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+  setTxt('kpi-reg-users', a.total_registered_users || 0);
+  setTxt('kpi-guest-users', (a.total_guest_users || 0) + ' Guest Devices');
+  setTxt('kpi-daily-searches', a.daily_active_searches || 0);
+  setTxt('kpi-total-searches', (a.total_searches_all_time || 0) + ' Total Searches');
+  setTxt('kpi-aff-clicks', a.total_affiliate_clicks || 0);
+  setTxt('kpi-active-alerts', a.active_price_drop_alerts || 0);
+  const topEl = document.getElementById('kpi-top-products');
+  if (topEl) {
+    const items = a.most_compared_products || [];
+    if (!items.length) {
+      topEl.innerHTML = '<div class="empty" style="padding:10px;">No search logs recorded yet.</div>';
+    } else {
+      topEl.innerHTML = '<table><thead><tr><th>Product / Query</th><th>Searches</th></tr></thead><tbody>'
+        + items.map(function(it) {
+            return '<tr><td><strong>' + escapeHtml(it.query) + '</strong></td><td class="mono">' + escapeHtml(it.count) + '</td></tr>';
+          }).join('')
+        + '</tbody></table>';
+    }
+  }
+}
+
+function renderLeadsTable(leads) {
+  const tbody = document.getElementById('leads-tbody');
+  if (!tbody) return;
+  const q = ((document.getElementById('leads-search-input') || {}).value || '').trim().toLowerCase();
+  const filtered = (leads || []).filter(function(u) {
+    if (!q) return true;
+    const hay = [u.full_name, u.mobile_number, u.google_email, u.device_id, u.referral_code, u.preferred_store].join(' ').toLowerCase();
+    return hay.indexOf(q) !== -1;
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">No matching users found.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.map(function(u) {
+    const blockedBadge = u.is_blocked
+      ? '<span style="background:#fee2e2;color:#991b1b;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">BLOCKED</span>'
+      : '<span style="background:#dcfce7;color:#166534;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">ACTIVE</span>';
+    return '<tr style="cursor:pointer;" onclick="openClientInspector(' + u.id + ')">'
+      + '<td><strong>' + escapeHtml(u.full_name || 'Guest') + '</strong><div class="sub">' + escapeHtml(u.account_type || 'Guest') + ' · ' + blockedBadge + '</div></td>'
+      + '<td class="mono">' + escapeHtml(u.mobile_number || u.google_email || u.device_id) + '</td>'
+      + '<td class="mono">₹' + Number(u.balance || 0).toFixed(0) + '</td>'
+      + '<td class="mono" style="color:#059669;font-weight:700;">₹' + Number(u.total_money_saved || 0).toFixed(0) + '</td>'
+      + '<td class="mono">' + (u.total_searches || 0) + ' / ' + (u.deals_clicked_count || 0) + '</td>'
+      + '<td>' + escapeHtml(u.preferred_store || 'Auto') + '</td>'
+      + '<td class="mono">' + escapeHtml((u.last_active_at || u.created_at || '').slice(0, 10)) + '</td>'
+      + '<td><button type="button" class="btn-sm" onclick="event.stopPropagation();openClientInspector(' + u.id + ')">Inspect</button></td>'
+      + '</tr>';
+  }).join('');
+}
+
+async function openClientInspector(userId) {
+  const modal = document.getElementById('client-inspector-modal');
+  const body = document.getElementById('client-inspector-body');
+  if (!modal || !body) return;
+  modal.style.display = 'flex';
+  body.innerHTML = '<div class="empty">Loading full Client Profile &amp; Activity History...</div>';
+  try {
+    const resp = await fetch('/api/admin/users/' + userId + '/details', {
+      credentials: 'same-origin',
+      headers: adminAuthHeaders()
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.detail || ('HTTP ' + resp.status));
+    const p = d.profile || {};
+    const w = d.wallet || {};
+    const hist = d.activity_history || [];
+    const alerts = d.price_alerts || [];
+    const blockBtnLabel = p.is_blocked ? 'Unblock Account' : 'Block Account';
+    const blockBtnClass = p.is_blocked ? 'btn-sm' : 'btn-sm btn-red';
+
+    const histRows = hist.length
+      ? hist.map(function(h) {
+          const isClick = h.event_type === 'click';
+          const badge = isClick
+            ? '<span style="background:#dbeafe;color:#1e40af;padding:2px 6px;border-radius:6px;font-size:11px;font-weight:700;">CLICK</span>'
+            : '<span style="background:#ecfdf5;color:#065f46;padding:2px 6px;border-radius:6px;font-size:11px;font-weight:700;">SEARCH</span>';
+          return '<tr>'
+            + '<td class="mono" style="font-size:11px;">' + escapeHtml((h.created_at || '').replace('T', ' ').slice(0, 16)) + '</td>'
+            + '<td>' + badge + '</td>'
+            + '<td><strong>' + escapeHtml(h.matched_product || h.query || '-') + '</strong>' + (h.query && h.matched_product && h.query !== h.matched_product ? '<div class="sub">Query: ' + escapeHtml(h.query) + '</div>' : '') + '</td>'
+            + '<td>' + escapeHtml(h.clicked_store || '-') + '</td>'
+            + '<td class="mono">' + escapeHtml(h.pincode || '-') + '</td>'
+            + '<td class="mono">' + (h.saved_amount > 0 ? ('₹' + Number(h.saved_amount).toFixed(0)) : '-') + '</td>'
+            + '</tr>';
+        }).join('')
+      : '<tr><td colspan="6" class="empty">No search or store click events recorded for this user yet.</td></tr>';
+
+    const alertRows = alerts.length
+      ? alerts.map(function(al) {
+          return '<li><strong>' + escapeHtml(al.query) + '</strong> · Target: ₹' + Number(al.target_price || 0).toFixed(0) + ' · Last Best: ₹' + Number(al.last_best_price || 0).toFixed(0) + ' (' + escapeHtml(al.last_best_platform || '-') + ')</li>';
+        }).join('')
+      : '<li class="sub">No saved price alerts.</li>';
+
+    body.innerHTML = ''
+      + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;border-bottom:1px solid #e2e8f0;padding-bottom:12px;margin-bottom:14px;">'
+      + '<div><h2 style="margin:0;">' + escapeHtml(p.full_name) + '</h2><div class="sub">ID #' + p.id + ' · ' + escapeHtml(p.account_type) + ' · Device: ' + escapeHtml(p.device_id) + '</div></div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
+      + '<button type="button" class="' + blockBtnClass + '" onclick="toggleBlockUser(' + p.id + ', ' + (!p.is_blocked) + ')">' + blockBtnLabel + '</button>'
+      + '<button type="button" class="btn-sm" style="background:#0f172a;" onclick="promptResetUserPw(' + p.id + ')">Reset Password</button>'
+      + '</div></div>'
+      + '<div class="grid" style="margin-bottom:16px;">'
+      + '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;"><strong>Identity &amp; Contact</strong><div style="font-size:12.5px;margin-top:6px;line-height:1.6;">Mobile: <strong class="mono">' + escapeHtml(p.mobile_number || 'Not linked') + '</strong><br/>Email: <strong>' + escapeHtml(p.google_email || 'None') + '</strong><br/>Joined: <span class="mono">' + escapeHtml((p.created_at || '').slice(0, 16)) + '</span><br/>Last Active: <span class="mono">' + escapeHtml((p.last_active_at || '').slice(0, 16)) + '</span></div></div>'
+      + '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;"><strong>Wallet &amp; Savings</strong><div style="font-size:12.5px;margin-top:6px;line-height:1.6;">Wallet Balance: <strong>₹' + Number(w.balance || 0).toFixed(2) + '</strong><br/>Total Saved: <strong style="color:#059669;">₹' + Number(w.total_money_saved || 0).toFixed(2) + '</strong><br/>Preferred Store: <strong>' + escapeHtml(w.preferred_store || 'Auto') + '</strong><br/>Searches: <strong>' + (w.total_searches || 0) + '</strong> · Clicks: <strong>' + (w.deals_clicked_count || 0) + '</strong></div></div>'
+      + '</div>'
+      + '<div style="margin-bottom:14px;"><strong>Saved Price Drop Alerts (' + alerts.length + ')</strong><ul style="margin:6px 0 0 18px;font-size:12.5px;">' + alertRows + '</ul></div>'
+      + '<div><strong>Complete Search &amp; Store Click History (' + hist.length + ')</strong>'
+      + '<div style="max-height:300px;overflow:auto;border:1px solid #e2e8f0;border-radius:10px;margin-top:6px;">'
+      + '<table style="margin-top:0;"><thead><tr><th>Time (UTC)</th><th>Type</th><th>Product / Query</th><th>Clicked Store</th><th>Pincode</th><th>Saved</th></tr></thead><tbody>' + histRows + '</tbody></table>'
+      + '</div></div>';
+  } catch (err) {
+    body.innerHTML = '<div style="color:#dc2626;padding:16px;">Failed to load user inspector: ' + escapeHtml(err.message) + '</div>';
+  }
+}
+
+function closeClientInspector() {
+  const modal = document.getElementById('client-inspector-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function promptResetUserPw(userId) {
+  const npw = window.prompt('Enter new temporary password (6-72 chars):');
+  if (!npw || npw.trim().length < 6) {
+    if (npw !== null) alert('Password must be at least 6 characters.');
+    return;
+  }
+  const resp = await fetch('/api/admin/users/' + userId + '/reset-password', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ new_password: npw.trim() })
+  });
+  const d = await resp.json().catch(function() { return {}; });
+  alert(d.message || d.detail || ('HTTP ' + resp.status));
+  if (resp.ok) openClientInspector(userId);
+}
+
+async function toggleBlockUser(userId, targetBlocked) {
+  const resp = await fetch('/api/admin/users/' + userId + '/block', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ is_blocked: !!targetBlocked })
+  });
+  const d = await resp.json().catch(function() { return {}; });
+  if (!resp.ok) { alert(d.detail || 'Action failed'); return; }
+  await loadAdminOverviewData();
+  openClientInspector(userId);
+}
+
+function renderCmsTable(items) {
+  const tbody = document.getElementById('cms-tbody');
+  if (!tbody) return;
+  if (!items || !items.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">No CMS banners, deals, or trending items yet. Add one above!</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map(function(it) {
+    return '<tr>'
+      + '<td><strong>' + escapeHtml((it.section_type || 'banner').toUpperCase()) + '</strong></td>'
+      + '<td><strong>' + escapeHtml(it.title) + '</strong><div class="sub">' + escapeHtml(it.subtitle || '') + '</div></td>'
+      + '<td>' + escapeHtml(it.store_name || '-') + ' · ' + escapeHtml(it.badge_text || '') + '</td>'
+      + '<td class="mono">' + (it.offer_price > 0 ? ('₹' + Number(it.offer_price).toFixed(0)) : '-') + '</td>'
+      + '<td><button type="button" class="btn-sm" onclick="toggleCmsActive(' + it.id + ', ' + (!it.is_active) + ')">' + (it.is_active ? 'ON (Active)' : 'OFF (Hidden)') + '</button></td>'
+      + '<td><button type="button" class="btn-sm btn-red" onclick="deleteCmsItem(' + it.id + ')">Delete</button></td>'
+      + '</tr>';
+  }).join('');
+}
+
+async function createCmsItem(e) {
+  e.preventDefault();
+  const f = e.target;
+  const st = document.getElementById('cms-status-msg');
+  const payload = {
+    section_type: f.section_type.value,
+    title: f.title.value.trim(),
+    subtitle: f.subtitle.value.trim(),
+    badge_text: f.badge_text.value.trim(),
+    store_name: f.store_name.value.trim(),
+    offer_price: parseFloat(f.offer_price.value || '0') || 0,
+    mrp: parseFloat(f.mrp.value || '0') || 0,
+    image_url: f.image_url.value.trim(),
+    action_query: f.action_query.value.trim(),
+    action_url: f.action_url.value.trim(),
+    sort_order: parseInt(f.sort_order.value || '0', 10) || 0,
+    is_active: true
+  };
+  const resp = await fetch('/api/admin/cms', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  const d = await resp.json().catch(function() { return {}; });
+  if (st) st.textContent = d.message || d.detail || 'Saved!';
+  if (resp.ok) { f.reset(); loadAdminOverviewData(); }
+  return false;
+}
+
+async function toggleCmsActive(id, nextState) {
+  await fetch('/api/admin/cms/' + id, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ is_active: !!nextState })
+  });
+  loadAdminOverviewData();
+}
+
+async function deleteCmsItem(id) {
+  if (!confirm('Delete this CMS item?')) return;
+  await fetch('/api/admin/cms/' + id, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders()
+  });
+  loadAdminOverviewData();
+}
+
+async function sendBroadcastPush(e) {
+  e.preventDefault();
+  const f = e.target;
+  const st = document.getElementById('broadcast-status-msg');
+  if (st) st.textContent = 'Sending push notification...';
+  const resp = await fetch('/api/admin/notifications/broadcast', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      title: f.title.value.trim(),
+      message: f.message.value.trim(),
+      deep_link_query: f.deep_link_query.value.trim(),
+      category: f.category.value
+    })
+  });
+  const d = await resp.json().catch(function() { return {}; });
+  if (st) st.textContent = d.message || d.detail || ('HTTP ' + resp.status);
+  if (resp.ok) f.reset();
+  return false;
+}
+
 async function runLiveHealthCheck() {
   const btn = document.getElementById('btn-run-health');
   const summaryEl = document.getElementById('health-summary-pill');
@@ -7533,7 +8222,7 @@ async function runLiveHealthCheck() {
 
   if (btn) { btn.disabled = true; btn.textContent = 'Running Live Check...'; }
   try {
-    const resp = await fetch('/api/admin/system-health?run_live=true', { credentials: 'same-origin' });
+    const resp = await fetch('/api/admin/system-health?run_live=true', { credentials: 'same-origin', headers: adminAuthHeaders() });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
 
@@ -7609,6 +8298,7 @@ async function uploadMaintenancePhoto(inputEl) {
     const resp = await fetch('/api/admin/maintenance/upload-image', {
       method: 'POST',
       credentials: 'same-origin',
+      headers: adminAuthHeaders(),
       body: fd
     });
     const data = await resp.json();
@@ -7646,7 +8336,7 @@ async function saveMaintenanceSettings() {
     const resp = await fetch('/api/admin/maintenance', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         maintenance_mode: !!(modeEl && modeEl.checked),
         maintenance_image_url: (urlEl && urlEl.value || '').trim()
@@ -7661,6 +8351,10 @@ async function saveMaintenanceSettings() {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
+  let savedTab = 'overview';
+  try { savedTab = localStorage.getItem('jhatpat_admin_active_tab') || 'overview'; } catch (_) {}
+  switchAdminTab(savedTab);
+  loadAdminOverviewData();
   runLiveHealthCheck();
 });
 </script>
@@ -7671,7 +8365,10 @@ document.addEventListener('DOMContentLoaded', function() {
 # Password-Protected Master Web Admin Dashboard (/admin)
 # ---------------------------------------------------------------------------
 @app.get("/admin", response_class=HTMLResponse)
-def admin_dashboard(_admin: str = Depends(verify_admin)):
+def admin_dashboard(request: Request):
+    authed_admin = try_verify_admin(request)
+    if not authed_admin:
+        return HTMLResponse(content=ADMIN_LOGIN_PAGE_HTML)
     db = SessionLocal()
     try:
         cfg = db.query(AppConfig).first()
@@ -7786,11 +8483,17 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
   <style>
     * {{ box-sizing: border-box; }}
     body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; }}
-    .wrap {{ max-width: 1260px; margin: 0 auto; padding: 28px 20px 64px; }}
-    header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 24px; }}
-    h1 {{ margin: 0; font-size: 24px; }}
+    .wrap {{ max-width: 1260px; margin: 0 auto; padding: 24px 20px 64px; }}
+    header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 18px; }}
+    h1 {{ margin: 0; font-size: 22px; }}
     h2 {{ margin: 0 0 14px; font-size: 17px; color: #065f46; }}
     .sub {{ font-size: 12px; color: #64748b; }}
+    .nav-tabs {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }}
+    .admin-tab-btn {{ background: #fff; color: #334155; border: 1px solid #cbd5e1; padding: 8px 14px; border-radius: 999px; font-weight: 700; font-size: 12.5px; cursor: pointer; }}
+    .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }}
+    .kpi-card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; }}
+    .kpi-label {{ font-size: 11.5px; color: #64748b; font-weight: 700; text-transform: uppercase; }}
+    .kpi-val {{ font-size: 26px; font-weight: 800; color: #0A1E3D; margin-top: 4px; }}
     .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 22px; margin-bottom: 22px; overflow-x: auto; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
     label {{ display: block; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 4px; }}
@@ -7810,6 +8513,8 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
     .st.pending {{ color: #d97706; }}
     .st.sold, .st.rejected {{ color: #dc2626; }}
     .empty {{ text-align: center; color: #64748b; padding: 18px; }}
+    .modal-backdrop {{ display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.65); z-index: 9999; align-items: center; justify-content: center; padding: 16px; }}
+    .modal-box {{ background: #fff; border-radius: 16px; width: 100%; max-width: 820px; max-height: 90vh; overflow-y: auto; padding: 22px; box-shadow: 0 24px 48px rgba(0,0,0,0.28); position: relative; }}
   </style>
 </head>
 <body>
@@ -7817,304 +8522,370 @@ def admin_dashboard(_admin: str = Depends(verify_admin)):
     <header>
       <div>
         <h1>JhatpatCompare — Master Admin Dashboard</h1>
-        <div class="sub">8 Marketplaces (Grocery + Fashion + Electronics) · Cuelinks Commission · Razorpay · Multi-Provider Vouchers · AdMob &amp; UPI Payouts</div>
+        <div class="sub">Signed in as <strong>{html.escape(authed_admin)}</strong> · Live Control Center</div>
       </div>
-      <div class="sub">Repo: <strong>akashtyagi534-tech/JhatpatCompare-APK</strong></div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button type="button" class="btn-sm" style="background:#0A1E3D;" onclick="loadAdminOverviewData()">Refresh Live Metrics</button>
+        <a href="/api/admin/users/export.csv" style="background:#059669;color:#fff;padding:7px 12px;border-radius:7px;text-decoration:none;font-size:12px;font-weight:700;">Export CSV</a>
+        <a href="/admin/logout" onclick="try{{localStorage.removeItem('jhatpat_admin_token');}}catch(e){{}}" style="background:#dc2626;color:#fff;padding:7px 12px;border-radius:7px;text-decoration:none;font-size:12px;font-weight:700;">Logout</a>
+      </div>
     </header>
 
-    <div class="card" style="border-left:4px solid #059669;">
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
-        <div>
-          <h2 style="margin:0;">0A. Live API Keys &amp; System Health</h2>
-          <div id="health-checked-at" class="sub">Running initial live diagnostic checks...</div>
+    <nav class="nav-tabs">
+      <button type="button" class="admin-tab-btn" data-tab="overview" onclick="switchAdminTab('overview')">Overview &amp; Analytics</button>
+      <button type="button" class="admin-tab-btn" data-tab="affiliates" onclick="switchAdminTab('affiliates')">Affiliate Tags &amp; APIs</button>
+      <button type="button" class="admin-tab-btn" data-tab="cms" onclick="switchAdminTab('cms')">Banners, Deals &amp; CMS</button>
+      <button type="button" class="admin-tab-btn" data-tab="stores" onclick="switchAdminTab('stores')">Stores Control</button>
+      <button type="button" class="admin-tab-btn" data-tab="payments" onclick="switchAdminTab('payments')">Payments, Vouchers &amp; Ads</button>
+      <button type="button" class="admin-tab-btn" data-tab="users" onclick="switchAdminTab('users')">Users &amp; Client Inspector</button>
+      <button type="button" class="admin-tab-btn" data-tab="broadcasts" onclick="switchAdminTab('broadcasts')">Broadcasts &amp; Updates</button>
+      <button type="button" class="admin-tab-btn" data-tab="all" onclick="switchAdminTab('all')">Show All</button>
+    </nav>
+
+    <div class="admin-tab-panel" data-tab="overview">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Registered Users</div>
+          <div class="kpi-val" id="kpi-reg-users">-</div>
+          <div class="sub" id="kpi-guest-users">- Guest Devices</div>
         </div>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span id="health-summary-pill">Checking...</span>
-          <button type="button" id="btn-run-health" onclick="runLiveHealthCheck()">Run Live Check</button>
+        <div class="kpi-card">
+          <div class="kpi-label">Daily Active Searches</div>
+          <div class="kpi-val" id="kpi-daily-searches">-</div>
+          <div class="sub" id="kpi-total-searches">- Total Searches</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total Affiliate Clicks</div>
+          <div class="kpi-val" id="kpi-aff-clicks">-</div>
+          <div class="sub">Store &amp; Deal Click-outs</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Active Price Alerts</div>
+          <div class="kpi-val" id="kpi-active-alerts">-</div>
+          <div class="sub">Live Price Watchers</div>
         </div>
       </div>
-      <div id="health-checks-grid" class="grid" style="margin-bottom:16px;">
-        <div class="empty">Checking DATABASE_URL, Firebase FCM, Cuelinks, RapidAPI &amp; Store Scrapers...</div>
+
+      <div class="card">
+        <h2>Most Compared Products (Live Leaderboard)</h2>
+        <div id="kpi-top-products"><div class="empty">Loading top searched products...</div></div>
       </div>
-      <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">Store Price Scraper Engine (Amazon, Flipkart, Myntra, BigBasket, Blinkit, Zepto)</div>
-      <div id="health-scrapers-grid" class="grid" style="margin-bottom:16px;"></div>
-      <div style="background:#fff5f5;border:1px solid #fecaca;border-radius:10px;padding:12px;">
-        <div style="font-size:13px;font-weight:700;color:#991b1b;margin-bottom:6px;">Recent API Key / System Errors (Last 20)</div>
-        <div id="health-errors-list">Loading error logs...</div>
+
+      <div class="card" style="border-left:4px solid #059669;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">0A. Live API Keys &amp; System Health</h2>
+            <div id="health-checked-at" class="sub">Running initial live diagnostic checks...</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span id="health-summary-pill">Checking...</span>
+            <button type="button" id="btn-run-health" onclick="runLiveHealthCheck()">Run Live Check</button>
+          </div>
+        </div>
+        <div id="health-checks-grid" class="grid" style="margin-bottom:16px;">
+          <div class="empty">Checking DATABASE_URL, Firebase FCM, Cuelinks, RapidAPI &amp; Store Scrapers...</div>
+        </div>
+        <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">Store Price Scraper Engine</div>
+        <div id="health-scrapers-grid" class="grid" style="margin-bottom:16px;"></div>
+        <div style="background:#fff5f5;border:1px solid #fecaca;border-radius:10px;padding:12px;">
+          <div style="font-size:13px;font-weight:700;color:#991b1b;margin-bottom:6px;">Recent API Key / System Errors (Last 20)</div>
+          <div id="health-errors-list">Loading error logs...</div>
+        </div>
+      </div>
+
+      <div class="card" style="border-left:4px solid #d97706;">
+        <h2>0B. Maintenance Mode (Server Work Photo)</h2>
+        <div class="grid" style="align-items:start;">
+          <div>
+            <div class="checks" style="margin-top:0;">
+              <label style="font-weight:700;font-size:13px;">
+                <input type="checkbox" id="maint_mode" {'checked' if getattr(cfg, 'maintenance_mode', False) else ''} />
+                Enable Maintenance Mode (Locks Client App Tabs; Admin APK stays accessible)
+              </label>
+            </div>
+            <label>Custom Server Work Photo / Banner URL</label>
+            <input type="url" id="maint_url" value="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" oninput="updateMaintPreview(this.value)" placeholder="https://jhatpatcompare.onrender.com/api/maintenance/image" />
+            <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center;">
+              <input type="file" id="maint_file" accept="image/*" style="display:none" onchange="uploadMaintenancePhoto(this)" />
+              <button type="button" style="background:#0f172a;" onclick="document.getElementById('maint_file').click()">Pick Photo from Gallery</button>
+              <button type="button" onclick="saveMaintenanceSettings()">Save Maintenance Mode</button>
+            </div>
+            <div id="maint-status-msg" style="margin-top:8px;font-size:12.5px;font-weight:600;color:#475569;"></div>
+          </div>
+          <div>
+            <label>Live Photo Preview</label>
+            <div style="border:1px dashed #cbd5e1;border-radius:12px;padding:10px;background:#f8fafc;min-height:140px;display:flex;align-items:center;justify-content:center;">
+              <img id="maint_preview" src="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" alt="Maintenance Preview" style="max-height:200px;max-width:100%;border-radius:8px;display:{'block' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'none'};" />
+              <div id="maint_preview_empty" class="sub" style="display:{'none' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'block'};">No photo selected yet.</div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div class="card" style="border-left:4px solid #d97706;">
-      <h2>0B. Maintenance Mode (Server Work Photo)</h2>
-      <div class="grid" style="align-items:start;">
-        <div>
-          <div class="checks" style="margin-top:0;">
-            <label style="font-weight:700;font-size:13px;">
-              <input type="checkbox" id="maint_mode" {'checked' if getattr(cfg, 'maintenance_mode', False) else ''} />
-              Enable Maintenance Mode (Locks Client App Tabs; Admin APK stays accessible)
-            </label>
+    <div class="admin-tab-panel" data-tab="affiliates">
+      <div class="card">
+        <h2>1. Affiliate Tags, API Keys &amp; Dynamic Markup Manager</h2>
+        <form method="post" action="/admin/save-marketplace-settings">
+          <div class="grid">
+            <div><label>Amazon Associate Tag (tag=...)</label><input type="text" name="amazon_associate_tag" value="{html.escape(getattr(cfg, 'amazon_associate_tag', '') or '')}" placeholder="e.g. jhatpat-21" /></div>
+            <div><label>Flipkart Affiliate ID (affid=...)</label><input type="text" name="flipkart_affiliate_id" value="{html.escape(getattr(cfg, 'flipkart_affiliate_id', '') or '')}" placeholder="e.g. akashtyag" /></div>
+            <div><label>Flipkart Affiliate Token ({'Saved' if getattr(cfg, 'flipkart_affiliate_token', '') else 'Optional'})</label><input type="password" name="flipkart_affiliate_token" placeholder="Leave blank to keep existing" /></div>
+            <div><label>Meesho Affiliate ID</label><input type="text" name="meesho_affiliate_id" value="{html.escape(getattr(cfg, 'meesho_affiliate_id', '') or '')}" /></div>
+            <div><label>Myntra Affiliate ID</label><input type="text" name="myntra_affiliate_id" value="{html.escape(getattr(cfg, 'myntra_affiliate_id', '') or '')}" /></div>
+            <div><label>JioMart Affiliate ID</label><input type="text" name="jiomart_affiliate_id" value="{html.escape(getattr(cfg, 'jiomart_affiliate_id', '') or '')}" /></div>
+            <div><label>EarnKaro API Key ({html.escape(key_status('EARNKARO_API_KEY', getattr(cfg, 'earnkaro_api_key_db', '')))})</label><input type="password" name="earnkaro_api_key" placeholder="Leave blank to keep existing key" /></div>
+            <div><label>Unified RAPIDAPI_KEY ({html.escape(key_status('RAPIDAPI_KEY', cfg.rapidapi_key_db))})</label><input type="password" name="rapidapi_key" placeholder="Leave blank to keep existing key" /></div>
+            <div><label>CUELINKS_PUB_ID (Affiliate Redirector)</label><input type="text" name="cuelinks_pub_id" value="{html.escape(cfg.cuelinks_pub_id or '')}" placeholder="e.g. 123456" /></div>
+            <div><label>CUELINKS_API_KEY ({html.escape(key_status('CUELINKS_API_KEY', cfg.cuelinks_api_key_db))})</label><input type="password" name="cuelinks_api_key" placeholder="Leave blank to keep existing key" /></div>
+            <div><label>FIREBASE_SERVICE_ACCOUNT_JSON ({html.escape(key_status('FIREBASE_SERVICE_ACCOUNT_JSON', getattr(cfg, 'firebase_sa_json_db', '')))})</label><input type="password" name="firebase_sa_json" placeholder="Paste full JSON (optional override)" /></div>
+            <div><label>Grocery Scraper Endpoint (HTTPS)</label><input type="url" name="grocery_scraper_url" value="{html.escape(cfg.grocery_scraper_url or '')}" /></div>
+            <div><label>Amazon / Flipkart Scraper Endpoint (HTTPS)</label><input type="url" name="ecommerce_scraper_url" value="{html.escape(cfg.ecommerce_scraper_url or '')}" /></div>
+            <div><label>Myntra / Meesho Scraper Endpoint (HTTPS)</label><input type="url" name="fashion_scraper_url" value="{html.escape(cfg.fashion_scraper_url or '')}" /></div>
+            <div><label>Swiggy RapidAPI Endpoint (HTTPS)</label><input type="url" name="swiggy_scraper_url" value="{html.escape(cfg.swiggy_scraper_url or '')}" /></div>
+            <div><label>Zomato RapidAPI Endpoint (HTTPS)</label><input type="url" name="zomato_scraper_url" value="{html.escape(cfg.zomato_scraper_url or '')}" /></div>
+            <div><label>Custom JSON Feed URL (HTTPS)</label><input type="url" name="custom_json_feed_url" value="{html.escape(cfg.custom_json_feed_url or '')}" /></div>
+            <div>
+              <label>Markup Type</label>
+              <select name="markup_type">
+                <option value="flat" {'selected' if cfg.markup_type == 'flat' else ''}>Flat (₹ Add)</option>
+                <option value="percent" {'selected' if cfg.markup_type == 'percent' else ''}>Percentage (% Add)</option>
+              </select>
+            </div>
+            <div><label>Dynamic Markup Value (0 = Live Rate)</label><input type="number" step="0.1" name="markup_value" value="{cfg.markup_value}" /></div>
+            <div><label>Extra MRP Display Buffer (₹)</label><input type="number" step="0.1" name="fake_mrp_extra" value="{cfg.fake_mrp_extra}" /></div>
           </div>
-          <label>Custom Server Work Photo / Banner URL</label>
-          <input type="url" id="maint_url" value="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" oninput="updateMaintPreview(this.value)" placeholder="https://jhatpatcompare.onrender.com/api/maintenance/image or external image URL" />
-          <div class="sub" style="margin-top:6px;">Recommended full-screen / splash banner: <strong>1080 × 2400 px</strong> (9:20 vertical portrait, no text in background)</div>
-          <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center;">
-            <input type="file" id="maint_file" accept="image/*" style="display:none" onchange="uploadMaintenancePhoto(this)" />
-            <button type="button" style="background:#0f172a;" onclick="document.getElementById('maint_file').click()">Pick Photo from Gallery</button>
-            <button type="button" onclick="saveMaintenanceSettings()">Save</button>
+          <div class="checks">
+            <label><input type="checkbox" name="enable_rapidapi_scraper" {'checked' if cfg.enable_rapidapi_scraper else ''} /> Enable Unified RapidAPI Scraper</label>
+            <label><input type="checkbox" name="enable_custom_json_feed" {'checked' if cfg.enable_custom_json_feed else ''} /> Enable Custom JSON Feed</label>
           </div>
-          <div id="maint-status-msg" style="margin-top:8px;font-size:12.5px;font-weight:600;color:#475569;"></div>
-        </div>
-        <div>
-          <label>Live Photo Preview</label>
-          <div style="border:1px dashed #cbd5e1;border-radius:12px;padding:10px;background:#f8fafc;min-height:140px;display:flex;align-items:center;justify-content:center;">
-            <img id="maint_preview" src="{html.escape((getattr(cfg, 'maintenance_image_url', '') or '').strip())}" alt="Maintenance Preview" style="max-height:200px;max-width:100%;border-radius:8px;display:{'block' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'none'};" />
-            <div id="maint_preview_empty" class="sub" style="display:{'none' if (getattr(cfg, 'maintenance_image_url', '') or '').strip() else 'block'};">No photo selected yet. Pick a photo from gallery or paste an image URL.</div>
-          </div>
-        </div>
+          <button type="submit">Save Affiliate Tags &amp; API Settings</button>
+        </form>
       </div>
     </div>
 
-    <div class="card">
-      <h2>1. Marketplace Scrapers, Cuelinks Commission &amp; Dynamic Markup</h2>
-      <form method="post" action="/admin/save-marketplace-settings">
-        <div class="grid">
-          <div>
-            <label>Unified RAPIDAPI_KEY ({html.escape(key_status('RAPIDAPI_KEY', cfg.rapidapi_key_db))})</label>
-            <input type="password" name="rapidapi_key" placeholder="Leave blank to keep existing key" />
+    <div class="admin-tab-panel" data-tab="cms">
+      <div class="card">
+        <h2>Home Screen Banners, Deals &amp; Trending Products CMS</h2>
+        <form onsubmit="return createCmsItem(event)">
+          <div class="grid">
+            <div>
+              <label>Section Type</label>
+              <select name="section_type">
+                <option value="banner">Home Offer Banner</option>
+                <option value="deal">Deal of the Day</option>
+                <option value="trending">Trending Comparison</option>
+              </select>
+            </div>
+            <div><label>Title</label><input type="text" name="title" placeholder="e.g. Super Saver Atta Deal" required /></div>
+            <div><label>Subtitle</label><input type="text" name="subtitle" placeholder="Save up to ₹90 across quick apps" /></div>
+            <div><label>Badge Text</label><input type="text" name="badge_text" placeholder="HOT / 30% OFF" /></div>
+            <div><label>Store Name</label><input type="text" name="store_name" placeholder="Amazon / Blinkit / Flipkart" /></div>
+            <div><label>Offer Price (₹)</label><input type="number" step="0.1" name="offer_price" value="0" /></div>
+            <div><label>MRP (₹)</label><input type="number" step="0.1" name="mrp" value="0" /></div>
+            <div><label>Image URL (Optional)</label><input type="url" name="image_url" placeholder="https://..." /></div>
+            <div><label>Search Query (On Tap)</label><input type="text" name="action_query" placeholder="e.g. aashirvaad atta 5kg" /></div>
+            <div><label>Direct URL (Optional)</label><input type="url" name="action_url" placeholder="https://..." /></div>
+            <div><label>Sort Order</label><input type="number" name="sort_order" value="0" /></div>
           </div>
-          <div>
-            <label>CUELINKS_PUB_ID (Affiliate Redirector)</label>
-            <input type="text" name="cuelinks_pub_id" value="{html.escape(cfg.cuelinks_pub_id or '')}" placeholder="e.g. 123456" />
+          <div style="margin-top:12px;display:flex;gap:12px;align-items:center;">
+            <button type="submit">+ Add &amp; Publish CMS Item</button>
+            <span id="cms-status-msg" class="sub"></span>
           </div>
-          <div>
-            <label>CUELINKS_API_KEY ({html.escape(key_status('CUELINKS_API_KEY', cfg.cuelinks_api_key_db))})</label>
-            <input type="password" name="cuelinks_api_key" placeholder="Leave blank to keep existing key" />
-          </div>
-          <div>
-            <label>FIREBASE_SERVICE_ACCOUNT_JSON ({html.escape(key_status('FIREBASE_SERVICE_ACCOUNT_JSON', getattr(cfg, 'firebase_sa_json_db', '')))})</label>
-            <input type="password" name="firebase_sa_json" placeholder="Paste full Firebase Service Account JSON (optional override)" />
-          </div>
-          <div>
-            <label>Grocery Scraper Endpoint (HTTPS)</label>
-            <input type="url" name="grocery_scraper_url" value="{html.escape(cfg.grocery_scraper_url or '')}" />
-          </div>
-          <div>
-            <label>Amazon / Flipkart Scraper Endpoint (HTTPS)</label>
-            <input type="url" name="ecommerce_scraper_url" value="{html.escape(cfg.ecommerce_scraper_url or '')}" />
-          </div>
-          <div>
-            <label>Myntra / Meesho Scraper Endpoint (HTTPS)</label>
-            <input type="url" name="fashion_scraper_url" value="{html.escape(cfg.fashion_scraper_url or '')}" />
-          </div>
-          <div>
-            <label>Swiggy RapidAPI (API.SH) Endpoint (HTTPS)</label>
-            <input type="url" name="swiggy_scraper_url" value="{html.escape(cfg.swiggy_scraper_url or '')}" placeholder="https://swiggy-api.p.rapidapi.com/search" />
-          </div>
-          <div>
-            <label>Zomato RapidAPI (API.SH) Endpoint (HTTPS)</label>
-            <input type="url" name="zomato_scraper_url" value="{html.escape(cfg.zomato_scraper_url or '')}" placeholder="https://zomato-api.p.rapidapi.com/search" />
-          </div>
-          <div>
-            <label>Custom JSON Feed URL (Optional HTTPS)</label>
-            <input type="url" name="custom_json_feed_url" value="{html.escape(cfg.custom_json_feed_url or '')}" />
-          </div>
-          <div>
-            <label>Markup Type</label>
-            <select name="markup_type">
-              <option value="flat" {'selected' if cfg.markup_type == 'flat' else ''}>Flat (₹ Add)</option>
-              <option value="percent" {'selected' if cfg.markup_type == 'percent' else ''}>Percentage (% Add)</option>
-            </select>
-          </div>
-          <div>
-            <label>Dynamic Markup Value (0 = Live Rate)</label>
-            <input type="number" step="0.1" name="markup_value" value="{cfg.markup_value}" />
-          </div>
-          <div>
-            <label>Extra MRP Display Buffer (₹)</label>
-            <input type="number" step="0.1" name="fake_mrp_extra" value="{cfg.fake_mrp_extra}" />
-          </div>
-        </div>
-        <div class="checks">
-          <label><input type="checkbox" name="enable_rapidapi_scraper" {'checked' if cfg.enable_rapidapi_scraper else ''} /> Enable Unified RapidAPI Scraper</label>
-          <label><input type="checkbox" name="enable_custom_json_feed" {'checked' if cfg.enable_custom_json_feed else ''} /> Enable Custom JSON Feed</label>
-        </div>
-        <button type="submit">Save Marketplace &amp; Affiliate Settings</button>
-      </form>
-
-      <form method="post" action="/admin/save-stores" style="margin-top:20px">
+        </form>
         <table>
-          <thead>
-            <tr><th>Store</th><th>Base Search URL</th><th>Override Scraper URL</th><th>Override API Key</th><th>Markup ₹</th><th>ETA</th><th>Active</th></tr>
-          </thead>
-          <tbody>{store_rows}</tbody>
+          <thead><tr><th>Type</th><th>Title &amp; Subtitle</th><th>Store &amp; Badge</th><th>Offer Price</th><th>Visibility</th><th>Delete</th></tr></thead>
+          <tbody id="cms-tbody"><tr><td colspan="6" class="empty">Loading CMS items...</td></tr></tbody>
         </table>
-        <div style="margin-top:12px"><button type="submit">Save 8 Store Controls</button></div>
-      </form>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>2. Instant Razorpay Payment &amp; Multi-Provider Voucher Engine</h2>
-      <form method="post" action="/admin/save-payment-voucher-settings">
-        <div class="grid">
-          <div>
-            <label>RAZORPAY_KEY_ID</label>
-            <input type="text" name="razorpay_key_id" value="{html.escape(cfg.razorpay_key_id or '')}" placeholder="rzp_live_..." />
-          </div>
-          <div>
-            <label>RAZORPAY_KEY_SECRET ({html.escape(key_status('RAZORPAY_KEY_SECRET', cfg.razorpay_key_secret_db))})</label>
-            <input type="password" name="razorpay_key_secret" placeholder="Leave blank to keep existing secret" />
-          </div>
-          <div>
-            <label>Voucher Commission Type</label>
-            <select name="voucher_commission_type">
-              <option value="fixed_inr" {'selected' if cfg.voucher_commission_type == 'fixed_inr' else ''}>Fixed INR (₹)</option>
-              <option value="percentage" {'selected' if cfg.voucher_commission_type == 'percentage' else ''}>Percentage (%)</option>
-            </select>
-          </div>
-          <div>
-            <label>Voucher Commission Value</label>
-            <input type="number" step="0.1" name="voucher_commission_value" value="{cfg.voucher_commission_value}" />
-          </div>
-          <div>
-            <label>Woohoo / Qwikcilver Endpoint</label>
-            <input type="url" name="woohoo_base_url" value="{html.escape(cfg.woohoo_base_url or '')}" />
-          </div>
-          <div>
-            <label>Woohoo API Key ({html.escape(key_status('WOOHOO_API_KEY', cfg.woohoo_api_key_db))})</label>
-            <input type="password" name="woohoo_api_key" placeholder="Add when ready" />
-          </div>
-          <div>
-            <label>Xoxoday Plum Endpoint</label>
-            <input type="url" name="xoxoday_base_url" value="{html.escape(cfg.xoxoday_base_url or '')}" />
-          </div>
-          <div>
-            <label>Xoxoday API Key ({html.escape(key_status('XOXODAY_API_KEY', cfg.xoxoday_api_key_db))})</label>
-            <input type="password" name="xoxoday_api_key" placeholder="Add when ready" />
-          </div>
-          <div>
-            <label>GyFTR Endpoint</label>
-            <input type="url" name="gyftr_base_url" value="{html.escape(cfg.gyftr_base_url or '')}" />
-          </div>
-          <div>
-            <label>GyFTR API Key ({html.escape(key_status('GYFTR_API_KEY', cfg.gyftr_api_key_db))})</label>
-            <input type="password" name="gyftr_api_key" placeholder="Add when ready" />
-          </div>
-        </div>
-        <div class="checks">
-          <label><input type="checkbox" name="razorpay_enabled" {'checked' if cfg.razorpay_enabled else ''} /> Enable Razorpay Checkout</label>
-          <label><input type="checkbox" name="woohoo_enabled" {'checked' if cfg.woohoo_enabled else ''} /> Enable Woohoo / Qwikcilver</label>
-          <label><input type="checkbox" name="xoxoday_enabled" {'checked' if cfg.xoxoday_enabled else ''} /> Enable Xoxoday Plum</label>
-          <label><input type="checkbox" name="gyftr_enabled" {'checked' if cfg.gyftr_enabled else ''} /> Enable GyFTR</label>
-          <label><input type="checkbox" name="cheapest_voucher_routing" {'checked' if cfg.cheapest_voucher_routing else ''} /> Enable Cheapest Voucher Auto-Routing</label>
-        </div>
-        <button type="submit">Save Razorpay &amp; Voucher Engine</button>
-      </form>
-
-      <form method="post" action="/admin/add-voucher" class="grid" style="margin-top:20px;align-items:end">
-        <div><label>Brand</label><input type="text" name="brand" placeholder="Blinkit / Amazon" required /></div>
-        <div><label>Title</label><input type="text" name="title" placeholder="₹500 Gift Card" required /></div>
-        <div><label>Provider</label><select name="provider"><option value="manual">Manual</option><option value="woohoo">Woohoo</option><option value="xoxoday">Xoxoday</option><option value="gyftr">GyFTR</option></select></div>
-        <div><label>Face Value ₹</label><input type="number" name="actual_value" required /></div>
-        <div><label>Your Cost ₹</label><input type="number" name="provider_cost" required /></div>
-        <div><label>Selling Price ₹</label><input type="number" name="selling_price" required /></div>
-        <div><label>Secret Code</label><input type="text" name="coupon_code" required /></div>
-        <div><button type="submit">+ Add Voucher</button></div>
-      </form>
-
-      <table>
-        <thead><tr><th>Brand</th><th>Title</th><th>Provider</th><th>MRP</th><th>Cost</th><th>Selling</th><th>Secret Code</th><th>Status</th></tr></thead>
-        <tbody>{voucher_rows}</tbody>
-      </table>
+    <div class="admin-tab-panel" data-tab="stores">
+      <div class="card">
+        <h2>Store Visibility &amp; Search Controls ({len(stores)} Marketplaces)</h2>
+        <form method="post" action="/admin/save-stores">
+          <table>
+            <thead>
+              <tr><th>Store</th><th>Base Search URL</th><th>Override Scraper URL</th><th>Override API Key</th><th>Markup ₹</th><th>ETA</th><th>Active</th></tr>
+            </thead>
+            <tbody>{store_rows}</tbody>
+          </table>
+          <div style="margin-top:12px"><button type="submit">Save Store Visibility &amp; Controls</button></div>
+        </form>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>2B. Verified Daily Coupons &amp; Festival Deals Manager (Real Store Offers + FCM Push)</h2>
-      <form method="post" action="/admin/add-coupon">
-        <div class="grid">
-          <div>
-            <label>Store Name</label>
-            <select name="platform">
-              <option value="Amazon">Amazon</option>
-              <option value="Flipkart">Flipkart</option>
-              <option value="Myntra">Myntra</option>
-              <option value="Ajio">Ajio</option>
-              <option value="Meesho">Meesho</option>
-              <option value="BigBasket">BigBasket</option>
-              <option value="Blinkit">Blinkit</option>
-              <option value="Zepto">Zepto</option>
-              <option value="Swiggy">Swiggy</option>
-              <option value="Zomato">Zomato</option>
-            </select>
+    <div class="admin-tab-panel" data-tab="payments">
+      <div class="card">
+        <h2>2. Instant Razorpay Payment &amp; Multi-Provider Voucher Engine</h2>
+        <form method="post" action="/admin/save-payment-voucher-settings">
+          <div class="grid">
+            <div><label>RAZORPAY_KEY_ID</label><input type="text" name="razorpay_key_id" value="{html.escape(cfg.razorpay_key_id or '')}" placeholder="rzp_live_..." /></div>
+            <div><label>RAZORPAY_KEY_SECRET ({html.escape(key_status('RAZORPAY_KEY_SECRET', cfg.razorpay_key_secret_db))})</label><input type="password" name="razorpay_key_secret" placeholder="Leave blank to keep existing" /></div>
+            <div>
+              <label>Voucher Commission Type</label>
+              <select name="voucher_commission_type">
+                <option value="fixed_inr" {'selected' if cfg.voucher_commission_type == 'fixed_inr' else ''}>Fixed INR (₹)</option>
+                <option value="percentage" {'selected' if cfg.voucher_commission_type == 'percentage' else ''}>Percentage (%)</option>
+              </select>
+            </div>
+            <div><label>Voucher Commission Value</label><input type="number" step="0.1" name="voucher_commission_value" value="{cfg.voucher_commission_value}" /></div>
+            <div><label>Woohoo Endpoint</label><input type="url" name="woohoo_base_url" value="{html.escape(cfg.woohoo_base_url or '')}" /></div>
+            <div><label>Woohoo API Key ({html.escape(key_status('WOOHOO_API_KEY', cfg.woohoo_api_key_db))})</label><input type="password" name="woohoo_api_key" placeholder="Add when ready" /></div>
+            <div><label>Xoxoday Endpoint</label><input type="url" name="xoxoday_base_url" value="{html.escape(cfg.xoxoday_base_url or '')}" /></div>
+            <div><label>Xoxoday API Key ({html.escape(key_status('XOXODAY_API_KEY', cfg.xoxoday_api_key_db))})</label><input type="password" name="xoxoday_api_key" placeholder="Add when ready" /></div>
+            <div><label>GyFTR Endpoint</label><input type="url" name="gyftr_base_url" value="{html.escape(cfg.gyftr_base_url or '')}" /></div>
+            <div><label>GyFTR API Key ({html.escape(key_status('GYFTR_API_KEY', cfg.gyftr_api_key_db))})</label><input type="password" name="gyftr_api_key" placeholder="Add when ready" /></div>
           </div>
-          <div><label>Offer Title</label><input type="text" name="title" placeholder="e.g. Flat 20% Off HDFC Cards" required /></div>
-          <div><label>Real Coupon Code (Leave blank if direct offer)</label><input type="text" name="code" placeholder="Optional verified code" /></div>
-          <div><label>Expiry Date (YYYY-MM-DD)</label><input type="text" name="end_date" placeholder="e.g. 2026-12-31" /></div>
-          <div><label>Affiliate / Store Offer Link</label><input type="url" name="affiliate_url" placeholder="https://..." required /></div>
-          <div><label>Description</label><input type="text" name="description" placeholder="Offer terms / min order" /></div>
-        </div>
-        <div class="checks">
-          <label><input type="checkbox" name="send_push" checked /> Send Verified FCM Push Notification to Users Now</label>
-        </div>
-        <button type="submit">Add Verified Coupon / Deal</button>
-      </form>
-      <table>
-        <thead><tr><th>Store</th><th>Offer Title</th><th>Code</th><th>Expiry Date</th><th>Status</th><th>Action</th></tr></thead>
-        <tbody>{coupon_rows}</tbody>
-      </table>
+          <div class="checks">
+            <label><input type="checkbox" name="razorpay_enabled" {'checked' if cfg.razorpay_enabled else ''} /> Enable Razorpay Checkout</label>
+            <label><input type="checkbox" name="woohoo_enabled" {'checked' if cfg.woohoo_enabled else ''} /> Enable Woohoo</label>
+            <label><input type="checkbox" name="xoxoday_enabled" {'checked' if cfg.xoxoday_enabled else ''} /> Enable Xoxoday</label>
+            <label><input type="checkbox" name="gyftr_enabled" {'checked' if cfg.gyftr_enabled else ''} /> Enable GyFTR</label>
+            <label><input type="checkbox" name="cheapest_voucher_routing" {'checked' if cfg.cheapest_voucher_routing else ''} /> Cheapest Voucher Auto-Routing</label>
+          </div>
+          <button type="submit">Save Razorpay &amp; Voucher Engine</button>
+        </form>
+        <form method="post" action="/admin/add-voucher" class="grid" style="margin-top:20px;align-items:end">
+          <div><label>Brand</label><input type="text" name="brand" placeholder="Blinkit / Amazon" required /></div>
+          <div><label>Title</label><input type="text" name="title" placeholder="₹500 Gift Card" required /></div>
+          <div><label>Provider</label><select name="provider"><option value="manual">Manual</option><option value="woohoo">Woohoo</option><option value="xoxoday">Xoxoday</option><option value="gyftr">GyFTR</option></select></div>
+          <div><label>Face Value ₹</label><input type="number" name="actual_value" required /></div>
+          <div><label>Your Cost ₹</label><input type="number" name="provider_cost" required /></div>
+          <div><label>Selling Price ₹</label><input type="number" name="selling_price" required /></div>
+          <div><label>Secret Code</label><input type="text" name="coupon_code" required /></div>
+          <div><button type="submit">+ Add Voucher</button></div>
+        </form>
+        <table>
+          <thead><tr><th>Brand</th><th>Title</th><th>Provider</th><th>MRP</th><th>Cost</th><th>Selling</th><th>Secret Code</th><th>Status</th></tr></thead>
+          <tbody>{voucher_rows}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>2B. Verified Daily Coupons &amp; Festival Deals</h2>
+        <form method="post" action="/admin/add-coupon">
+          <div class="grid">
+            <div>
+              <label>Store Name</label>
+              <select name="platform">
+                <option value="Amazon">Amazon</option><option value="Flipkart">Flipkart</option><option value="Myntra">Myntra</option><option value="Ajio">Ajio</option><option value="Meesho">Meesho</option><option value="BigBasket">BigBasket</option><option value="Blinkit">Blinkit</option><option value="Zepto">Zepto</option><option value="JioMart">JioMart</option><option value="Swiggy">Swiggy</option><option value="Zomato">Zomato</option>
+              </select>
+            </div>
+            <div><label>Offer Title</label><input type="text" name="title" placeholder="e.g. Flat 20% Off HDFC Cards" required /></div>
+            <div><label>Real Coupon Code</label><input type="text" name="code" placeholder="Optional verified code" /></div>
+            <div><label>Expiry Date (YYYY-MM-DD)</label><input type="text" name="end_date" placeholder="e.g. 2026-12-31" /></div>
+            <div><label>Affiliate / Store Offer Link</label><input type="url" name="affiliate_url" placeholder="https://..." required /></div>
+            <div><label>Description</label><input type="text" name="description" placeholder="Offer terms" /></div>
+          </div>
+          <div class="checks"><label><input type="checkbox" name="send_push" checked /> Send Verified FCM Push Notification Now</label></div>
+          <button type="submit">Add Verified Coupon / Deal</button>
+        </form>
+        <table>
+          <thead><tr><th>Store</th><th>Offer Title</th><th>Code</th><th>Expiry Date</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>{coupon_rows}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>3. Referral Rules &amp; AdMob Configuration</h2>
+        <form method="post" action="/admin/save-referral-rules">
+          <div class="grid">
+            <div><label>Reward Per Ad Share (₹)</label><input type="number" step="0.5" name="reward_per_ad_share" value="{cfg.reward_per_ad_share}" /></div>
+            <div><label>Friend Referral Bonus (₹)</label><input type="number" step="1" name="referral_bonus" value="{cfg.referral_bonus}" /></div>
+            <div><label>Min Withdrawal Amount (₹)</label><input type="number" step="1" name="min_withdrawal_amount" value="{cfg.min_withdrawal_amount}" /></div>
+            <div><label>Min Referred Friend Orders</label><input type="number" step="1" name="min_referred_orders" value="{cfg.min_referred_orders}" /></div>
+            <div><label>AdMob App ID</label><input type="text" name="admob_app_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_id, DEFAULT_LIVE_ADMOB_APP_ID))}" /></div>
+            <div><label>AdMob Banner Ad Unit ID</label><input type="text" name="admob_banner_id" value="{html.escape(resolve_live_admob_id(cfg.admob_banner_id, DEFAULT_LIVE_ADMOB_BANNER_ID))}" /></div>
+            <div><label>AdMob Interstitial Ad Unit ID</label><input type="text" name="admob_interstitial_id" value="{html.escape(resolve_live_admob_id(cfg.admob_interstitial_id, DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID))}" /></div>
+            <div><label>AdMob App Open Ad Unit ID</label><input type="text" name="admob_app_open_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_open_id, DEFAULT_LIVE_ADMOB_APP_OPEN_ID))}" /></div>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" name="ads_enabled" {'checked' if (True if cfg.ads_enabled is None else cfg.ads_enabled) else ''} /> Enable Google AdMob Ads</label>
+            <label><input type="checkbox" name="show_ad_before_share" {'checked' if cfg.show_ad_before_share else ''} /> Play AdMob Interstitial Before Share</label>
+            <label><input type="checkbox" name="require_referred_friend_order" {'checked' if cfg.require_referred_friend_order else ''} /> Require Referred Friend Order for UPI Payout</label>
+          </div>
+          <button type="submit">Save Referral &amp; Ad Rules</button>
+        </form>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>3. Referral Rules, AdMob Interstitial &amp; Payout Manager</h2>
-      <form method="post" action="/admin/save-referral-rules">
-        <div class="grid">
-          <div><label>Reward Per Ad Share (₹)</label><input type="number" step="0.5" name="reward_per_ad_share" value="{cfg.reward_per_ad_share}" /></div>
-          <div><label>Friend Referral Bonus (₹)</label><input type="number" step="1" name="referral_bonus" value="{cfg.referral_bonus}" /></div>
-          <div><label>Min Withdrawal Amount (₹500 / ₹1000)</label><input type="number" step="1" name="min_withdrawal_amount" value="{cfg.min_withdrawal_amount}" /></div>
-          <div><label>Min Referred Friend Orders</label><input type="number" step="1" name="min_referred_orders" value="{cfg.min_referred_orders}" /></div>
-          <div><label>AdMob App ID</label><input type="text" name="admob_app_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_id, DEFAULT_LIVE_ADMOB_APP_ID))}" /></div>
-          <div><label>AdMob Banner Ad Unit ID</label><input type="text" name="admob_banner_id" value="{html.escape(resolve_live_admob_id(cfg.admob_banner_id, DEFAULT_LIVE_ADMOB_BANNER_ID))}" /></div>
-          <div><label>AdMob Interstitial Ad Unit ID</label><input type="text" name="admob_interstitial_id" value="{html.escape(resolve_live_admob_id(cfg.admob_interstitial_id, DEFAULT_LIVE_ADMOB_INTERSTITIAL_ID))}" /></div>
-          <div><label>AdMob App Open Ad Unit ID</label><input type="text" name="admob_app_open_id" value="{html.escape(resolve_live_admob_id(cfg.admob_app_open_id, DEFAULT_LIVE_ADMOB_APP_OPEN_ID))}" /></div>
+    <div class="admin-tab-panel" data-tab="users">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">Users, Leads &amp; Client Profile Inspector</h2>
+            <div class="sub">Click any customer row to inspect Identity, Wallet, Search/Click History, Alerts &amp; Reset Password</div>
+          </div>
+          <input type="text" id="leads-search-input" placeholder="Search name, mobile, email, ref code..." oninput="renderLeadsTable((_OVERVIEW_CACHE||{{}}).leads||[])" style="max-width:300px;" />
         </div>
-        <div class="checks">
-          <label><input type="checkbox" name="ads_enabled" {'checked' if (True if cfg.ads_enabled is None else cfg.ads_enabled) else ''} /> Enable Google AdMob Ads (Master Switch)</label>
-          <label><input type="checkbox" name="show_ad_before_share" {'checked' if cfg.show_ad_before_share else ''} /> Play AdMob Interstitial Before Share</label>
-          <label><input type="checkbox" name="require_referred_friend_order" {'checked' if cfg.require_referred_friend_order else ''} /> Require Referred Friend Order to Unlock UPI Payout</label>
-        </div>
-        <button type="submit">Save Referral &amp; Payout Rules</button>
-      </form>
+        <table>
+          <thead><tr><th>Customer</th><th>Mobile / Email / ID</th><th>Wallet</th><th>Total Saved</th><th>Searches / Clicks</th><th>Preferred</th><th>Last Active</th><th>Inspect</th></tr></thead>
+          <tbody id="leads-tbody"><tr><td colspan="8" class="empty">Loading users &amp; leads...</td></tr></tbody>
+        </table>
+      </div>
 
-      <h3 style="margin-top:22px;font-size:15px">Verify Referred Friend Orders (Device Wallets)</h3>
-      <table>
-        <thead><tr><th>Device ID</th><th>Ref Code</th><th>Balance</th><th>Ad Shares</th><th>Referrals</th><th>Verified Orders</th><th>Action</th></tr></thead>
-        <tbody>{user_rows}</tbody>
-      </table>
-
-      <h3 style="margin-top:22px;font-size:15px">UPI Withdrawal Requests</h3>
-      <table>
-        <thead><tr><th>ID</th><th>Device ID</th><th>UPI ID</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
-        <tbody>{withdrawal_rows}</tbody>
-      </table>
+      <div class="card">
+        <h2>Wallet Verification &amp; UPI Withdrawal Requests</h2>
+        <table>
+          <thead><tr><th>Device ID</th><th>Ref Code</th><th>Balance</th><th>Ad Shares</th><th>Referrals</th><th>Verified Orders</th><th>Action</th></tr></thead>
+          <tbody>{user_rows}</tbody>
+        </table>
+        <h3 style="margin-top:22px;font-size:15px">UPI Withdrawal Requests</h3>
+        <table>
+          <thead><tr><th>ID</th><th>Device ID</th><th>UPI ID</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>{withdrawal_rows}</tbody>
+        </table>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>4. App Version Control, Auto-Update &amp; Leads Export</h2>
-      <form method="post" action="/admin/save-app-version">
-        <div class="grid">
-          <div><label>Latest App Version (e.g. 2.0.35)</label><input type="text" name="latest_app_version" value="{html.escape((cfg.latest_app_version or '2.0.0').strip())}" /></div>
-          <div><label>Google Play Store URL</label><input type="url" name="play_store_url" value="{html.escape((cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip())}" /></div>
-          <div><label>Client APK Download URL (GitHub Release)</label><input type="url" name="apk_download_url" value="{html.escape((getattr(cfg, 'apk_download_url', None) or DEFAULT_CLIENT_APK_URL).strip())}" /></div>
-          <div><label>Admin APK Download URL</label><input type="url" name="admin_apk_download_url" value="{html.escape((getattr(cfg, 'admin_apk_download_url', None) or DEFAULT_ADMIN_APK_URL).strip())}" /></div>
-          <div><label>Update Message</label><input type="text" name="update_message" value="{html.escape((cfg.update_message or '').strip())}" /></div>
-        </div>
-        <div class="checks">
-          <label><input type="checkbox" name="auto_sync_github_releases" {'checked' if (True if getattr(cfg, 'auto_sync_github_releases', None) is None else cfg.auto_sync_github_releases) else ''} /> Auto-Sync Latest GitHub Releases</label>
-          <label><input type="checkbox" name="force_update" {'checked' if cfg.force_update else ''} /> Force Update (Disable Later Button)</label>
-          <label><input type="checkbox" name="notify_users" checked /> Send App Update Notification to Users</label>
-        </div>
-        <button type="submit">Save App Version &amp; Push Update Alert</button>
-        <a href="/api/admin/users/export.csv" style="margin-left:12px;display:inline-block;background:#0f172a;color:#fff;padding:10px 16px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:600">Download Users &amp; Leads CSV</a>
-      </form>
+    <div class="admin-tab-panel" data-tab="broadcasts">
+      <div class="card">
+        <h2>Send Push Notification / Deal Broadcast</h2>
+        <form onsubmit="return sendBroadcastPush(event)">
+          <div class="grid">
+            <div><label>Notification Title</label><input type="text" name="title" placeholder="e.g. Price Drop Alert: iPhone / Oil" required /></div>
+            <div><label>Notification Message</label><input type="text" name="message" placeholder="Live discount up to 25% right now!" required /></div>
+            <div><label>Deep Link Search Query (Optional)</label><input type="text" name="deep_link_query" placeholder="e.g. aashirvaad atta 5kg" /></div>
+            <div>
+              <label>Category</label>
+              <select name="category">
+                <option value="all">All</option><option value="grocery">Grocery</option><option value="electronics">Electronics</option><option value="fashion">Fashion</option><option value="food">Food</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:12px;align-items:center;">
+            <button type="submit">Send Push Broadcast Now</button>
+            <span id="broadcast-status-msg" class="sub"></span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>4. App Version Control, Auto-Update &amp; APK Links</h2>
+        <form method="post" action="/admin/save-app-version">
+          <div class="grid">
+            <div><label>Latest App Version</label><input type="text" name="latest_app_version" value="{html.escape((cfg.latest_app_version or '2.0.0').strip())}" /></div>
+            <div><label>Google Play Store URL</label><input type="url" name="play_store_url" value="{html.escape((cfg.play_store_url or DEFAULT_PLAY_STORE_URL).strip())}" /></div>
+            <div><label>Client APK Download URL</label><input type="url" name="apk_download_url" value="{html.escape((getattr(cfg, 'apk_download_url', None) or DEFAULT_CLIENT_APK_URL).strip())}" /></div>
+            <div><label>Admin APK Download URL</label><input type="url" name="admin_apk_download_url" value="{html.escape((getattr(cfg, 'admin_apk_download_url', None) or DEFAULT_ADMIN_APK_URL).strip())}" /></div>
+            <div><label>Update Message</label><input type="text" name="update_message" value="{html.escape((cfg.update_message or '').strip())}" /></div>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" name="auto_sync_github_releases" {'checked' if (True if getattr(cfg, 'auto_sync_github_releases', None) is None else cfg.auto_sync_github_releases) else ''} /> Auto-Sync Latest GitHub Releases</label>
+            <label><input type="checkbox" name="force_update" {'checked' if cfg.force_update else ''} /> Force Update (Disable Later Button)</label>
+            <label><input type="checkbox" name="notify_users" checked /> Send App Update Notification to Users</label>
+          </div>
+          <button type="submit">Save App Version &amp; Push Update Alert</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="client-inspector-modal" class="modal-backdrop" onclick="if(event.target===this) closeClientInspector();">
+    <div class="modal-box">
+      <button type="button" class="btn-sm btn-red" onclick="closeClientInspector()" style="position:absolute;top:14px;right:14px;">Close</button>
+      <div id="client-inspector-body"></div>
     </div>
   </div>
   {ADMIN_DASHBOARD_EXTRA_JS}
@@ -8132,6 +8903,9 @@ def _apply_marketplace_update_and_reload(
     new_rapid: str = "",
     new_cue: str = "",
     new_fb_sa: str = "",
+    new_earnkaro: str = "",
+    new_fk_token: str = "",
+    affiliate_tags: Optional[dict[str, str]] = None,
 ) -> None:
     if raw_pub_id is not None:
         cleaned_pub = re.sub(r"^.*?(?:cid|pub_id)\s*[:=]\s*", "", raw_pub_id.strip(), flags=re.I).strip()[:64]
@@ -8142,6 +8916,20 @@ def _apply_marketplace_update_and_reload(
         cfg.rapidapi_key_db = new_rapid[:256]
     if new_cue:
         cfg.cuelinks_api_key_db = new_cue[:256]
+    if new_earnkaro:
+        cfg.earnkaro_api_key_db = new_earnkaro[:256]
+    if new_fk_token:
+        cfg.flipkart_affiliate_token = new_fk_token[:160]
+    if affiliate_tags:
+        for k in (
+            "amazon_associate_tag",
+            "flipkart_affiliate_id",
+            "meesho_affiliate_id",
+            "myntra_affiliate_id",
+            "jiomart_affiliate_id",
+        ):
+            if k in affiliate_tags:
+                setattr(cfg, k, str(affiliate_tags[k] or "").strip()[:80])
     if new_fb_sa:
         try:
             parsed_sa = json.loads(new_fb_sa)
@@ -8160,6 +8948,13 @@ def _apply_marketplace_update_and_reload(
                 "rapidapi_key_db": cfg.rapidapi_key_db or "",
                 "cuelinks_api_key_db": cfg.cuelinks_api_key_db or "",
                 "firebase_sa_json_db": cfg.firebase_sa_json_db or "",
+                "amazon_associate_tag": cfg.amazon_associate_tag or "",
+                "flipkart_affiliate_id": cfg.flipkart_affiliate_id or "",
+                "flipkart_affiliate_token": cfg.flipkart_affiliate_token or "",
+                "meesho_affiliate_id": cfg.meesho_affiliate_id or "",
+                "myntra_affiliate_id": cfg.myntra_affiliate_id or "",
+                "jiomart_affiliate_id": cfg.jiomart_affiliate_id or "",
+                "earnkaro_api_key_db": cfg.earnkaro_api_key_db or "",
             },
             synchronize_session=False,
         )
@@ -8195,6 +8990,17 @@ async def save_marketplace_settings(request: Request, _admin: str = Depends(veri
                 raise HTTPException(status_code=400, detail=f"{field_name} must be a valid public HTTPS URL.")
             setattr(cfg, field_name, val)
 
+        tag_updates = {}
+        for k in (
+            "amazon_associate_tag",
+            "flipkart_affiliate_id",
+            "meesho_affiliate_id",
+            "myntra_affiliate_id",
+            "jiomart_affiliate_id",
+        ):
+            if k in form:
+                tag_updates[k] = str(form.get(k, "")).strip()
+
         _apply_marketplace_update_and_reload(
             db,
             cfg,
@@ -8202,6 +9008,9 @@ async def save_marketplace_settings(request: Request, _admin: str = Depends(veri
             new_rapid=str(form.get("rapidapi_key", "")).strip(),
             new_cue=str(form.get("cuelinks_api_key", "")).strip(),
             new_fb_sa=str(form.get("firebase_sa_json", "")).strip(),
+            new_earnkaro=str(form.get("earnkaro_api_key", "")).strip(),
+            new_fk_token=str(form.get("flipkart_affiliate_token", "")).strip(),
+            affiliate_tags=tag_updates or None,
         )
         return RedirectResponse(url="/admin", status_code=303)
     finally:
@@ -8375,7 +9184,7 @@ def admin_setup_status():
         has_db_pass = bool(cfg and (cfg.admin_password_hash or "").strip())
         return {
             "needs_setup": (not env_pass) and (not has_db_pass),
-            "username": os.getenv("ADMIN_USERNAME", "admin"),
+            "username": os.getenv("ADMIN_USERNAME", "admin").strip() or "admin",
         }
     finally:
         db.close()
@@ -8395,29 +9204,56 @@ async def admin_api_login(request: Request):
     password = ""
     content_type = request.headers.get("content-type", "").lower()
     if "application/json" in content_type:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid login JSON payload.")
         if isinstance(body, dict):
-            if body.get("username"):
-                username = str(body.get("username")).strip()
-            password = str(body.get("password") or "").strip()
+            raw_user = body.get("username") or body.get("email") or expected_user
+            username = str(raw_user).strip().lower()
+            password = str(body.get("password") or "")
     else:
         form = await request.form()
-        if form.get("username"):
-            username = str(form.get("username")).strip()
-        password = str(form.get("password") or "").strip()
+        raw_user = form.get("username") or form.get("email") or expected_user
+        username = str(raw_user).strip().lower()
+        password = str(form.get("password") or "")
 
-    user_ok = secrets.compare_digest(username.encode("utf-8"), expected_user.encode("utf-8"))
+    user_ok = admin_username_matches(username, expected_user)
     pass_ok = check_admin_password(password, env_pass, stored_hash)
     if not (user_ok and pass_ok):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Admin Password.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin username or password. Check for typos and try again.",
+        )
 
-    token = create_admin_session_token(expected_user, signing_material)
-    return {
-        "status": "ok",
-        "authenticated": True,
-        "username": expected_user,
-        "token": token,
-    }
+    token = create_admin_session_token(username or expected_user, signing_material)
+    resp = JSONResponse(
+        content={
+            "status": "ok",
+            "authenticated": True,
+            "username": expected_user,
+            "token": token,
+            "expires_in_seconds": ADMIN_SESSION_TTL_SECONDS,
+        }
+    )
+    resp.set_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ADMIN_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/admin/logout")
+@app.get("/admin/logout")
+def admin_logout():
+    resp = RedirectResponse(url="/admin", status_code=303)
+    resp.delete_cookie(key=ADMIN_SESSION_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.post("/api/admin/setup")
@@ -8456,7 +9292,62 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 return "env"
             return "db" if (db_val or "").strip() else "none"
 
+        all_users = db.query(UserWallet).all()
+        total_registered_users = sum(
+            1 for u in all_users if (u.mobile_number or "").strip() or (u.google_email or "").strip()
+        )
+        total_guest_users = max(0, len(all_users) - total_registered_users)
+        total_searches_all_time = sum((u.total_searches or 0) for u in all_users)
+        total_affiliate_clicks = sum((u.deals_clicked_count or 0) for u in all_users)
+
+        now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+        start_of_day_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
+        daily_active_searches = (
+            db.query(UserActivityLog)
+            .filter(UserActivityLog.event_type == "search", UserActivityLog.created_at >= start_of_day_utc)
+            .count()
+        )
+        if daily_active_searches == 0:
+            daily_active_searches = (
+                db.query(UserWallet)
+                .filter(UserWallet.last_active_at >= start_of_day_utc)
+                .count()
+            )
+        active_price_drop_alerts = (
+            db.query(CartPriceAlert).filter(CartPriceAlert.is_active == True).count()
+        )
+        top_queries_rows = (
+            db.query(UserActivityLog.query, func.count(UserActivityLog.id).label("cnt"))
+            .filter(UserActivityLog.event_type == "search", UserActivityLog.query != "")
+            .group_by(UserActivityLog.query)
+            .order_by(func.count(UserActivityLog.id).desc())
+            .limit(8)
+            .all()
+        )
+        most_compared_products = [{"query": q, "count": int(cnt)} for q, cnt in top_queries_rows]
+        cms_items = (
+            db.query(AdminCmsItem)
+            .order_by(AdminCmsItem.sort_order.asc(), AdminCmsItem.id.desc())
+            .all()
+        )
+        alerts_by_device: dict[str, int] = {}
+        for dev_val, a_cnt in (
+            db.query(CartPriceAlert.device_id, func.count(CartPriceAlert.id))
+            .group_by(CartPriceAlert.device_id)
+            .all()
+        ):
+            alerts_by_device[str(dev_val or "")] = int(a_cnt)
+
         return {
+            "analytics": {
+                "total_registered_users": total_registered_users,
+                "total_guest_users": total_guest_users,
+                "daily_active_searches": daily_active_searches,
+                "total_searches_all_time": total_searches_all_time,
+                "total_affiliate_clicks": total_affiliate_clicks,
+                "active_price_drop_alerts": active_price_drop_alerts,
+                "most_compared_products": most_compared_products,
+            },
             "config": {
                 "markup_type": cfg.markup_type,
                 "markup_value": cfg.markup_value,
@@ -8470,6 +9361,11 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                 "zomato_scraper_url": cfg.zomato_scraper_url or "",
                 "custom_json_feed_url": cfg.custom_json_feed_url or "",
                 "cuelinks_pub_id": cfg.cuelinks_pub_id or "",
+                "amazon_associate_tag": getattr(cfg, "amazon_associate_tag", "") or "",
+                "flipkart_affiliate_id": getattr(cfg, "flipkart_affiliate_id", "") or "",
+                "meesho_affiliate_id": getattr(cfg, "meesho_affiliate_id", "") or "",
+                "myntra_affiliate_id": getattr(cfg, "myntra_affiliate_id", "") or "",
+                "jiomart_affiliate_id": getattr(cfg, "jiomart_affiliate_id", "") or "",
                 "razorpay_enabled": cfg.razorpay_enabled,
                 "razorpay_key_id": cfg.razorpay_key_id or "",
                 "woohoo_enabled": cfg.woohoo_enabled,
@@ -8514,6 +9410,8 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                     "rapidapi": secret_state("RAPIDAPI_KEY", cfg.rapidapi_key_db),
                     "cuelinks": secret_state("CUELINKS_API_KEY", cfg.cuelinks_api_key_db),
                     "cuelinks_pub_id": secret_state("CUELINKS_PUB_ID", cfg.cuelinks_pub_id),
+                    "flipkart_token": "db" if (getattr(cfg, "flipkart_affiliate_token", "") or "").strip() else "none",
+                    "earnkaro": secret_state("EARNKARO_API_KEY", getattr(cfg, "earnkaro_api_key_db", "")),
                     "firebase_fcm": secret_state("FIREBASE_SERVICE_ACCOUNT_JSON", getattr(cfg, "firebase_sa_json_db", "")),
                     "razorpay": secret_state("RAZORPAY_KEY_SECRET", cfg.razorpay_key_secret_db),
                     "woohoo": secret_state("WOOHOO_API_KEY", cfg.woohoo_api_key_db),
@@ -8521,6 +9419,7 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                     "gyftr": secret_state("GYFTR_API_KEY", cfg.gyftr_api_key_db),
                 },
             },
+            "cms_items": [_serialize_cms_item(i) for i in cms_items],
             "stores": [
                 {
                     "id": s.id,
@@ -8594,13 +9493,21 @@ def admin_api_overview(_admin: str = Depends(verify_admin)):
                     "mobile_number": u.mobile_number or "",
                     "google_email": u.google_email or "",
                     "login_method": "google" if u.login_method == "google" else ("mobile" if u.mobile_number else "guest"),
+                    "account_type": "Registered" if ((u.mobile_number or "").strip() or (u.google_email or "").strip()) else "Guest",
                     "has_password": bool(u.password_hash),
+                    "is_blocked": bool(getattr(u, "is_blocked", False)),
                     "balance": u.balance or 0.0,
                     "total_money_saved": u.total_money_saved or 0.0,
                     "total_searches": u.total_searches or 0,
+                    "deals_clicked_count": u.deals_clicked_count or 0,
+                    "alerts_count": alerts_by_device.get(u.device_id, 0),
                     "preferred_store": u.preferred_store or "",
                     "referral_code": u.referral_code,
+                    "ad_share_count": u.ad_share_count or 0,
+                    "referral_count": u.referral_count or 0,
+                    "referred_orders_count": u.referred_orders_count or 0,
                     "created_at": u.created_at.isoformat() if u.created_at else "",
+                    "last_active_at": u.last_active_at.isoformat() if getattr(u, "last_active_at", None) else (u.created_at.isoformat() if u.created_at else ""),
                 }
                 for u in db.query(UserWallet).order_by(UserWallet.id.desc()).limit(500).all()
             ],
@@ -8616,11 +9523,88 @@ USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 
 def normalize_indian_mobile(raw: Any) -> str:
-    if not isinstance(raw, str):
+    if raw is None:
         return ""
-    digits = re.sub(r"\D", "", raw)
-    ten = digits[2:] if len(digits) == 12 and digits.startswith("91") else digits
+    digits = re.sub(r"\D", "", str(raw))
+    if len(digits) == 12 and digits.startswith("91"):
+        ten = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        ten = digits[1:]
+    else:
+        ten = digits
     return f"+91{ten}" if re.match(r"^[6-9]\d{9}$", ten) else ""
+
+
+def _find_user_by_mobile(db, mobile: str) -> Optional[UserWallet]:
+    """Finds user wallet matching canonical +91XXXXXXXXXX, legacy 10-digit, or MOB_ device ID."""
+    if not mobile:
+        return None
+    ten = mobile[-10:]
+    user = (
+        db.query(UserWallet)
+        .filter(UserWallet.mobile_number.in_([mobile, ten, f"91{ten}", f"+91 {ten}"]))
+        .first()
+    )
+    if not user:
+        user = db.query(UserWallet).filter(UserWallet.device_id == f"MOB_{ten}").first()
+    if user and user.mobile_number != mobile:
+        user.mobile_number = mobile
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    return user
+
+
+def record_user_activity_log_py(
+    db,
+    *,
+    user: Optional[UserWallet] = None,
+    device_id: str = "",
+    event_type: str = "search",
+    query: str = "",
+    matched_product: str = "",
+    pincode: str = "",
+    clicked_store: str = "",
+    saved_amount: float = 0.0,
+    target_url: str = "",
+) -> None:
+    try:
+        clean_dev = (user.device_id if user else device_id or "").strip()[:40]
+        clean_mob = (user.mobile_number if user else "") or ""
+        if not user and not DEVICE_ID_PATTERN.match(clean_dev):
+            return
+        db.add(
+            UserActivityLog(
+                user_id=user.id if user else None,
+                device_id=clean_dev,
+                mobile_number=clean_mob[:20],
+                event_type=(event_type or "search")[:24],
+                query=(query or "").strip()[:160],
+                matched_product=(matched_product or "").strip()[:200],
+                pincode=(pincode or "").strip()[:12],
+                clicked_store=(clicked_store or "").strip()[:48],
+                saved_amount=round(float(saved_amount or 0.0), 2),
+                target_url=(target_url or "").strip()[:500],
+            )
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _verify_user_password(raw_password: str, stored_hash: str) -> bool:
+    if not stored_hash or not raw_password:
+        return False
+    if verify_admin_password_hash(raw_password, stored_hash):
+        return True
+    stripped = raw_password.strip()
+    if stripped and stripped != raw_password and verify_admin_password_hash(stripped, stored_hash):
+        return True
+    return False
 
 
 def create_user_session_token_py(db, user_id: int) -> str:
@@ -8645,7 +9629,10 @@ def resolve_authenticated_user_py(request: Request, db) -> Optional[UserWallet]:
         db.delete(sess)
         db.commit()
         return None
-    return db.query(UserWallet).filter(UserWallet.id == sess.user_id).first()
+    u = db.query(UserWallet).filter(UserWallet.id == sess.user_id).first()
+    if u and getattr(u, "is_blocked", False):
+        return None
+    return u
 
 
 def format_public_auth_user_py(user: UserWallet) -> dict[str, Any]:
@@ -8694,7 +9681,12 @@ def merge_guest_into_account_py(db, account: UserWallet, guest_device_id: str) -
 
 @app.post("/api/auth/register")
 async def auth_register_py(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid registration payload.")
+    if not isinstance(body, dict):
+        body = {}
     full_name = str(body.get("full_name") or "").strip()[:80]
     mobile = normalize_indian_mobile(body.get("mobile_number"))
     password = str(body.get("password") or "")
@@ -8709,7 +9701,7 @@ async def auth_register_py(request: Request):
 
     db = SessionLocal()
     try:
-        if db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first():
+        if _find_user_by_mobile(db, mobile):
             raise HTTPException(status_code=409, detail="This mobile number is already registered. Please sign in instead.")
 
         pw_hash = hash_admin_password(password)
@@ -8723,6 +9715,7 @@ async def auth_register_py(request: Request):
             guest.mobile_number = mobile
             guest.password_hash = pw_hash
             guest.login_method = "mobile"
+            guest.last_active_at = datetime.utcnow()
             db.commit()
             user = guest
         else:
@@ -8738,6 +9731,7 @@ async def auth_register_py(request: Request):
                 password_hash=pw_hash,
                 login_method="mobile",
                 balance=0.0,
+                last_active_at=datetime.utcnow(),
             )
             db.add(user)
             db.commit()
@@ -8757,8 +9751,14 @@ async def auth_register_py(request: Request):
 
 @app.post("/api/auth/login")
 async def auth_login_py(request: Request):
-    body = await request.json()
-    mobile = normalize_indian_mobile(body.get("mobile_number"))
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid login payload.")
+    if not isinstance(body, dict):
+        body = {}
+    raw_identifier = body.get("mobile_number") or body.get("phone") or body.get("mobile") or ""
+    mobile = normalize_indian_mobile(raw_identifier)
     password = str(body.get("password") or "")
     device_id = str(body.get("device_id") or "").strip()
 
@@ -8767,9 +9767,13 @@ async def auth_login_py(request: Request):
 
     db = SessionLocal()
     try:
-        user = db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first()
-        if not user or not user.password_hash or not verify_admin_password_hash(password, user.password_hash):
+        user = _find_user_by_mobile(db, mobile)
+        if not user or not user.password_hash or not _verify_user_password(password, user.password_hash):
             raise HTTPException(status_code=401, detail="Invalid mobile number or password.")
+        if getattr(user, "is_blocked", False):
+            raise HTTPException(status_code=403, detail="Your account has been suspended by Admin. Contact support.")
+        user.last_active_at = datetime.utcnow()
+        db.commit()
         user = merge_guest_into_account_py(db, user, device_id)
         token = create_user_session_token_py(db, user.id)
         return {
@@ -8818,7 +9822,11 @@ async def auth_google_py(request: Request):
     try:
         existing_email = db.query(UserWallet).filter(UserWallet.google_email == email).first()
         if existing_email and existing_email.mobile_number:
+            if getattr(existing_email, "is_blocked", False):
+                raise HTTPException(status_code=403, detail="Your account has been suspended by Admin.")
             if verified_google_email:
+                existing_email.last_active_at = datetime.utcnow()
+                db.commit()
                 user = merge_guest_into_account_py(db, existing_email, device_id)
                 token = create_user_session_token_py(db, user.id)
                 return {
@@ -8828,11 +9836,13 @@ async def auth_google_py(request: Request):
                     "user": format_public_auth_user_py(user),
                 }
             # Without verified Google OAuth id_token, require matching password (or matching mobile + existing password)
-            if not password or not existing_email.password_hash or not verify_admin_password_hash(password, existing_email.password_hash):
+            if not password or not existing_email.password_hash or not _verify_user_password(password, existing_email.password_hash):
                 raise HTTPException(
                     status_code=401,
                     detail="Please enter your account password to sign in with this Google email.",
                 )
+            existing_email.last_active_at = datetime.utcnow()
+            db.commit()
             user = merge_guest_into_account_py(db, existing_email, device_id)
             token = create_user_session_token_py(db, user.id)
             return {
@@ -8857,9 +9867,11 @@ async def auth_google_py(request: Request):
             )
 
         pw_hash = hash_admin_password(password) if len(password) >= 6 else ""
-        by_mobile = db.query(UserWallet).filter(UserWallet.mobile_number == mobile).first()
+        by_mobile = _find_user_by_mobile(db, mobile)
         if by_mobile:
-            if not verified_google_email and by_mobile.password_hash and not verify_admin_password_hash(password, by_mobile.password_hash):
+            if getattr(by_mobile, "is_blocked", False):
+                raise HTTPException(status_code=403, detail="Your account has been suspended by Admin.")
+            if not verified_google_email and by_mobile.password_hash and not _verify_user_password(password, by_mobile.password_hash):
                 raise HTTPException(
                     status_code=401,
                     detail="This mobile number is already registered. Enter its existing password to link your Google email.",
@@ -8868,6 +9880,7 @@ async def auth_google_py(request: Request):
             if not by_mobile.full_name:
                 by_mobile.full_name = full_name or email.split("@")[0]
             by_mobile.login_method = "google"
+            by_mobile.last_active_at = datetime.utcnow()
             if pw_hash and not by_mobile.password_hash:
                 by_mobile.password_hash = pw_hash
             db.commit()
@@ -8985,8 +9998,11 @@ def sanitize_csv_cell_py(raw: Any) -> str:
 
 @app.post("/api/admin/users/{user_id}/reset-password")
 async def admin_reset_user_password_py(user_id: int, request: Request, _admin: str = Depends(verify_admin)):
-    body = await request.json()
-    new_pw = str(body.get("new_password") or "").strip()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request.")
+    new_pw = str((body or {}).get("new_password") or "").strip()
     if len(new_pw) < 6 or len(new_pw) > 72:
         raise HTTPException(status_code=400, detail="New temporary password must be 6-72 characters.")
     db = SessionLocal()
@@ -8994,13 +10010,251 @@ async def admin_reset_user_password_py(user_id: int, request: Request, _admin: s
         user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found.")
-        user.password_hash = hash_admin_password(new_pw)
+        pw_hash = hash_admin_password(new_pw)
+        if not verify_admin_password_hash(new_pw, pw_hash):
+            raise HTTPException(status_code=500, detail="Failed to generate valid password hash.")
+        user.password_hash = pw_hash
+        if not user.login_method or user.login_method == "guest":
+            user.login_method = "mobile" if user.mobile_number else user.login_method
+        if user.mobile_number:
+            norm = normalize_indian_mobile(user.mobile_number)
+            if norm:
+                user.mobile_number = norm
         db.query(UserSession).filter(UserSession.user_id == user_id).delete()
         db.commit()
         return {
             "status": "ok",
-            "message": f"Password reset for {user.full_name or user.mobile_number}. Share the new temporary password with the customer.",
+            "message": f"Password reset for {user.full_name or user.mobile_number}. Customer can sign in immediately with the new password.",
         }
+    finally:
+        db.close()
+
+
+@app.get("/api/admin/users/{user_id}/details")
+def admin_get_user_details_py(user_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+
+        activity_q = db.query(UserActivityLog)
+        filters = [UserActivityLog.user_id == user.id]
+        if (user.device_id or "").strip():
+            filters.append(UserActivityLog.device_id == user.device_id.strip())
+        if (user.mobile_number or "").strip():
+            filters.append(UserActivityLog.mobile_number == user.mobile_number.strip())
+        from sqlalchemy import or_
+        activity_rows = (
+            activity_q.filter(or_(*filters))
+            .order_by(UserActivityLog.id.desc())
+            .limit(120)
+            .all()
+        )
+        alerts = (
+            db.query(CartPriceAlert)
+            .filter(CartPriceAlert.device_id == user.device_id)
+            .order_by(CartPriceAlert.id.desc())
+            .limit(30)
+            .all()
+        )
+        withdrawals = (
+            db.query(WithdrawalRequest)
+            .filter(WithdrawalRequest.device_id == user.device_id)
+            .order_by(WithdrawalRequest.id.desc())
+            .limit(20)
+            .all()
+        )
+        is_registered = bool((user.mobile_number or "").strip() or (user.google_email or "").strip())
+        return {
+            "profile": {
+                "id": user.id,
+                "device_id": user.device_id,
+                "full_name": user.full_name or "Guest User",
+                "mobile_number": user.mobile_number or "",
+                "google_email": user.google_email or "",
+                "login_method": "google" if user.login_method == "google" else ("mobile" if user.mobile_number else "guest"),
+                "account_type": "Registered" if is_registered else "Guest",
+                "is_blocked": bool(getattr(user, "is_blocked", False)),
+                "has_password": bool(user.password_hash),
+                "referral_code": user.referral_code or "",
+                "referred_by": user.referred_by or "",
+                "created_at": user.created_at.isoformat() if user.created_at else "",
+                "last_active_at": user.last_active_at.isoformat() if getattr(user, "last_active_at", None) else (user.created_at.isoformat() if user.created_at else ""),
+            },
+            "wallet": {
+                "balance": user.balance or 0.0,
+                "total_money_saved": user.total_money_saved or 0.0,
+                "preferred_store": user.preferred_store or "Auto",
+                "total_searches": user.total_searches or 0,
+                "deals_clicked_count": user.deals_clicked_count or 0,
+                "ad_share_count": user.ad_share_count or 0,
+                "referral_count": user.referral_count or 0,
+                "referred_orders_count": user.referred_orders_count or 0,
+            },
+            "activity_history": [
+                {
+                    "id": a.id,
+                    "event_type": a.event_type or "search",
+                    "query": a.query or "",
+                    "matched_product": a.matched_product or "",
+                    "pincode": a.pincode or "",
+                    "clicked_store": a.clicked_store or "",
+                    "saved_amount": a.saved_amount or 0.0,
+                    "target_url": a.target_url or "",
+                    "created_at": a.created_at.isoformat() if a.created_at else "",
+                }
+                for a in activity_rows
+            ],
+            "price_alerts": [
+                {
+                    "id": al.id,
+                    "query": getattr(al, "query", "") or getattr(al, "product_name", "") or "",
+                    "target_price": getattr(al, "target_price", 0.0) or 0.0,
+                    "last_best_price": getattr(al, "last_best_price", 0.0) or 0.0,
+                    "last_best_platform": getattr(al, "last_best_platform", "") or "",
+                    "is_active": bool(getattr(al, "is_active", True)),
+                    "is_triggered": bool(getattr(al, "is_triggered", False)),
+                }
+                for al in alerts
+            ],
+            "withdrawals": [
+                {
+                    "id": w.id,
+                    "upi_id": w.upi_id,
+                    "amount": w.amount,
+                    "status": w.status,
+                    "created_at": w.created_at.isoformat() if w.created_at else "",
+                }
+                for w in withdrawals
+            ],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/users/{user_id}/block")
+async def admin_block_toggle_user_py(user_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    db = SessionLocal()
+    try:
+        user = db.query(UserWallet).filter(UserWallet.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        if isinstance(body, dict) and "is_blocked" in body:
+            target_state = bool(body["is_blocked"])
+        else:
+            target_state = not bool(getattr(user, "is_blocked", False))
+        user.is_blocked = target_state
+        if target_state:
+            db.query(UserSession).filter(UserSession.user_id == user.id).delete()
+        db.commit()
+        return {
+            "status": "ok",
+            "is_blocked": bool(user.is_blocked),
+            "message": f"User {'blocked' if user.is_blocked else 'unblocked'} successfully.",
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/admin/cms")
+def admin_list_cms_py(_admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        items = db.query(AdminCmsItem).order_by(AdminCmsItem.sort_order.asc(), AdminCmsItem.id.desc()).all()
+        return {"items": [_serialize_cms_item(i) for i in items]}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/cms")
+async def admin_create_cms_py(request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    sec = str(body.get("section_type") or "banner").strip().lower()
+    if sec not in ("banner", "deal", "trending"):
+        sec = "banner"
+    title = str(body.get("title") or "").strip()[:160]
+    if not title:
+        raise HTTPException(status_code=400, detail="Title is required.")
+    db = SessionLocal()
+    try:
+        item = AdminCmsItem(
+            section_type=sec,
+            title=title,
+            subtitle=str(body.get("subtitle") or "").strip()[:280],
+            badge_text=str(body.get("badge_text") or "").strip()[:48],
+            image_url=str(body.get("image_url") or "").strip()[:800],
+            action_query=str(body.get("action_query") or "").strip()[:160],
+            action_url=str(body.get("action_url") or "").strip()[:500],
+            store_name=str(body.get("store_name") or "").strip()[:48],
+            offer_price=float(body.get("offer_price") or 0.0),
+            mrp=float(body.get("mrp") or 0.0),
+            sort_order=int(body.get("sort_order") or 0),
+            is_active=bool(body.get("is_active", True)),
+        )
+        db.add(item)
+        db.commit()
+        db.refresh(item)
+        return {"status": "ok", "item": _serialize_cms_item(item), "message": "CMS item published!"}
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/cms/{item_id}")
+async def admin_update_cms_py(item_id: int, request: Request, _admin: str = Depends(verify_admin)):
+    body = await request.json()
+    db = SessionLocal()
+    try:
+        item = db.query(AdminCmsItem).filter(AdminCmsItem.id == item_id).first()
+        if not item:
+            raise HTTPException(status_code=404, detail="CMS item not found.")
+        if "section_type" in body:
+            sec = str(body.get("section_type") or "banner").strip().lower()
+            if sec in ("banner", "deal", "trending"):
+                item.section_type = sec
+        if "title" in body and str(body["title"]).strip():
+            item.title = str(body["title"]).strip()[:160]
+        if "subtitle" in body:
+            item.subtitle = str(body.get("subtitle") or "").strip()[:280]
+        if "badge_text" in body:
+            item.badge_text = str(body.get("badge_text") or "").strip()[:48]
+        if "image_url" in body:
+            item.image_url = str(body.get("image_url") or "").strip()[:800]
+        if "action_query" in body:
+            item.action_query = str(body.get("action_query") or "").strip()[:160]
+        if "action_url" in body:
+            item.action_url = str(body.get("action_url") or "").strip()[:500]
+        if "store_name" in body:
+            item.store_name = str(body.get("store_name") or "").strip()[:48]
+        if "offer_price" in body:
+            item.offer_price = float(body.get("offer_price") or 0.0)
+        if "mrp" in body:
+            item.mrp = float(body.get("mrp") or 0.0)
+        if "sort_order" in body:
+            item.sort_order = int(body.get("sort_order") or 0)
+        if "is_active" in body:
+            item.is_active = bool(body["is_active"])
+        db.commit()
+        db.refresh(item)
+        return {"status": "ok", "item": _serialize_cms_item(item), "message": "CMS item updated!"}
+    finally:
+        db.close()
+
+
+@app.delete("/api/admin/cms/{item_id}")
+def admin_delete_cms_py(item_id: int, _admin: str = Depends(verify_admin)):
+    db = SessionLocal()
+    try:
+        item = db.query(AdminCmsItem).filter(AdminCmsItem.id == item_id).first()
+        if not item:
+            raise HTTPException(status_code=404, detail="CMS item not found.")
+        db.delete(item)
+        db.commit()
+        return {"status": "ok", "message": "CMS item deleted."}
     finally:
         db.close()
 
@@ -9080,6 +10334,16 @@ async def api_save_marketplace(request: Request, _admin: str = Depends(verify_ad
                 setattr(cfg, field_name, val)
 
         raw_pub = str(body["cuelinks_pub_id"]) if "cuelinks_pub_id" in body else None
+        tag_updates = {}
+        for k in (
+            "amazon_associate_tag",
+            "flipkart_affiliate_id",
+            "meesho_affiliate_id",
+            "myntra_affiliate_id",
+            "jiomart_affiliate_id",
+        ):
+            if k in body:
+                tag_updates[k] = str(body.get(k) or "").strip()
         _apply_marketplace_update_and_reload(
             db,
             cfg,
@@ -9087,6 +10351,9 @@ async def api_save_marketplace(request: Request, _admin: str = Depends(verify_ad
             new_rapid=str(body.get("rapidapi_key") or "").strip(),
             new_cue=str(body.get("cuelinks_api_key") or "").strip(),
             new_fb_sa=str(body.get("firebase_sa_json") or "").strip(),
+            new_earnkaro=str(body.get("earnkaro_api_key") or "").strip(),
+            new_fk_token=str(body.get("flipkart_affiliate_token") or "").strip(),
+            affiliate_tags=tag_updates or None,
         )
         return {
             "status": "ok",
