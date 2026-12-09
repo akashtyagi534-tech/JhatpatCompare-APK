@@ -1,7 +1,7 @@
 name: jhatpat_compare
 description: JhatpatCompare (झटपट कम्पेयर) — All-in-One Price Compare, Razorpay Vouchers & Refer & Earn App
 publish_to: 'none'
-version: 2.1.0+3
+version: 2.2.0+25
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
