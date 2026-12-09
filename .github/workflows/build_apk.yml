@@ -7,20 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: 'Render Backend URL (overrides RENDER_API_URL repository variable)'
+        description: 'Railway Backend URL (overrides RAILWAY_API_URL repository variable)'
         required: false
         default: ''
-      app_version:
-        description: 'Optional semantic version override (default: 2.0.<run_number>)'
-        required: false
-        default: ''
-      release_notes:
-        description: 'Optional release notes shown to users in the update prompt'
-        required: false
-        default: ''
-
-permissions:
-  contents: write
 
 concurrency:
   group: apk-build
@@ -54,24 +43,85 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatAndroidManifest.xml
-          if [ -f android/app/google-services.json ]; then cp android/app/google-services.json /tmp/JhatpatGoogleServices.json; fi
-          rm -rf /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
-          mkdir -p /tmp/JhatpatSplashRes /tmp/JhatpatKotlin
-          if [ -d android/app/src/main/res ]; then cp -r android/app/src/main/res /tmp/JhatpatSplashRes/res; fi
-          if [ -d android/app/src/main/kotlin ]; then cp -r android/app/src/main/kotlin/* /tmp/JhatpatKotlin/; fi
+          mkdir -p /tmp/JhatpatSplashRes
+          if [ -d android/app/src/main/res/drawable ]; then cp -r android/app/src/main/res/drawable /tmp/JhatpatSplashRes/; fi
+          if [ -d android/app/src/main/res/drawable-v21 ]; then cp -r android/app/src/main/res/drawable-v21 /tmp/JhatpatSplashRes/; fi
           flutter create . --platforms=android --org com.jhatpatcompare --project-name jhatpat_compare
-          rm -f test/widget_test.dart analysis_options.yaml
           cp /tmp/JhatpatAndroidManifest.xml android/app/src/main/AndroidManifest.xml
-          if [ -f /tmp/JhatpatGoogleServices.json ]; then cp /tmp/JhatpatGoogleServices.json android/app/google-services.json; fi
-          if [ -d /tmp/JhatpatSplashRes/res ]; then
-            mkdir -p android/app/src/main/res
-            cp -rf /tmp/JhatpatSplashRes/res/* android/app/src/main/res/
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-v21
+          if [ -d /tmp/JhatpatSplashRes/drawable ]; then cp -rf /tmp/JhatpatSplashRes/drawable/* android/app/src/main/res/drawable/; fi
+          if [ -d /tmp/JhatpatSplashRes/drawable-v21 ]; then cp -rf /tmp/JhatpatSplashRes/drawable-v21/* android/app/src/main/res/drawable-v21/; fi
+
+          # Inject native Android Share-to-Compare receiver (ACTION_SEND text/plain -> MethodChannel "jhatpat/share_intent")
+          MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
+          if [ -z "$MAIN_KT" ]; then
+            MAIN_KT="android/app/src/main/kotlin/com/jhatpatcompare/jhatpat_compare/MainActivity.kt"
+            mkdir -p "$(dirname "$MAIN_KT")"
           fi
-          if [ -d /tmp/JhatpatKotlin ]; then
-            rm -rf android/app/src/main/java/com/jhatpatcompare/jhatpat_compare/MainActivity.java 2>/dev/null || true
-            mkdir -p android/app/src/main/kotlin
-            cp -rf /tmp/JhatpatKotlin/* android/app/src/main/kotlin/
+          PKG_NAME="com.jhatpatcompare.jhatpat_compare"
+          if [ -f "$MAIN_KT" ]; then
+            DETECTED_PKG=$(grep -m1 '^package ' "$MAIN_KT" | awk '{print $2}' || true)
+            if [ -n "$DETECTED_PKG" ]; then PKG_NAME="$DETECTED_PKG"; fi
           fi
+          cat > "$MAIN_KT" <<EOF
+          package ${PKG_NAME}
+
+          import android.content.Intent
+          import android.os.Bundle
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "jhatpat/share_intent"
+              private var pendingSharedText: String? = null
+              private var shareChannel: MethodChannel? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  extractSharedIntent(intent, notifyFlutter = false)
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  shareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                  shareChannel?.setMethodCallHandler { call, result ->
+                      if (call.method == "getInitialSharedText") {
+                          val text = pendingSharedText
+                          pendingSharedText = null
+                          result.success(text)
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  extractSharedIntent(intent, notifyFlutter = true)
+              }
+
+              private fun extractSharedIntent(incoming: Intent?, notifyFlutter: Boolean) {
+                  if (incoming == null) return
+                  if (Intent.ACTION_SEND == incoming.action && incoming.type?.startsWith("text/") == true) {
+                      val subject = incoming.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+                      val body = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                      val combined = listOf(subject, body).filter { it.isNotEmpty() }.joinToString(" ").trim()
+                      if (combined.isNotEmpty()) {
+                          incoming.removeExtra(Intent.EXTRA_TEXT)
+                          incoming.removeExtra(Intent.EXTRA_SUBJECT)
+                          if (notifyFlutter && shareChannel != null) {
+                              shareChannel?.invokeMethod("onSharedText", combined)
+                          } else {
+                              pendingSharedText = combined
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+          sed -i 's/^          //' "$MAIN_KT"
 
           # Prepare a proper RSA 2048-bit release signing keystore (never ship debug-signed APKs)
           STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
@@ -80,11 +130,7 @@ jobs:
           KEYSTORE_FILE="$(pwd)/android/app/jhatpat-release.jks"
 
           if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
-            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" | grep -E "Alias name|SHA256:" || {
-              echo "ERROR: Decoded KEYSTORE_BASE64 failed keytool validation"
-              exit 1
-            }
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           else
             rm -f "$KEYSTORE_FILE"
             keytool -genkeypair -v \
@@ -139,7 +185,6 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
-              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
               if "isCoreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
                       r'(compileOptions\s*\{)',
@@ -148,11 +193,11 @@ jobs:
                       count=1,
                   )
 
-              # Exclude desktop x86/x86_64 native libs while allowing both 32-bit armeabi-v7a & 64-bit arm64-v8a
-              if "jniLibs" not in txt:
+              # Enforce 64-bit arm64-v8a only
+              if "abiFilters" not in txt:
                   txt = re.sub(
-                      r'(android\s*\{)',
-                      '\\1\n    packaging {\n        jniLibs {\n            excludes += listOf("**/x86/**", "**/x86_64/**")\n        }\n    }',
+                      r'(defaultConfig\s*\{)',
+                      '\\1\n        ndk {\n            abiFilters += listOf("arm64-v8a")\n        }',
                       txt,
                       count=1,
                   )
@@ -169,9 +214,6 @@ jobs:
                       keyPassword = keystoreProperties.getProperty("keyPassword") ?: ""
                       storeFile = file(keystoreProperties.getProperty("storeFile") ?: "jhatpat-release.jks")
                       storePassword = keystoreProperties.getProperty("storePassword") ?: ""
-                      enableV1Signing = true
-                      enableV2Signing = true
-                      enableV3Signing = true
                   }
               }
           """
@@ -196,12 +238,12 @@ jobs:
                   if re.search(r'dependencies\s*\{', txt):
                       txt = re.sub(
                           r'(dependencies\s*\{)',
-                          '\\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n    implementation("androidx.core:core-ktx:1.13.1")',
+                          '\\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
                           txt,
                           count=1,
                       )
                   else:
-                      txt += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n    implementation("androidx.core:core-ktx:1.13.1")\n}\n'
+                      txt += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
               open(kts_app, "w", encoding="utf-8").write(txt)
 
           elif os.path.exists(groovy_app):
@@ -218,8 +260,6 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
-              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
-              txt = re.sub(r'targetSdkVersion\s+(?:flutter\.targetSdkVersion|\d+)', 'targetSdkVersion 35', txt)
               txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
               txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 36', txt)
               if "coreLibraryDesugaringEnabled" not in txt:
@@ -230,10 +270,10 @@ jobs:
                       count=1,
                   )
 
-              if "jniLibs" not in txt:
+              if "abiFilters" not in txt:
                   txt = re.sub(
-                      r'(android\s*\{)',
-                      '\\1\n    packagingOptions {\n        jniLibs {\n            excludes += ["**/x86/**", "**/x86_64/**"]\n        }\n    }',
+                      r'(defaultConfig\s*\{)',
+                      '\\1\n        ndk {\n            abiFilters "arm64-v8a"\n        }',
                       txt,
                       count=1,
                   )
@@ -249,8 +289,6 @@ jobs:
                       keyPassword keystoreProperties['keyPassword']
                       storeFile file(keystoreProperties['storeFile'])
                       storePassword keystoreProperties['storePassword']
-                      v1SigningEnabled true
-                      v2SigningEnabled true
                   }
               }
           """
@@ -274,141 +312,23 @@ jobs:
                   if re.search(r'dependencies\s*\{', txt):
                       txt = re.sub(
                           r'(dependencies\s*\{)',
-                          '\\1\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"',
+                          '\\1\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"',
                           txt,
                           count=1,
                       )
                   else:
-                      txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n    implementation "androidx.core:core-ktx:1.13.1"\n}\n'
+                      txt += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n'
               open(groovy_app, "w", encoding="utf-8").write(txt)
 
-          # Disable lintVital tasks, inject rate-limit-free Google Cloud Maven mirrors & wire Google Services (Firebase FCM)
+          # Disable lintVital tasks across all plugin subprojects
           kts_root = "android/build.gradle.kts"
           groovy_root = "android/build.gradle"
           if os.path.exists(kts_root):
-              r_txt = open(kts_root, encoding="utf-8").read()
-              if "maven-central.storage-download.googleapis.com" not in r_txt:
-                  r_txt = re.sub(
-                      r'(allprojects\s*\{\s*repositories\s*\{)',
-                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
-                      r_txt,
-                      count=1,
-                  )
-              r_txt += '\nallprojects {\n    tasks.configureEach {\n        if (name.contains("lintVital", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n'
-              open(kts_root, "w", encoding="utf-8").write(r_txt)
+              with open(kts_root, "a", encoding="utf-8") as f:
+                  f.write('\nallprojects {\n    tasks.configureEach {\n        if (name.contains("lintVital", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n')
           elif os.path.exists(groovy_root):
-              r_txt = open(groovy_root, encoding="utf-8").read()
-              if "maven-central.storage-download.googleapis.com" not in r_txt:
-                  r_txt = re.sub(
-                      r'(allprojects\s*\{\s*repositories\s*\{)',
-                      '\\1\n        maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        google()',
-                      r_txt,
-                      count=1,
-                  )
-              r_txt += '\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n'
-              open(groovy_root, "w", encoding="utf-8").write(r_txt)
-
-          # Configure fast mirror & register Google Services Gradle plugin if google-services.json exists for Client APK
-          settings_kts = "android/settings.gradle.kts"
-          settings_groovy = "android/settings.gradle"
-          if os.path.exists(settings_kts):
-              s_txt = open(settings_kts, encoding="utf-8").read()
-              if "maven-central.storage-download.googleapis.com" not in s_txt and re.search(r'pluginManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
-                  s_txt = re.sub(
-                      r'(pluginManagement\s*\{[^}]*repositories\s*\{)',
-                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
-                      s_txt,
-                      count=1,
-                      flags=re.S,
-                  )
-              if "com.google.gms:google-services" not in s_txt and re.search(r'pluginManagement\s*\{', s_txt):
-                  s_txt = re.sub(
-                      r'(pluginManagement\s*\{)',
-                      '\\1\n    resolutionStrategy {\n        eachPlugin {\n            if (requested.id.id == "com.google.gms.google-services") {\n                useModule("com.google.gms:google-services:4.4.2")\n            }\n        }\n    }',
-                      s_txt,
-                      count=1,
-                  )
-              if re.search(r'dependencyResolutionManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
-                  s_txt = re.sub(
-                      r'(dependencyResolutionManagement\s*\{[^}]*repositories\s*\{)',
-                      '\\1\n        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }\n        google()',
-                      s_txt,
-                      count=1,
-                      flags=re.S,
-                  )
-              open(settings_kts, "w", encoding="utf-8").write(s_txt)
-          elif os.path.exists(settings_groovy):
-              s_txt = open(settings_groovy, encoding="utf-8").read()
-              if "maven-central.storage-download.googleapis.com" not in s_txt and re.search(r'pluginManagement\s*\{[^}]*repositories\s*\{', s_txt, flags=re.S):
-                  s_txt = re.sub(
-                      r'(pluginManagement\s*\{[^}]*repositories\s*\{)',
-                      '\\1\n        maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        google()',
-                      s_txt,
-                      count=1,
-                      flags=re.S,
-                  )
-              open(settings_groovy, "w", encoding="utf-8").write(s_txt)
-
-          if os.path.exists("android/app/google-services.json"):
-              if os.path.exists(settings_kts):
-                  s_txt = open(settings_kts, encoding="utf-8").read()
-                  if "com.google.gms.google-services" not in s_txt and re.search(r'plugins\s*\{', s_txt):
-                      s_txt = re.sub(
-                          r'(plugins\s*\{)',
-                          '\\1\n    id("com.google.gms.google-services") version "4.4.2" apply false',
-                          s_txt,
-                          count=1,
-                      )
-                      open(settings_kts, "w", encoding="utf-8").write(s_txt)
-              elif os.path.exists(settings_groovy):
-                  s_txt = open(settings_groovy, encoding="utf-8").read()
-                  if "com.google.gms.google-services" not in s_txt and re.search(r'plugins\s*\{', s_txt):
-                      s_txt = re.sub(
-                          r'(plugins\s*\{)',
-                          '\\1\n    id "com.google.gms.google-services" version "4.4.2" apply false',
-                          s_txt,
-                          count=1,
-                      )
-                      open(settings_groovy, "w", encoding="utf-8").write(s_txt)
-              elif os.path.exists(groovy_root):
-                  r_txt = open(groovy_root, encoding="utf-8").read()
-                  if "google-services" not in r_txt and re.search(r'dependencies\s*\{', r_txt):
-                      r_txt = re.sub(
-                          r'(dependencies\s*\{)',
-                          '\\1\n        classpath "com.google.gms:google-services:4.4.2"',
-                          r_txt,
-                          count=1,
-                      )
-                      open(groovy_root, "w", encoding="utf-8").write(r_txt)
-
-              if os.path.exists(kts_app):
-                  a_txt = open(kts_app, encoding="utf-8").read()
-                  if "com.google.gms.google-services" not in a_txt:
-                      if re.search(r'(plugins\s*\{[^}]*\})', a_txt, flags=re.S):
-                          a_txt = re.sub(
-                              r'(plugins\s*\{[^}]*)(\})',
-                              '\\1    id("com.google.gms.google-services")\n\\2',
-                              a_txt,
-                              count=1,
-                              flags=re.S,
-                          )
-                      else:
-                          a_txt += '\napply(plugin = "com.google.gms.google-services")\n'
-                      open(kts_app, "w", encoding="utf-8").write(a_txt)
-              elif os.path.exists(groovy_app):
-                  a_txt = open(groovy_app, encoding="utf-8").read()
-                  if "com.google.gms.google-services" not in a_txt:
-                      if re.search(r'(plugins\s*\{[^}]*\})', a_txt, flags=re.S):
-                          a_txt = re.sub(
-                              r'(plugins\s*\{[^}]*)(\})',
-                              '\\1    id "com.google.gms.google-services"\n\\2',
-                              a_txt,
-                              count=1,
-                              flags=re.S,
-                          )
-                      else:
-                          a_txt += '\napply plugin: "com.google.gms.google-services"\n'
-                      open(groovy_app, "w", encoding="utf-8").write(a_txt)
+              with open(groovy_root, "a", encoding="utf-8") as f:
+                  f.write('\nallprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lintvital")) {\n            task.enabled = false\n        }\n    }\n}\n')
           PY
 
           if [ -f android/gradle.properties ]; then
@@ -420,7 +340,6 @@ jobs:
         working-directory: ./flutter_app
         run: |
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings lib
           dart run flutter_launcher_icons
           python3 -c "import PIL" 2>/dev/null || pip3 install --quiet pillow
           # Enforce 100% edge-to-edge full-bleed icons (zero white borders) across all mipmaps + native splash logo
@@ -448,10 +367,6 @@ jobs:
                   out_path = os.path.join(res_dir, rel)
                   os.makedirs(os.path.dirname(out_path), exist_ok=True)
                   img.resize((sz, sz), Image.Resampling.LANCZOS).save(out_path, "PNG")
-              banner_path = "assets/images/splash_banner.png"
-              if os.path.exists(banner_path):
-                  b_img = Image.open(banner_path).convert("RGBA")
-                  b_img.save(banner_path, "PNG")
           except Exception:
               if shutil.which("convert"):
                   for rel, sz in targets:
@@ -460,128 +375,22 @@ jobs:
                       subprocess.run(["convert", logo, "-resize", f"{sz}x{sz}!", out_path], check=False)
           PY
 
-      - name: Build & Verify Universal + arm64 Release APKs & App Bundle
+      - name: Build Pure 64-bit (arm64-v8a) Client App & Admin Panel App Release APKs
         working-directory: ./flutter_app
         env:
           INPUT_URL: ${{ github.event.inputs.api_base_url }}
-          INPUT_VERSION: ${{ github.event.inputs.app_version }}
-          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
-          VAR_URL: ${{ vars.RENDER_API_URL }}
-          SECRET_URL: ${{ secrets.RENDER_API_URL }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VAR_URL: ${{ vars.RAILWAY_API_URL }}
+          SECRET_URL: ${{ secrets.RAILWAY_API_URL }}
         run: |
-          command -v 7z >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full)
-          BUILD_TOOLS="$(ls -1d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools"/* | sort -V | tail -n1)"
-          ZIPALIGN="$BUILD_TOOLS/zipalign"
-          APKSIGNER="$BUILD_TOOLS/apksigner"
-          STORE_PASS="${KEYSTORE_PASSWORD:-JhatpatRelease2026!}"
-          ALIAS_NAME="${KEY_ALIAS:-jhatpat}"
-          ALIAS_PASS="${KEY_PASSWORD:-JhatpatRelease2026!}"
-          KEYSTORE_FILE="$(pwd)/android/app/jhatpat-release.jks"
-
-          finalize_apk() {
-            local raw_apk="$1"
-            local out_apk="$2"
-            local arm64_only="${3:-0}"
-            local clean_zip="${raw_apk%.apk}.clean.apk"
-            local aligned_apk="${raw_apk%.apk}.aligned.apk"
-
-            python3 - "$raw_apk" "$clean_zip" "$arm64_only" <<'PY'
-          import sys, zipfile
-          src, dst, arm64_only = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
-              for zi in zin.infolist():
-                  nm = zi.filename
-                  if nm.startswith("META-INF/") and (
-                      nm.endswith(".SF") or nm.endswith(".RSA") or nm.endswith(".DSA")
-                      or nm.endswith(".EC") or nm == "META-INF/MANIFEST.MF"
-                  ):
-                      continue
-                  if arm64_only and nm.startswith("lib/") and not nm.startswith("lib/arm64-v8a/"):
-                      continue
-                  data = zin.read(nm)
-                  # Strip AGP Zipflinger odd/zero extra blobs; preserve clean STORE vs DEFLATE compression
-                  new_zi = zipfile.ZipInfo(filename=nm, date_time=zi.date_time)
-                  new_zi.compress_type = zipfile.ZIP_STORED if zi.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
-                  new_zi.external_attr = zi.external_attr
-                  zout.writestr(new_zi, data, compress_type=new_zi.compress_type)
-          PY
-
-            "$ZIPALIGN" -f -p 4 "$clean_zip" "$aligned_apk"
-            "$APKSIGNER" sign \
-              --ks "$KEYSTORE_FILE" \
-              --ks-key-alias "$ALIAS_NAME" \
-              --ks-pass "pass:$STORE_PASS" \
-              --key-pass "pass:$ALIAS_PASS" \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out "$out_apk" \
-              "$aligned_apk"
-
-            echo "=== Verify $out_apk ==="
-            unzip -tq "$out_apk"
-            7z t "$out_apk"
-            "$ZIPALIGN" -c -p 4 "$out_apk"
-            "$APKSIGNER" verify --verbose --print-certs "$out_apk"
-            rm -f "$clean_zip" "$aligned_apk" "${out_apk}.idsig"
-          }
-
-          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare.onrender.com}}}"
+          TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
 
-          BASE_VER="$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:\s*([0-9]+\.[0-9]+).*/\1/')"
-          BASE_VER="${BASE_VER:-2.0}"
-          AUTO_VERSION="${INPUT_VERSION:-${BASE_VER}.${GITHUB_RUN_NUMBER}}"
-          AUTO_BUILD_NUM="${GITHUB_RUN_NUMBER}"
+          echo "1/2 Building 64-bit arm64-v8a CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=client
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-          echo "AUTO_VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
-          echo "TARGET_URL=${TARGET_URL}" >> "$GITHUB_ENV"
-
-          echo "1/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT arm64 APK"
-          flutter build apk --release --target-platform android-arm64 \
-            --build-name="${AUTO_VERSION}" \
-            --build-number="${AUTO_BUILD_NUM}" \
-            --dart-define=API_BASE_URL="${TARGET_URL}" \
-            --dart-define=APP_VERSION="${AUTO_VERSION}" \
-            --dart-define=APP_MODE=client
-          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk" 1
-
-          echo "2/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} CLIENT UNIVERSAL (32+64 bit) APK for Indus Appstore"
-          flutter build apk --release --target-platform android-arm,android-arm64 \
-            --build-name="${AUTO_VERSION}" \
-            --build-number="${AUTO_BUILD_NUM}" \
-            --dart-define=API_BASE_URL="${TARGET_URL}" \
-            --dart-define=APP_VERSION="${AUTO_VERSION}" \
-            --dart-define=APP_MODE=client
-          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk" 0
-
-          echo "3/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} UNIVERSAL APP BUNDLE (.aab, 32+64 bit) for Indus Appstore & Play Store"
-          cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatClientManifestBackup.xml
-          python3 - <<'PY'
-          m_path = "android/app/src/main/AndroidManifest.xml"
-          txt = open(m_path, encoding="utf-8").read()
-          txt = txt.replace('    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n', '')
-          open(m_path, "w", encoding="utf-8").write(txt)
-          PY
-          flutter build appbundle --release --target-platform android-arm,android-arm64 \
-            --build-name="${AUTO_VERSION}" \
-            --build-number="${AUTO_BUILD_NUM}" \
-            --dart-define=API_BASE_URL="${TARGET_URL}" \
-            --dart-define=APP_VERSION="${AUTO_VERSION}" \
-            --dart-define=APP_MODE=client \
-            --dart-define=PLAY_STORE_BUILD=true
-          cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab
-          cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
-          echo "=== Verify AAB ==="
-          unzip -tq build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
-          7z t build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
-          jarsigner -verify -verbose -certs build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab | tail -n 15
-          cp /tmp/JhatpatClientManifestBackup.xml android/app/src/main/AndroidManifest.xml
-
-          echo "4/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL arm64 APK"
+          echo "2/2 Building 64-bit arm64-v8a SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
           python3 - <<'PY'
           import os, re
           manifest = "android/app/src/main/AndroidManifest.xml"
@@ -590,89 +399,26 @@ jobs:
               m_txt = re.sub(r'android:label="[^"]*"', 'android:label="Jhatpat Admin"', m_txt, count=1)
               open(manifest, "w", encoding="utf-8").write(m_txt)
 
-          # Only change applicationId (keep namespace intact so MainActivity.kt resolves cleanly)
-          # Remove Client-only google-services.json & plugin before building Admin APK (different packageName)
-          if os.path.exists("android/app/google-services.json"):
-              os.remove("android/app/google-services.json")
-          kts_app = "android/app/build.gradle.kts"
-          groovy_app = "android/app/build.gradle"
-          if os.path.exists(kts_app):
-              g_txt = open(kts_app, encoding="utf-8").read()
-              g_txt = re.sub(
-                  r'(applicationId\s*=\s*)"[^"]+"',
-                  r'\1"com.jhatpatcompare.admin"',
-                  g_txt,
-                  count=1,
-              )
-              g_txt = re.sub(r'^\s*id\("com\.google\.gms\.google-services"\)\s*\n?', '', g_txt, flags=re.M)
-              g_txt = re.sub(r'^\s*apply\(plugin\s*=\s*"com\.google\.gms\.google-services"\)\s*\n?', '', g_txt, flags=re.M)
-              open(kts_app, "w", encoding="utf-8").write(g_txt)
-          elif os.path.exists(groovy_app):
-              g_txt = open(groovy_app, encoding="utf-8").read()
-              g_txt = re.sub(
-                  r'(applicationId\s+)(["\'])[^"\']+\2',
-                  r'\1"com.jhatpatcompare.admin"',
-                  g_txt,
-                  count=1,
-              )
-              g_txt = re.sub(r'^\s*id\s+["\']com\.google\.gms\.google-services["\']\s*\n?', '', g_txt, flags=re.M)
-              g_txt = re.sub(r'^\s*apply\s+plugin:\s*["\']com\.google\.gms\.google-services["\']\s*\n?', '', g_txt, flags=re.M)
-              open(groovy_app, "w", encoding="utf-8").write(g_txt)
+          for g_file in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              if os.path.exists(g_file):
+                  g_txt = open(g_file, encoding="utf-8").read()
+                  g_txt = g_txt.replace("com.jhatpatcompare.jhatpat_compare", "com.jhatpatcompare.admin")
+                  open(g_file, "w", encoding="utf-8").write(g_txt)
           PY
-          rm -rf build/app/intermediates/merged_manifest* build/app/intermediates/packaged_manifests* build/app/intermediates/manifest_merge_blame_file* build/app/generated/res/google-services* build/app/intermediates/google-services* build/app/outputs/flutter-apk/app-release.apk
-          flutter build apk --release --target-platform android-arm64 \
-            --build-name="${AUTO_VERSION}" \
-            --build-number="${AUTO_BUILD_NUM}" \
-            --dart-define=API_BASE_URL="${TARGET_URL}" \
-            --dart-define=APP_VERSION="${AUTO_VERSION}" \
-            --dart-define=APP_MODE=admin
-          finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk" 1
+          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=admin
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
 
-      - name: Upload 1. Client App arm64 APK (JhatpatCompare-Client-arm64-APK)
+      - name: Upload 1. Client App 64-bit APK (JhatpatCompare-Client-arm64-APK)
         uses: actions/upload-artifact@v4
         with:
           name: JhatpatCompare-Client-arm64-APK
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           retention-days: 30
 
-      - name: Upload 2. Client App Universal APK (JhatpatCompare-Client-Universal-APK)
-        uses: actions/upload-artifact@v4
-        with:
-          name: JhatpatCompare-Client-Universal-APK
-          path: flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk
-          retention-days: 30
-
-      - name: Upload 3. Separate Admin Panel arm64 APK (JhatpatAdmin-Panel-arm64-APK)
+      - name: Upload 2. Separate Admin Panel 64-bit APK (JhatpatAdmin-Panel-arm64-APK)
         uses: actions/upload-artifact@v4
         with:
           name: JhatpatAdmin-Panel-arm64-APK
           path: flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
           retention-days: 30
-
-      - name: Upload 4. Indus & Play Store Universal AAB (JhatpatCompare-Indus-Universal-AAB)
-        uses: actions/upload-artifact@v4
-        with:
-          name: JhatpatCompare-Indus-Universal-AAB
-          path: flutter_app/build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
-          retention-days: 30
-
-      - name: Publish GitHub Release & Trigger Auto-Update Notification
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
-        run: |
-          TAG="v${AUTO_VERSION}"
-          COMMIT_MSG="$(git log -1 --pretty=%s | head -c 220)"
-          NOTES="${INPUT_NOTES:-JhatpatCompare ${TAG} — ${COMMIT_MSG}. Tap Update Now to install the latest release.}"
-          gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
-          gh release create "${TAG}" \
-            flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk \
-            flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk \
-            flutter_app/build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk \
-            flutter_app/build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab \
-            flutter_app/build/app/outputs/bundle/release/JhatpatCompare-PlayStore-arm64.aab \
-            --title "JhatpatCompare ${TAG}" \
-            --notes "${NOTES}" \
-            --latest
-          curl -sS -X POST "${TARGET_URL}/api/app/version/sync" || true
 

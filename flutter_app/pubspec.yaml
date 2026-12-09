@@ -1,7 +1,7 @@
 name: jhatpat_compare
 description: JhatpatCompare (झटपट कम्पेयर) — All-in-One Price Compare, Razorpay Vouchers & Refer & Earn App
 publish_to: 'none'
-version: 2.0.0+2
+version: 2.1.0+3
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -18,7 +18,6 @@ dependencies:
   url_launcher: ^6.3.1
   share_plus: ^10.1.2
   google_mobile_ads: ^9.0.0
-  in_app_update: ^4.2.5
   shared_preferences: ^2.3.3
   speech_to_text: ^7.0.0
   mobile_scanner: ^6.0.2
@@ -44,4 +43,3 @@ flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
-    - assets/images/splash_banner.png
