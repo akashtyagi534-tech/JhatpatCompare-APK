@@ -385,12 +385,12 @@ jobs:
           TARGET_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-https://jhatpatcompare-apk-production.up.railway.app}}}"
           TARGET_URL="${TARGET_URL%/}"
 
-          echo "1/2 Building 64-bit arm64-v8a CLIENT APP APK (JhatpatCompare-Client-arm64.apk) for API_BASE_URL=${TARGET_URL}"
-          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=client
+          echo "1/2 Building 64-bit arm64-v8a CLIENT APP APK (JhatpatCompare-Client-arm64.apk) v3.0.0+150 for API_BASE_URL=${TARGET_URL}"
+          flutter build apk --release --target-platform android-arm64 --build-name=3.0.0 --build-number=150 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=client --dart-define=APP_VERSION=3.0.0
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatCompare-arm64.apk
 
-          echo "2/2 Building 64-bit arm64-v8a SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) for API_BASE_URL=${TARGET_URL}"
+          echo "2/2 Building 64-bit arm64-v8a SEPARATE ADMIN PANEL APK (JhatpatAdmin-Panel-arm64.apk) v3.0.0+150 for API_BASE_URL=${TARGET_URL}"
           python3 - <<'PY'
           import os, re
           manifest = "android/app/src/main/AndroidManifest.xml"
@@ -405,7 +405,7 @@ jobs:
                   g_txt = g_txt.replace("com.jhatpatcompare.jhatpat_compare", "com.jhatpatcompare.admin")
                   open(g_file, "w", encoding="utf-8").write(g_txt)
           PY
-          flutter build apk --release --target-platform android-arm64 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=admin
+          flutter build apk --release --target-platform android-arm64 --build-name=3.0.0 --build-number=150 --dart-define=API_BASE_URL="${TARGET_URL}" --dart-define=APP_MODE=admin --dart-define=APP_VERSION=3.0.0
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/JhatpatAdmin-Panel-arm64.apk
 
       - name: Upload 1. Client App 64-bit APK (JhatpatCompare-Client-arm64-APK)
