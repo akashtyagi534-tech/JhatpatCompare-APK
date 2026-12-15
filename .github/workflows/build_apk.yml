@@ -139,7 +139,7 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
-              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
+              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 36', txt)
               if "isCoreLibraryDesugaringEnabled" not in txt:
                   txt = re.sub(
                       r'(compileOptions\s*\{)',
@@ -218,8 +218,8 @@ jobs:
 
               txt = txt.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
               txt = txt.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
-              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', txt)
-              txt = re.sub(r'targetSdkVersion\s+(?:flutter\.targetSdkVersion|\d+)', 'targetSdkVersion 35', txt)
+              txt = re.sub(r'targetSdk\s*=\s*(?:flutter\.targetSdkVersion|\d+)', 'targetSdk = 36', txt)
+              txt = re.sub(r'targetSdkVersion\s+(?:flutter\.targetSdkVersion|\d+)', 'targetSdkVersion 36', txt)
               txt = re.sub(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 36', txt)
               txt = re.sub(r'compileSdkVersion\s+(?:flutter\.compileSdkVersion|\d+)', 'compileSdkVersion 36', txt)
               if "coreLibraryDesugaringEnabled" not in txt:
@@ -534,8 +534,8 @@ jobs:
           TARGET_URL="${TARGET_URL%/}"
 
           BASE_VER="$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:\s*([0-9]+\.[0-9]+).*/\1/')"
-          BASE_VER="${BASE_VER:-3.1}"
-          AUTO_BUILD_NUM="$((GITHUB_RUN_NUMBER + 100))"
+          BASE_VER="${BASE_VER:-3.2}"
+          AUTO_BUILD_NUM="$((500 + GITHUB_RUN_NUMBER))"
           AUTO_VERSION="${INPUT_VERSION:-${BASE_VER}.${AUTO_BUILD_NUM}}"
 
           echo "AUTO_VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
