@@ -70,8 +70,8 @@ void main() {
     test('LanguageProvider searching_stores across all 8 languages has no restricted brand names', () async {
       SharedPreferences.setMockInitialValues({});
       final lp = LanguageProvider.instance;
-      for (final lang in AppLanguage.values) {
-        await lp.setLanguage(lang);
+      for (final lang in LanguageProvider.supportedLanguages) {
+        await lp.setLanguage(lang.code);
         final s = lp.t('searching_stores');
         expect(s.isNotEmpty, isTrue);
         final low = s.toLowerCase();
@@ -124,13 +124,14 @@ void main() {
         const MaterialApp(
           home: PrivacyAndAboutScreen(
             baseUrl: 'https://jhatpatcompare.onrender.com',
-            appVersion: '2.1.0',
+            appVersion: '3.1.167',
           ),
         ),
       );
       expect(find.text(kMandatoryLegalDisclaimer), findsOneWidget);
       expect(find.textContaining('does NOT collect, request, or store any third-party store login passwords'), findsOneWidget);
-      expect(find.textContaining('Version: v2.1.0'), findsOneWidget);
+      await tester.scrollUntilVisible(find.textContaining('Version: v3.1.167'), 200);
+      expect(find.textContaining('Version: v3.1.167'), findsOneWidget);
     });
   });
 }
