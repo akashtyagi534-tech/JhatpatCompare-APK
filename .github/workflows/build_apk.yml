@@ -527,6 +527,7 @@ jobs:
             7z t "$out_apk"
             "$ZIPALIGN" -c -p 4 "$out_apk"
             "$APKSIGNER" verify --verbose --print-certs "$out_apk"
+            python3 -c 'import sys,zipfile; m=zipfile.ZipFile(sys.argv[1],"r").read("AndroidManifest.xml"); assert b"REQUEST_INSTALL_PACKAGES" not in m and "REQUEST_INSTALL_PACKAGES".encode("utf-16le") not in m, "REQUEST_INSTALL_PACKAGES leaked!"; print("Verified zero REQUEST_INSTALL_PACKAGES")' "$out_apk"
             rm -f "$clean_zip" "$aligned_apk" "${out_apk}.idsig"
           }
 
@@ -560,13 +561,6 @@ jobs:
           finalize_apk "build/app/outputs/flutter-apk/app-release.apk" "build/app/outputs/flutter-apk/JhatpatCompare-Client-Universal.apk" 0
 
           echo "3/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} UNIVERSAL APP BUNDLE (.aab, 32+64 bit) for Indus Appstore & Play Store"
-          cp android/app/src/main/AndroidManifest.xml /tmp/JhatpatClientManifestBackup.xml
-          python3 - <<'PY'
-          m_path = "android/app/src/main/AndroidManifest.xml"
-          txt = open(m_path, encoding="utf-8").read()
-          txt = txt.replace('    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n', '')
-          open(m_path, "w", encoding="utf-8").write(txt)
-          PY
           flutter build appbundle --release --target-platform android-arm,android-arm64 \
             --build-name="${AUTO_VERSION}" \
             --build-number="${AUTO_BUILD_NUM}" \
@@ -580,7 +574,6 @@ jobs:
           unzip -tq build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
           7z t build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab
           jarsigner -verify -verbose -certs build/app/outputs/bundle/release/JhatpatCompare-Indus-Universal.aab | tail -n 15
-          cp /tmp/JhatpatClientManifestBackup.xml android/app/src/main/AndroidManifest.xml
 
           echo "4/4 Building v${AUTO_VERSION}+${AUTO_BUILD_NUM} SEPARATE ADMIN PANEL arm64 APK"
           python3 - <<'PY'
@@ -664,7 +657,7 @@ jobs:
         run: |
           TAG="v${AUTO_VERSION}"
           COMMIT_MSG="$(git log -1 --pretty=%s | head -c 220)"
-          NOTES="${INPUT_NOTES:-JhatpatCompare ${TAG} — ${COMMIT_MSG}. Tap Update Now to install the latest release.}"
+          NOTES="${INPUT_NOTES:-JhatpatCompare ${TAG} — ${COMMIT_MSG}. Store-compliant build.}"
           gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
           gh release create "${TAG}" \
             flutter_app/build/app/outputs/flutter-apk/JhatpatCompare-Client-arm64.apk \
