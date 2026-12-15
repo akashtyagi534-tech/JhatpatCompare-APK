@@ -12592,7 +12592,7 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Privacy Policy — JhatpatCompare (India's Real-Time Price Comparison SuperApp)</title>
+  <title>Privacy Policy — JhatpatCompare (Independent Price Comparison Utility)</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { background: #F4F7FA; color: #0F172A; line-height: 1.65; padding-bottom: 60px; }
@@ -12601,6 +12601,7 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
     header p { color: #F7C948; font-size: 13px; font-weight: 700; }
     .container { max-width: 840px; margin: 28px auto; padding: 0 18px; }
     .card { background: #fff; border-radius: 20px; padding: 28px; box-shadow: 0 8px 28px rgba(10,30,61,0.06); border: 1px solid #E2E8F0; }
+    .disclaimer { background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 12px; padding: 14px 16px; margin-bottom: 18px; font-size: 13.5px; color: #78350F; font-weight: 600; }
     h2 { font-size: 18px; font-weight: 800; color: #0A1E3D; margin: 24px 0 8px; padding-bottom: 6px; border-bottom: 1px solid #F1F5F9; }
     h2:first-of-type { margin-top: 0; }
     p, li { font-size: 14px; color: #334155; margin-bottom: 10px; }
@@ -12613,52 +12614,55 @@ PRIVACY_POLICY_HTML = """<!DOCTYPE html>
 <body>
   <header>
     <h1>⚡ JhatpatCompare — Privacy Policy</h1>
-    <p>Effective Date: November 30, 2026 • Package ID: com.jhatpatcompare.jhatpat_compare</p>
+    <p>Effective Date: December 15, 2026 • Package ID: com.jhatpatcompare.jhatpat_compare</p>
   </header>
   <div class="container">
     <div class="card">
-      <span class="badge">✓ Verified Compliant: Indus Appstore • Amazon Appstore • Samsung Galaxy Store • Google Play</span>
-      <h2>1. Overview</h2>
+      <span class="badge">✓ Independent Price-Comparison Utility • Zero Store Passwords or Card Details Collected</span>
+      <div class="disclaimer">
+        <strong>Independent Utility Notice:</strong> JhatpatCompare is an independent price-comparison utility. We are not affiliated with, endorsed by, or officially connected to any third-party retail or delivery brand. All purchases happen directly on the user's chosen store.
+      </div>
+      <h2>1. Overview &amp; Zero Passwords / Zero Payment Collection</h2>
       <p>
-        JhatpatCompare ("we", "our", or "the App") is a real-time price comparison and smart shopping assistant for Indian consumers,
-        enabling users to compare live prices across Blinkit, Zepto, BigBasket, Flipkart Minutes, Instamart, Amazon, Flipkart, Myntra, Meesho, Swiggy, and Zomato.
-        We respect your privacy and are committed to protecting it in compliance with the Digital Personal Data Protection Act, 2023 (India) and global app store standards.
+        JhatpatCompare ("we", "our", or "the App") is an independent shopping comparison utility helping users compare live product prices, delivery timelines, and smart grocery baskets across partner online retail and quick-commerce stores.
+        <strong>No third-party store login passwords, banking credentials, debit/credit card numbers, CVVs, or UPI PINs are collected or stored by JhatpatCompare.</strong>
+        Core price comparison, offline Saved Watchlist, Smart Basket, and Price Alert History work without mandatory sign-in.
       </p>
 
-      <h2>2. Information We Collect & Why</h2>
+      <h2>2. Information We Collect &amp; Why</h2>
       <ul>
-        <li><strong>Delivery Pincode & Approximate Location (Optional):</strong> Used solely to display accurate hyperlocal quick-commerce prices and delivery ETAs for your area. You may enter any 6-digit pincode manually without granting GPS permission.</li>
-        <li><strong>Camera & Photo Gallery (Optional):</strong> Used only when you actively tap the Barcode Scanner or AI Grocery List Scanner to read product barcodes or handwritten shopping lists. Images are processed transiently and are never sold or shared.</li>
+        <li><strong>Delivery Pincode &amp; Approximate Location (Optional):</strong> Used solely to display accurate hyperlocal prices and delivery ETAs for your area. You may enter any 6-digit pincode manually without granting GPS permission.</li>
+        <li><strong>Camera &amp; Photo Gallery (Optional):</strong> Used only when you actively tap the Barcode Scanner or Shopping List Scanner to read retail barcodes or shopping lists. Images are processed transiently and are never sold or shared.</li>
         <li><strong>Microphone / Voice Input (Optional):</strong> Used only when you tap the Voice Search microphone icon to convert your spoken product query into text.</li>
-        <li><strong>Push Notification Token (Firebase Cloud Messaging):</strong> Used to deliver your requested Target Cart & Product Price Drop Bell Alerts and opted-in daily deal broadcasts.</li>
-        <li><strong>Optional Cloud Wallet Account:</strong> You can use JhatpatCompare with zero login. If you choose to sync your wallet across devices, we store your name, 10-digit mobile number (or Google email), and encrypted password hash.</li>
+        <li><strong>Push Notification Token (Firebase Cloud Messaging):</strong> Used solely to deliver your requested Target Cart &amp; Product Price Drop Bell Alerts.</li>
+        <li><strong>Offline Local Storage:</strong> Saved Watchlist items, Smart Basket items, language choice, and local Price Alert History are saved on-device via local storage for instant offline access.</li>
       </ul>
 
-      <h2>3. Affiliate Links & Third-Party Stores</h2>
+      <h2>3. Third-Party Stores &amp; Purchases</h2>
       <p>
-        When you tap "Buy Now" or "Compare & Checkout", JhatpatCompare directs you to the official merchant page (such as Blinkit, Zepto, Amazon, Flipkart, BigBasket, Myntra, or Meesho) via verified affiliate networks (including Cuelinks). All purchases, payments, and order deliveries happen directly on the respective store platform under their privacy policy.
+        When you choose a store deal to complete an order, JhatpatCompare opens the user's chosen destination store. All purchases, payments, deliveries, and refunds happen directly on the user's chosen store under that merchant's own terms and privacy policy. Outgoing links may include affiliate attribution at no extra cost to you.
       </p>
 
-      <h2>4. Advertising & Analytics (Google AdMob)</h2>
+      <h2>4. Advertising &amp; Analytics</h2>
       <p>
-        The app displays non-intrusive advertisements served by Google AdMob to keep JhatpatCompare free for all users and to fund user wallet rewards. Google AdMob may use your device's advertising ID in accordance with Google's Privacy & Terms (<a href="https://policies.google.com/technologies/ads" target="_blank" rel="noopener">policies.google.com/technologies/ads</a>).
+        The app may display non-intrusive ads served by Google AdMob to keep the comparison utility free for users (<a href="https://policies.google.com/technologies/ads" target="_blank" rel="noopener">policies.google.com/technologies/ads</a>).
       </p>
 
-      <h2>5. Data Security, Retention & Account Deletion</h2>
+      <h2>5. Data Security, Retention &amp; Deletion</h2>
       <p>
-        All communication between the JhatpatCompare app and our servers (`jhatpatcompare.onrender.com`) is encrypted via HTTPS/TLS. We never sell your personal data to third parties. You can clear your local wishlist, price alerts, or sign out of your cloud wallet at any time from the Profile tab, or request complete account deletion by contacting us below.
+        All network communication with `jhatpatcompare.onrender.com` is encrypted via HTTPS/TLS. We never sell personal data to third parties. You can clear your saved watchlist, alert history, or optional synced profile directly inside the app anytime, or request deletion by contacting us below.
       </p>
 
-      <h2>6. Contact & Grievance Officer</h2>
+      <h2>6. Contact &amp; Grievance Officer</h2>
       <p>
-        For any privacy questions, data deletion requests, or support inquiries, please contact:<br/>
+        For privacy questions, data deletion requests, or support inquiries:<br/>
         <strong>JhatpatCompare Support Team</strong><br/>
         Email: <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a><br/>
         Website: <a href="https://jhatpatcompare.onrender.com">https://jhatpatcompare.onrender.com</a>
       </p>
     </div>
     <div class="footer">
-      © 2026 JhatpatCompare. Built for Smart Indian Shoppers.
+      © 2026 JhatpatCompare. Independent Price-Comparison Utility.
     </div>
   </div>
 </body>
@@ -12672,7 +12676,7 @@ TERMS_OF_SERVICE_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="index, follow" />
-  <meta name="description" content="Terms of Service for JhatpatCompare — Live price comparison across Blinkit, Zepto, Flipkart Minutes, BigBasket, Amazon, Flipkart, Myntra & Meesho." />
+  <meta name="description" content="Terms of Service for JhatpatCompare — Independent real-time price comparison utility across groceries, daily essentials, electronics, and fashion." />
   <link rel="canonical" href="https://jhatpatcompare.onrender.com/terms" />
   <title>Terms of Service — JhatpatCompare</title>
   <style>
@@ -12690,35 +12694,30 @@ TERMS_OF_SERVICE_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="wrap">
-    <div class="nav"><a href="/">← Back to JhatpatCompare Home</a> · <a href="/privacy-policy">Privacy Policy</a></div>
+    <div class="nav"><a href="/">← Back to JhatpatCompare Home</a> · <a href="/privacy.html">Privacy Policy</a></div>
     <div class="card">
-      <span class="meta">Effective Date: April 2026</span>
+      <span class="meta">Effective Date: December 2026</span>
       <h1>Terms of Service — JhatpatCompare</h1>
       <p>
-        By downloading, installing, or using JhatpatCompare (the Android app or website at <strong>jhatpatcompare.onrender.com</strong>), you agree to these Terms of Service.
+        JhatpatCompare is an independent price-comparison utility. We are not affiliated with, endorsed by, or officially connected to any third-party retail or delivery brand. All purchases happen directly on the user's chosen store.
       </p>
 
       <h2>1. Live Price Comparison &amp; Accuracy</h2>
       <p>
-        JhatpatCompare aggregates real-time prices, delivery ETAs, stock availability, and verified promotional coupons across supported marketplaces including Blinkit, Zepto, Flipkart Minutes, BigBasket, Swiggy Instamart, Amazon, Flipkart, Myntra, and Meesho. Final item prices, taxes, delivery fees, and surge charges are confirmed directly on the merchant's app or website at checkout.
+        JhatpatCompare compares publicly available prices, delivery estimates, stock availability, and promotional offers across multiple partner marketplaces. Final item prices, taxes, delivery fees, and surge charges are confirmed directly on the destination merchant's app or website at checkout.
       </p>
 
-      <h2>2. Third-Party Merchants &amp; Affiliate Links</h2>
+      <h2>2. Zero Store Password / Card Data Collection</h2>
       <p>
-        Purchases take place directly between you and the respective store. Outgoing store links may use verified affiliate tracking (including Cuelinks) at no additional cost to you. JhatpatCompare is not responsible for merchant order fulfillment, refunds, or store policy changes.
+        JhatpatCompare never collects third-party merchant login passwords or banking/card details. Purchases take place directly between you and the respective store. Outgoing links may carry affiliate tracking at no additional cost to you.
       </p>
 
-      <h2>3. Cashback Wallet, Vouchers &amp; Referrals</h2>
+      <h2>3. Price Alerts &amp; Local Watchlist</h2>
       <p>
-        Promotional rewards, ad-share credits, referral bonuses, and gift vouchers are subject to anti-fraud verification and minimum withdrawal rules configured within the app. Automated abuse, fake accounts, or script tampering will result in reward forfeiture.
+        Saved watchlists, Smart Basket carts, and price-alert history are maintained for informational savings tracking and convenience.
       </p>
 
-      <h2>4. Service Availability</h2>
-      <p>
-        We may temporarily display a scheduled maintenance notice while upgrading servers or pricing APIs. We reserve the right to update features, supported stores, and these terms at any time.
-      </p>
-
-      <h2>5. Contact Support</h2>
+      <h2>4. Contact Support</h2>
       <p>
         Questions regarding these terms can be sent to <a href="mailto:akashtyagi534@gmail.com">akashtyagi534@gmail.com</a>.
       </p>
@@ -12731,6 +12730,11 @@ TERMS_OF_SERVICE_HTML = """<!DOCTYPE html>
 
 @app.get("/privacy", response_class=HTMLResponse)
 def public_privacy_policy_page():
+    return HTMLResponse(content=PRIVACY_POLICY_HTML)
+
+
+@app.get("/privacy.html", response_class=HTMLResponse)
+def public_privacy_policy_html_page():
     return HTMLResponse(content=PRIVACY_POLICY_HTML)
 
 

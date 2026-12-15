@@ -23,6 +23,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'compliance/store_policy_compliance.dart';
 import 'l10n/language_provider.dart';
 import 'widgets/voice_search_sheet.dart';
 
@@ -46,9 +47,11 @@ Future<void> shareProductDealOnWhatsApp({
   final String name = productTitle.trim().isNotEmpty
       ? productTitle.trim()
       : (inStock.isNotEmpty ? (inStock.first['product_name'] ?? 'Product').toString() : 'Product');
-  final String store1 = inStock.isNotEmpty
-      ? (inStock.first['platform'] ?? 'Store').toString()
-      : (fallbackStore ?? 'Store');
+  final String store1 = sanitizeStoreDisplayName(
+    inStock.isNotEmpty
+        ? (inStock.first['platform'] ?? 'Store').toString()
+        : (fallbackStore ?? 'Store'),
+  );
   final int p1 = inStock.isNotEmpty
       ? ((inStock.first['selling_price'] ?? 0) as num).round()
       : (fallbackPrice ?? 0).round();
@@ -59,7 +62,8 @@ Future<void> shareProductDealOnWhatsApp({
 
   String message;
   if (inStock.length >= 2) {
-    final store2 = (inStock[1]['platform'] ?? '').toString();
+    final rawStore2 = (inStock[1]['platform'] ?? '').toString();
+    final store2 = rawStore2.isNotEmpty ? sanitizeStoreDisplayName(rawStore2) : '';
     final int p2 = ((inStock[1]['selling_price'] ?? 0) as num).round();
     final int highest = inStock
         .map((r) => ((r['selling_price'] ?? 0) as num).round())
@@ -91,16 +95,7 @@ Future<void> shareProductDealOnWhatsApp({
   await Share.share(message);
 }
 
-const List<String> kPreferredStoreOptions = [
-  'Auto',
-  'Blinkit',
-  'Zepto',
-  'Flipkart Minutes',
-  'BigBasket',
-  'Instamart',
-  'Swiggy',
-  'Zomato',
-];
+const List<String> kPreferredStoreOptions = kGenericPreferredStoreOptions;
 
 // Dynamically injected by GitHub Actions:
 // https://github.com/akashtyagi534-tech/JhatpatCompare-APK
@@ -2766,147 +2761,7 @@ Widget buildJhatpatStoreBadge(
   Color fallbackColor, {
   double size = 24,
 }) {
-  final lower = platform.trim().toLowerCase();
-  if (lower == 'flipkart minutes') {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFE500),
-        borderRadius: BorderRadius.circular(max(7, size * 0.24)),
-        border: Border.all(color: const Color(0xFFEAB308), width: 1),
-      ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Text(
-            'f',
-            style: TextStyle(
-              color: const Color(0xFF1D4ED8),
-              fontSize: size * 0.58,
-              fontWeight: FontWeight.w900,
-              fontStyle: FontStyle.italic,
-              height: 1,
-            ),
-          ),
-          Positioned(
-            right: size * 0.1,
-            bottom: size * 0.1,
-            child: Icon(Icons.bolt_rounded, color: const Color(0xFF2874F0), size: size * 0.34),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Color bg = fallbackColor;
-  Color fg = Colors.white;
-  String glyph = platform.length >= 2 ? platform.substring(0, 2).toUpperCase() : platform.toUpperCase();
-  double fontScale = 0.36;
-  bool italic = false;
-
-  if (lower == 'blinkit') {
-    bg = const Color(0xFFF8CB46);
-    fg = kNavyPrimary;
-    glyph = 'blinkit';
-    fontScale = 0.23;
-  } else if (lower == 'zepto') {
-    bg = const Color(0xFF6D28D9);
-    fg = Colors.white;
-    glyph = 'zepto';
-    fontScale = 0.24;
-  } else if (lower == 'bigbasket') {
-    bg = const Color(0xFF76B82A);
-    fg = Colors.white;
-    glyph = 'bb';
-    fontScale = 0.44;
-  } else if (lower == 'instamart' || lower == 'swiggy') {
-    bg = const Color(0xFFFC8019);
-    fg = Colors.white;
-    glyph = lower == 'instamart' ? 'S' : 'SW';
-    fontScale = lower == 'instamart' ? 0.5 : 0.36;
-  } else if (lower == 'amazon') {
-    bg = const Color(0xFF111827);
-    fg = const Color(0xFFFF9900);
-    glyph = 'a';
-    fontScale = 0.56;
-  } else if (lower == 'flipkart') {
-    bg = const Color(0xFF2874F0);
-    fg = const Color(0xFFFFE500);
-    glyph = 'f';
-    fontScale = 0.54;
-    italic = true;
-  } else if (lower == 'myntra') {
-    bg = const Color(0xFFE11D48);
-    fg = Colors.white;
-    glyph = 'M';
-    fontScale = 0.46;
-  } else if (lower == 'meesho') {
-    bg = const Color(0xFF9333EA);
-    fg = Colors.white;
-    glyph = 'm';
-    fontScale = 0.48;
-  } else if (lower == 'jiomart') {
-    bg = const Color(0xFF0078AD);
-    fg = Colors.white;
-    glyph = 'JM';
-    fontScale = 0.36;
-  } else if (lower == 'dmart' || lower == 'dmart ready') {
-    bg = const Color(0xFF15803D);
-    fg = const Color(0xFFFDE047);
-    glyph = 'DM';
-    fontScale = 0.36;
-  } else if (lower == 'tata 1mg' || lower == '1mg') {
-    bg = const Color(0xFFFF6F61);
-    fg = Colors.white;
-    glyph = '1mg';
-    fontScale = 0.3;
-  } else if (lower == 'nykaa') {
-    bg = const Color(0xFFFC2779);
-    fg = Colors.white;
-    glyph = 'NY';
-    fontScale = 0.36;
-  } else if (lower == 'croma') {
-    bg = const Color(0xFF0D9488);
-    fg = Colors.white;
-    glyph = 'CR';
-    fontScale = 0.36;
-  } else if (lower == 'reliance digital') {
-    bg = const Color(0xFFDC2626);
-    fg = Colors.white;
-    glyph = 'RD';
-    fontScale = 0.36;
-  } else if (lower == 'zomato') {
-    bg = const Color(0xFFE23744);
-    fg = Colors.white;
-    glyph = 'zomato';
-    fontScale = 0.21;
-    italic = true;
-  }
-
-  return Container(
-    width: size,
-    height: size,
-    padding: EdgeInsets.symmetric(horizontal: max(2, size * 0.08)),
-    alignment: Alignment.center,
-    decoration: BoxDecoration(
-      color: bg,
-      borderRadius: BorderRadius.circular(max(7, size * 0.24)),
-    ),
-    child: FittedBox(
-      fit: BoxFit.scaleDown,
-      child: Text(
-        glyph,
-        style: TextStyle(
-          color: fg,
-          fontSize: size * fontScale,
-          fontWeight: FontWeight.w900,
-          fontStyle: italic ? FontStyle.italic : FontStyle.normal,
-          height: 1,
-        ),
-      ),
-    ),
-  );
+  return buildGenericStoreBadge(platform, fallbackColor, size: size);
 }
 
 class _NavyHeaderBackdropPainter extends CustomPainter {
@@ -3409,6 +3264,23 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
     });
   }
 
+  Future<void> _saveAlertLocally(Map<String, dynamic> alertEntry) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('jhatpat_cached_price_alerts');
+      final list = raw != null && raw.isNotEmpty
+          ? (jsonDecode(raw) as List<dynamic>).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+          : <Map<String, dynamic>>[];
+      list.removeWhere((e) =>
+          (e['id'] != null && e['id'] == alertEntry['id']) ||
+          ((e['alert_title'] ?? '').toString().toLowerCase() ==
+              (alertEntry['alert_title'] ?? '').toString().toLowerCase()));
+      list.insert(0, alertEntry);
+      if (list.length > 40) list.removeRange(40, list.length);
+      await prefs.setString('jhatpat_cached_price_alerts', jsonEncode(list));
+    } catch (_) {}
+  }
+
   Future<void> _submit() async {
     final targetVal = double.tryParse(_targetCtrl.text.trim());
     if (targetVal == null || targetVal <= 0) {
@@ -3419,17 +3291,31 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
       _saving = true;
       _err = null;
     });
+    final cleanItems = widget.items.isNotEmpty
+        ? widget.items
+            .map((it) => {
+                  'name': (it['query'] ?? it['name'] ?? '').toString(),
+                  'qty': ((it['qty'] ?? 1) as num).toInt(),
+                })
+            .toList()
+        : [
+            {'name': widget.alertTitle, 'qty': 1}
+          ];
+    final localFallbackEntry = <String, dynamic>{
+      'id': -DateTime.now().millisecondsSinceEpoch,
+      'pincode': widget.pincode,
+      'alert_type': widget.alertType,
+      'alert_title': widget.alertTitle,
+      'current_price': widget.currentPrice,
+      'last_checked_price': widget.currentPrice,
+      'target_price': targetVal,
+      'cheapest_platform': widget.cheapestPlatform,
+      'affiliate_url': widget.affiliateUrl,
+      'is_triggered': false,
+      'is_offline': true,
+      'created_at': DateTime.now().toIso8601String(),
+    };
     try {
-      final cleanItems = widget.items.isNotEmpty
-          ? widget.items
-              .map((it) => {
-                    'name': (it['query'] ?? it['name'] ?? '').toString(),
-                    'qty': ((it['qty'] ?? 1) as num).toInt(),
-                  })
-              .toList()
-          : [
-              {'name': widget.alertTitle, 'qty': 1}
-            ];
       final res = await liveApiPost(
         '/api/alerts/cart',
         headers: {
@@ -3454,7 +3340,12 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
       if (!mounted) return;
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final serverAlert = data['alert'] is Map
+            ? Map<String, dynamic>.from(data['alert'] as Map)
+            : localFallbackEntry;
+        await _saveAlertLocally(serverAlert);
         final msg = (data['message'] ?? 'Price Drop Bell Alert activated!').toString();
+        if (!mounted) return;
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -3470,10 +3361,27 @@ class _PriceAlertSheetBodyState extends State<_PriceAlertSheetBody> {
           ),
         );
       } else {
-        setState(() => _err = 'Unable to save alert (${res.statusCode}).');
+        await _saveAlertLocally(localFallbackEntry);
+        if (!mounted) return;
+        Navigator.of(context).pop();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Alert saved offline to your Price Alert History!'),
+            backgroundColor: kNavyPrimary,
+          ),
+        );
       }
     } catch (_) {
-      if (mounted) setState(() => _err = 'Network error. Please try again.');
+      await _saveAlertLocally(localFallbackEntry);
+      if (mounted) {
+        Navigator.of(context).pop();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Offline mode: Price alert saved to local Watchlist History.'),
+            backgroundColor: kNavyPrimary,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -3650,6 +3558,17 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final cachedRaw = prefs.getString('jhatpat_cached_price_alerts');
+      if (cachedRaw != null && cachedRaw.isNotEmpty && mounted) {
+        final cached = (jsonDecode(cachedRaw) as List<dynamic>)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        if (cached.isNotEmpty) {
+          setState(() => _alerts = cached);
+        }
+      }
       final res = await liveApiGet(
         '/api/alerts/cart',
         query: {'device_id': widget.deviceId},
@@ -3661,10 +3580,15 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
       );
       if (res.statusCode == 200 && mounted) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final list = (data['alerts'] as List<dynamic>? ?? []);
-        setState(() {
-          _alerts = list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-        });
+        final serverList = (data['alerts'] as List<dynamic>? ?? [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        // Keep any offline-created entries that are not yet synced
+        final offlineOnly = _alerts.where((a) => a['is_offline'] == true).toList();
+        final merged = <Map<String, dynamic>>[...offlineOnly, ...serverList];
+        setState(() => _alerts = merged);
+        await prefs.setString('jhatpat_cached_price_alerts', jsonEncode(merged));
       }
     } catch (_) {
     } finally {
@@ -3673,23 +3597,29 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
   }
 
   Future<void> _deleteAlert(int id) async {
+    setState(() => _alerts.removeWhere((a) => (a['id'] as num).toInt() == id));
     try {
-      final res = await liveApiDelete(
-        '/api/alerts/cart/$id',
-        baseUrl: widget.baseUrl,
-        query: {'device_id': widget.deviceId},
-        headers: {
-          if (widget.authToken != null && widget.authToken!.isNotEmpty)
-            'Authorization': 'Bearer ${widget.authToken}',
-        },
-      );
-      if (res.statusCode == 200 && mounted) {
-        setState(() => _alerts.removeWhere((a) => (a['id'] as num).toInt() == id));
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Price alert removed')),
-        );
-      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('jhatpat_cached_price_alerts', jsonEncode(_alerts));
     } catch (_) {}
+    if (id > 0) {
+      try {
+        await liveApiDelete(
+          '/api/alerts/cart/$id',
+          baseUrl: widget.baseUrl,
+          query: {'device_id': widget.deviceId},
+          headers: {
+            if (widget.authToken != null && widget.authToken!.isNotEmpty)
+              'Authorization': 'Bearer ${widget.authToken}',
+          },
+        );
+      } catch (_) {}
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Price alert removed')),
+      );
+    }
   }
 
   @override
@@ -3771,7 +3701,8 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
                             final triggered = a['is_triggered'] == true;
                             final cur = ((a['last_checked_price'] ?? a['current_price'] ?? 0) as num).round();
                             final target = ((a['target_price'] ?? 0) as num).round();
-                            final store = (a['cheapest_platform'] ?? 'Blinkit').toString();
+                            final rawStore = (a['cheapest_platform'] ?? 'Partner Store').toString();
+                            final store = sanitizeStoreDisplayName(rawStore);
                             final affUrl = (a['affiliate_url'] ?? '').toString();
                             final aType = (a['alert_type'] ?? 'cart').toString();
 
@@ -3923,7 +3854,7 @@ class PriceHistoryChartWidget extends StatelessWidget {
             const SizedBox(width: 8),
             _statPill('30D Avg', '₹${avgVal.round()}', kNavyPrimary),
             const SizedBox(width: 8),
-            _statPill('Live ($platform)', '₹${sellingPrice.round()}', const Color(0xFFD97706)),
+            _statPill('Live (${sanitizeStoreDisplayName(platform)})', '₹${sellingPrice.round()}', const Color(0xFFD97706)),
           ],
         ),
         const SizedBox(height: 12),
@@ -4108,7 +4039,8 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
     final heroPack = (cheapest['pack_size'] ?? '').toString().trim().isNotEmpty
         ? cheapest['pack_size'].toString().trim()
         : (packMatch?.group(1) ?? '1 Unit');
-    final platform = (cheapest['platform'] ?? 'Blinkit').toString();
+    final rawPlatform = (cheapest['platform'] ?? 'Partner Store').toString();
+    final platform = sanitizeStoreDisplayName(rawPlatform);
     final deliveryTime = (cheapest['delivery_time'] ?? '10-15 mins').toString();
     final sellingPrice = ((cheapest['selling_price'] ?? 0) as num);
     final mrp = ((cheapest['mrp'] ?? sellingPrice) as num);
@@ -4435,7 +4367,8 @@ class _JhatpatProductComparisonCardState extends State<JhatpatProductComparisonC
             // All Store Comparison Cards
             ...List.generate(stores.length, (idx) {
               final st = stores[idx];
-              final stName = (st['platform'] ?? '').toString();
+              final stRawName = (st['platform'] ?? 'Partner Store').toString();
+              final stName = sanitizeStoreDisplayName(stRawName);
               final stPrice = ((st['selling_price'] ?? 0) as num).round();
               final stMrp = ((st['mrp'] ?? stPrice) as num).round();
               final stInStock = isRowInStock(st);
@@ -4753,6 +4686,7 @@ class HomeDashboardTab extends StatefulWidget {
   final ValueChanged<String> onAddToBasket;
   final ValueChanged<Map<String, dynamic>> onSetPriceAlert;
   final VoidCallback onRewardClaimed;
+  final VoidCallback? onOpenPrivacyAndAbout;
   final bool isActiveTab;
 
   const HomeDashboardTab({
@@ -4777,6 +4711,7 @@ class HomeDashboardTab extends StatefulWidget {
     required this.onAddToBasket,
     required this.onSetPriceAlert,
     required this.onRewardClaimed,
+    this.onOpenPrivacyAndAbout,
     this.isActiveTab = true,
   });
 
@@ -5079,8 +5014,8 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
         titleTop: tr('vouchers_offers'),
         titleGold: widget.isHindi ? 'तुरंत डिस्काउंट!' : '& Extra Offers!',
         sub: widget.isHindi
-            ? 'Blinkit, Zepto, Swiggy और Zomato कार्ड्स पर तुरंत बचत।'
-            : 'Instant discounts on Blinkit, Zepto, Swiggy & Zomato gift cards.',
+            ? 'पार्टनर ग्रॉसरी और फूड गिफ्ट कार्ड्स पर तुरंत बचत।'
+            : 'Instant discounts on partner grocery & shopping gift cards.',
         cta: '${tr('nav_vouchers')} →',
         onTap: () => widget.onSwitchTab(2),
       ),
@@ -5692,7 +5627,7 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                       final cat = (it['category'] ?? 'grocery').toString();
                       final price = ((it['cheapest_price'] ?? 0) as num).round();
                       final mrp = ((it['mrp'] ?? price) as num).round();
-                      final store = (it['cheapest_platform'] ?? 'Blinkit').toString();
+                      final store = sanitizeStoreDisplayName((it['cheapest_platform'] ?? 'Partner Store').toString());
                       final img = (it['image_url'] ?? '').toString();
 
                       return Container(
@@ -5816,8 +5751,8 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                       separatorBuilder: (_, __) => const SizedBox(width: 10),
                       itemBuilder: (_, idx) {
                         final d = _verifiedLootDeals[idx];
-                        final store = (d['store'] ?? 'Store').toString();
-                        final title = (d['title'] ?? '').toString();
+                        final store = sanitizeStoreDisplayName((d['store'] ?? 'Partner Store').toString());
+                        final title = sanitizeStoreText((d['title'] ?? '').toString());
                         final sell = (d['selling_price'] as num?)?.toDouble() ?? 0.0;
                         final mrp = (d['mrp'] as num?)?.toDouble() ?? 0.0;
                         final pct = (d['discount_pct'] as num?)?.toDouble() ?? 0.0;
@@ -5931,9 +5866,9 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                   ),
                   const SizedBox(height: 8),
                   ..._verifiedLiveOffers.take(5).map((offer) {
-                    final store = (offer['store'] ?? offer['platform'] ?? 'Store').toString();
-                    final title = (offer['title'] ?? '').toString();
-                    final desc = (offer['description'] ?? '').toString();
+                    final store = sanitizeStoreDisplayName((offer['store'] ?? offer['platform'] ?? 'Partner Store').toString());
+                    final title = sanitizeStoreText((offer['title'] ?? '').toString());
+                    final desc = sanitizeStoreText((offer['description'] ?? '').toString());
                     final code = (offer['code'] ?? offer['coupon_code'] ?? '').toString().trim();
                     final exp = (offer['end_date'] ?? '').toString().trim();
                     final affUrl = (offer['affiliate_url'] ?? '').toString().trim();
@@ -6003,6 +5938,10 @@ class _HomeDashboardTabState extends State<HomeDashboardTab> {
                     );
                   }),
                 ],
+                if (widget.onOpenPrivacyAndAbout != null)
+                  JhatpatLegalDisclaimerBanner(
+                    onOpenPrivacyAndAbout: widget.onOpenPrivacyAndAbout!,
+                  ),
               ],
             ),
           ),
@@ -6286,6 +6225,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     );
   }
 
+  void _openPrivacyAndAboutScreen() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => const PrivacyAndAboutScreen(
+          baseUrl: kBaseUrl,
+          appVersion: kCurrentAppVersion,
+        ),
+      ),
+    );
+  }
+
   void _openPriceAlertsScreen() {
     Navigator.of(context).push(
       MaterialPageRoute(
@@ -6402,7 +6352,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                     final w = _wishlist[idx];
                     final name = (w['product_name'] ?? '').toString();
                     final price = w['saved_price'] ?? 0;
-                    final store = (w['platform'] ?? '').toString();
+                    final store = sanitizeStoreDisplayName((w['platform'] ?? 'Partner Store').toString());
                     return ListTile(
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
@@ -6467,7 +6417,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     setState(() {
       _deviceId = savedId!;
       _isHindi = savedLang;
-      _preferredStore = savedPrefStore.isNotEmpty ? savedPrefStore : 'Auto';
+      _preferredStore = savedPrefStore.isNotEmpty
+          ? (savedPrefStore == 'Auto' ? 'Auto' : sanitizeStoreDisplayName(savedPrefStore))
+          : 'Auto';
       _cachedTotalSaved = savedTotalSaved;
       if (savedPin != null && RegExp(r'^\d{6}$').hasMatch(savedPin)) {
         _pincode = savedPin;
@@ -6564,12 +6516,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
   }
 
   Future<void> _setPreferredStore(String store, {bool syncServer = true}) async {
-    final normalized = store.trim().isEmpty ? 'Auto' : store.trim();
+    final raw = store.trim().isEmpty ? 'Auto' : store.trim();
+    final normalized = raw == 'Auto' ? 'Auto' : sanitizeStoreDisplayName(raw);
     setState(() => _preferredStore = normalized);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('jhatpat_preferred_store', normalized);
     if (syncServer) {
       try {
+        final backendPref = toBackendPreferredStoreKey(normalized);
         await liveApiPost(
           '/api/auth/preferred-store',
           headers: {
@@ -6578,7 +6532,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
           },
           body: jsonEncode({
             'device_id': _deviceId,
-            'preferred_store': normalized == 'Auto' ? '' : normalized,
+            'preferred_store': backendPref == 'Auto' ? '' : backendPref,
           }),
         );
       } catch (_) {}
@@ -6638,7 +6592,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         'product_name': name,
         'query': name,
         'saved_price': item['selling_price'] ?? 0,
-        'platform': item['platform'] ?? '',
+        'platform': sanitizeStoreDisplayName((item['platform'] ?? 'Partner Store').toString()),
         'image_url': item['canonical_image_url'] ?? item['image_url'] ?? '',
       });
     }
@@ -6663,7 +6617,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
               setState(() {
                 _authToken = token;
                 _authUser = user;
-                if (serverPref.isNotEmpty) _preferredStore = serverPref;
+                if (serverPref.isNotEmpty) {
+                  _preferredStore = sanitizeStoreDisplayName(serverPref);
+                }
               });
             }
             await _refreshWallet();
@@ -7250,9 +7206,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
     final refCode = (_walletData['referral_code'] ?? 'JHPBONUS').toString();
     final reward = (_walletData['reward_per_ad_share'] ?? _appConfig['reward_per_ad_share'] ?? 2).toString();
     final shareText =
-        'Blinkit, Zepto, BigBasket, Flipkart Minutes, Amazon, Flipkart, Myntra & Meesho prices ek jagah compare karo — JhatpatCompare par! '
-        'Mera code $refCode use karo aur ₹$reward har share par kamao.\n$kBaseUrl';
-    await Share.share(shareText, subject: 'JhatpatCompare — Cheapest Deals Across 8 Stores');
+        'Compare live prices across quick-commerce, grocery, fashion & electronics partner stores in one place on JhatpatCompare! '
+        'Use code $refCode and earn ₹$reward per share.\n$kBaseUrl';
+    await Share.share(shareText, subject: 'JhatpatCompare — Smart Price Comparison');
   }
 
   void _triggerShareWithInterstitialAd() {
@@ -7596,10 +7552,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
                   title: Text(tr('drawer_privacy'), style: const TextStyle(fontWeight: FontWeight.w800)),
                   onTap: () {
                     Navigator.of(context).pop();
-                    final uri = Uri.tryParse('$kBaseUrl/privacy');
-                    if (uri != null) {
-                      launchUrl(uri, mode: LaunchMode.externalApplication);
-                    }
+                    _openPrivacyAndAboutScreen();
                   },
                 ),
                 if (kAppMode == 'admin') ...[
@@ -7789,6 +7742,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onAddToBasket: _addItemToBasket,
         onSetPriceAlert: _openProductPriceAlert,
         onRewardClaimed: () => _refreshWallet(),
+        onOpenPrivacyAndAbout: _openPrivacyAndAboutScreen,
         isActiveTab: _selectedIndex == 0,
       ),
       CompareHomeTab(
@@ -7847,6 +7801,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         externalCategory: _externalCompareCategory,
         externalSharePayload: _externalSharePayload,
         onOpenPriceAlerts: _openPriceAlertsScreen,
+        onOpenPrivacyAndAbout: _openPrivacyAndAboutScreen,
         isActiveTab: _selectedIndex == 1,
       ),
       VoucherStoreTab(
@@ -7856,6 +7811,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         pincode: _pincode,
         onSearchDeal: (q) => _triggerCompareFromHome(q),
         onOpenProfile: () => setState(() => _selectedIndex = 3),
+        onOpenPrivacyAndAbout: _openPrivacyAndAboutScreen,
       ),
       ReferralWalletTab(
         deviceId: _deviceId,
@@ -7879,6 +7835,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> with WidgetsBindingObse
         onOpenPriceAlerts: _openPriceAlertsScreen,
         onOpenPincodePicker: _openPincodePickerSheet,
         onOpenWishlist: _openWishlistSheet,
+        onOpenPrivacyAndAbout: _openPrivacyAndAboutScreen,
         unreadDealsCount: _unreadDealsCount,
         onDeleteAccount: _deleteAccountAndData,
       ),
@@ -8136,7 +8093,7 @@ class _PincodePickerSheetState extends State<_PincodePickerSheet> {
           ),
           const SizedBox(height: 6),
           const Text(
-            'Quick-commerce prices (Blinkit, Zepto, Instamart, BigBasket) vary by area.',
+            'Quick-commerce prices across partner stores vary by delivery area.',
             style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 12),
@@ -8218,7 +8175,8 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
 
   void _proceedToStoreCheckout(BuildContext context) {
     final url = (item['affiliate_url'] ?? '').toString().trim();
-    final platform = (item['platform'] ?? 'Store').toString();
+    final rawPlatform = (item['platform'] ?? 'Partner Store').toString();
+    final displayPlatform = sanitizeStoreDisplayName(rawPlatform);
     final prodTitle = (item['product_name'] ?? 'Product').toString();
     final packSize = (item['pack_size'] ?? '1 Pack').toString();
     final sellingNum = ((item['selling_price'] ?? 0) as num).round();
@@ -8227,13 +8185,13 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
         builder: (_) => InAppCheckoutScreen(
-          title: '$platform · ₹$sellingPrice ($packSize)',
+          title: '$displayPlatform · ₹$sellingPrice ($packSize)',
           url: url,
           productTitle: prodTitle,
           packSize: packSize,
           matchedPrice: sellingPrice,
           mrpPrice: mrp,
-          platform: platform,
+          platform: rawPlatform,
           pincode: pincode,
           onLivePriceObserved: onLivePriceObserved,
         ),
@@ -8243,7 +8201,8 @@ class SingleProductDirectBuyScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final platform = (item['platform'] ?? 'Store').toString();
+    final rawPlatform = (item['platform'] ?? 'Partner Store').toString();
+    final platform = sanitizeStoreDisplayName(rawPlatform);
     final prodTitle = (item['product_name'] ?? 'Verified Single Product').toString();
     final rawPack = (item['pack_size'] ?? '').toString().trim();
     final packMatch = RegExp(
@@ -9052,6 +9011,7 @@ class CompareHomeTab extends StatefulWidget {
   final String? externalCategory;
   final Map<String, dynamic>? externalSharePayload;
   final VoidCallback? onOpenPriceAlerts;
+  final VoidCallback? onOpenPrivacyAndAbout;
   final bool isActiveTab;
 
   const CompareHomeTab({
@@ -9088,6 +9048,7 @@ class CompareHomeTab extends StatefulWidget {
     this.externalCategory,
     this.externalSharePayload,
     this.onOpenPriceAlerts,
+    this.onOpenPrivacyAndAbout,
     this.isActiveTab = false,
   });
 
@@ -9168,13 +9129,13 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   }
 
   static const List<Map<String, String>> _localSuggestionCatalog = [
-    {'title': 'Hyderabadi Chicken Biryani', 'search_query': 'Hyderabadi Chicken Biryani', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Full Plate', 'aliases': 'biryani chicken biryani hyderabadi food swiggy zomato'},
-    {'title': 'Veg Dum Biryani', 'search_query': 'Veg Dum Biryani', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Full Plate', 'aliases': 'biryani veg biryani dum biryani food swiggy zomato'},
-    {'title': 'Margherita Cheese Pizza', 'search_query': 'Margherita Cheese Pizza', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Regular / Medium', 'aliases': 'pizza margherita cheese pizza dominos food swiggy zomato'},
-    {'title': 'Crispy Veg Burger Meal', 'search_query': 'Crispy Veg Burger', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Burger & Fries', 'aliases': 'burger mcdonalds burger king food swiggy zomato'},
-    {'title': 'Paneer Butter Masala', 'search_query': 'Paneer Butter Masala', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'Main Course', 'aliases': 'paneer butter masala curry dinner food swiggy zomato'},
-    {'title': 'South Indian Masala Dosa', 'search_query': 'Masala Dosa', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': 'With Sambar & Chutney', 'aliases': 'dosa masala dosa idli south indian food swiggy zomato'},
-    {'title': 'Veg Steamed Momos (8 pcs)', 'search_query': 'Veg Steamed Momos', 'category': 'food', 'brand': 'Swiggy & Zomato', 'variant': '8 pcs', 'aliases': 'momos momo dumplings snacks food swiggy zomato'},
+    {'title': 'Hyderabadi Chicken Biryani', 'search_query': 'Hyderabadi Chicken Biryani', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'Full Plate', 'aliases': 'biryani chicken biryani hyderabadi food'},
+    {'title': 'Veg Dum Biryani', 'search_query': 'Veg Dum Biryani', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'Full Plate', 'aliases': 'biryani veg biryani dum biryani food'},
+    {'title': 'Margherita Cheese Pizza', 'search_query': 'Margherita Cheese Pizza', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'Regular / Medium', 'aliases': 'pizza margherita cheese pizza food'},
+    {'title': 'Crispy Veg Burger Meal', 'search_query': 'Crispy Veg Burger', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'Burger & Fries', 'aliases': 'burger meal fries snacks food'},
+    {'title': 'Paneer Butter Masala', 'search_query': 'Paneer Butter Masala', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'Main Course', 'aliases': 'paneer butter masala curry dinner food'},
+    {'title': 'South Indian Masala Dosa', 'search_query': 'Masala Dosa', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': 'With Sambar & Chutney', 'aliases': 'dosa masala dosa idli south indian food'},
+    {'title': 'Veg Steamed Momos (8 pcs)', 'search_query': 'Veg Steamed Momos', 'category': 'food', 'brand': 'Food Delivery Stores', 'variant': '8 pcs', 'aliases': 'momos momo dumplings snacks food'},
     {'title': 'Apple iPhone 13 (128GB)', 'search_query': 'Apple iPhone 13 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
     {'title': 'Apple iPhone 14 (128GB)', 'search_query': 'Apple iPhone 14 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
     {'title': 'Apple iPhone 15 (128GB)', 'search_query': 'Apple iPhone 15 128GB', 'category': 'electronics', 'brand': 'Apple', 'variant': '128GB', 'aliases': 'iphone apple mobile phone smartphone'},
@@ -10051,88 +10012,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
   }
 
   Widget _buildStoreBadge(String platform, Color fallbackColor, {double size = 22}) {
-    final lower = platform.trim().toLowerCase();
-    if (lower == 'flipkart minutes') {
-      return Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            colors: [Color(0xFF2874F0), Color(0xFF1D4ED8)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: const Color(0xFFFFE500), width: 1.5),
-        ),
-        child: Icon(Icons.bolt_rounded, color: const Color(0xFFFFE500), size: size * 0.72),
-      );
-    }
-
-    Color bg = fallbackColor;
-    Color fg = Colors.white;
-    String glyph = platform.length >= 2 ? platform.substring(0, 2).toUpperCase() : platform.toUpperCase();
-
-    if (lower == 'blinkit') {
-      bg = const Color(0xFFF8CB46);
-      fg = const Color(0xFF0F172A);
-      glyph = 'BL';
-    } else if (lower == 'zepto') {
-      bg = const Color(0xFF5B21B6);
-      fg = Colors.white;
-      glyph = 'Z';
-    } else if (lower == 'bigbasket') {
-      bg = const Color(0xFF65A30D);
-      fg = Colors.white;
-      glyph = 'bb';
-    } else if (lower == 'instamart') {
-      bg = const Color(0xFFFC8019);
-      fg = Colors.white;
-      glyph = 'IM';
-    } else if (lower == 'amazon') {
-      bg = const Color(0xFF111827);
-      fg = const Color(0xFFFF9900);
-      glyph = 'a';
-    } else if (lower == 'flipkart') {
-      bg = const Color(0xFF2874F0);
-      fg = const Color(0xFFFFE500);
-      glyph = 'f';
-    } else if (lower == 'myntra') {
-      bg = const Color(0xFFE11D48);
-      fg = Colors.white;
-      glyph = 'M';
-    } else if (lower == 'meesho') {
-      bg = const Color(0xFF9333EA);
-      fg = Colors.white;
-      glyph = 'm';
-    } else if (lower == 'swiggy') {
-      bg = const Color(0xFFFC8019);
-      fg = Colors.white;
-      glyph = 'SW';
-    } else if (lower == 'zomato') {
-      bg = const Color(0xFFE23744);
-      fg = Colors.white;
-      glyph = 'Z';
-    }
-
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        glyph,
-        style: TextStyle(
-          color: fg,
-          fontSize: size * 0.44,
-          fontWeight: FontWeight.w900,
-          height: 1,
-        ),
-      ),
-    );
+    return buildGenericStoreBadge(platform, fallbackColor, size: size);
   }
 
   @override
@@ -10618,7 +10498,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                     const SizedBox(height: 12),
                     Text(
                       _foodQuickLinks.isNotEmpty
-                          ? 'Compare on Swiggy & Zomato'
+                          ? 'Compare Across Food Delivery Partners'
                           : 'No exact product match found',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
@@ -10642,12 +10522,13 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                         runSpacing: 10,
                         alignment: WrapAlignment.center,
                         children: _foodQuickLinks.map((link) {
-                          final platform = (link['platform'] ?? 'Order').toString();
-                          final cta = (link['cta_label'] ?? 'Order on $platform').toString();
+                          final rawPlatform = (link['platform'] ?? 'Order').toString();
+                          final platform = sanitizeStoreDisplayName(rawPlatform);
+                          final cta = sanitizeStoreText((link['cta_label'] ?? 'Order on $platform').toString());
                           final color = parseHexColor(link['brand_color']?.toString());
                           return FilledButton.icon(
                             onPressed: () => _openInAppCheckout({
-                              'platform': platform,
+                              'platform': rawPlatform,
                               'affiliate_url': link['affiliate_url'],
                             }),
                             style: FilledButton.styleFrom(
@@ -10757,7 +10638,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                       const SizedBox(height: 8),
                       ..._activeCoupons.map((c) {
                         final code = (c['code'] ?? '').toString().trim();
-                        final store = (c['platform'] ?? c['store'] ?? 'Store').toString();
+                        final rawStore = (c['platform'] ?? c['store'] ?? 'Partner Store').toString();
+                        final store = sanitizeStoreDisplayName(rawStore);
                         final affUrl = (c['affiliate_url'] ?? '').toString().trim();
                         return Container(
                           margin: const EdgeInsets.only(bottom: 6),
@@ -10772,8 +10654,8 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                               Expanded(
                                 child: Text(
                                   code.isNotEmpty
-                                      ? '$store: $code · ${c['title'] ?? ''}'
-                                      : '$store: ${c['title'] ?? ''}',
+                                      ? '$store: $code · ${sanitizeStoreText((c['title'] ?? '').toString())}'
+                                      : '$store: ${sanitizeStoreText((c['title'] ?? '').toString())}',
                                   style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: kNavyPrimary),
                                 ),
                               ),
@@ -11052,7 +10934,7 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
                                         const SizedBox(width: 5),
                                         Expanded(
                                           child: Text(
-                                            '${item['cheapest_platform']} • ${item['delivery_time']}',
+                                            '${sanitizeStoreDisplayName((item['cheapest_platform'] ?? 'Partner Store').toString())} • ${item['delivery_time']}',
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
@@ -11186,7 +11068,10 @@ class _CompareHomeTabState extends State<CompareHomeTab> {
               ),
               const SizedBox(height: 16),
             ],
-
+            if (widget.onOpenPrivacyAndAbout != null)
+              JhatpatLegalDisclaimerBanner(
+                onOpenPrivacyAndAbout: widget.onOpenPrivacyAndAbout!,
+              ),
           ],
         ),
       ),
@@ -11204,6 +11089,7 @@ class VoucherStoreTab extends StatefulWidget {
   final String pincode;
   final ValueChanged<String>? onSearchDeal;
   final VoidCallback? onOpenProfile;
+  final VoidCallback? onOpenPrivacyAndAbout;
 
   const VoucherStoreTab({
     super.key,
@@ -11213,6 +11099,7 @@ class VoucherStoreTab extends StatefulWidget {
     this.pincode = '482001',
     this.onSearchDeal,
     this.onOpenProfile,
+    this.onOpenPrivacyAndAbout,
   });
 
   @override
@@ -11587,7 +11474,8 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                       final sell = (v['selling_price'] as num).toDouble();
                       final save = (mrp - sell).clamp(0, mrp);
                       final pctOff = mrp > 0 ? ((save / mrp) * 100).round() : 0;
-                      final brand = (v['brand'] ?? 'Brand').toString();
+                      final brand = sanitizeStoreDisplayName((v['brand'] ?? 'Partner Store').toString());
+                      final voucherTitle = sanitizeStoreText((v['title'] ?? '$brand Voucher').toString());
                       final badgeText = pctOff > 0 ? '$pctOff% OFF' : '₹${save.toStringAsFixed(0)} OFF';
 
                       return Container(
@@ -11614,7 +11502,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    (v['title'] ?? '$brand Voucher').toString(),
+                                    voucherTitle,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: kNavyPrimary),
@@ -11738,9 +11626,9 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                       }
                       return Column(
                         children: filteredLive.map((d) {
-                          final store = (d['store'] ?? d['platform'] ?? 'Store').toString();
-                          final title = (d['title'] ?? '').toString();
-                          final desc = (d['description'] ?? '').toString();
+                          final store = sanitizeStoreDisplayName((d['store'] ?? d['platform'] ?? 'Partner Store').toString());
+                          final title = sanitizeStoreText((d['title'] ?? '').toString());
+                          final desc = sanitizeStoreText((d['description'] ?? '').toString());
                           final code = (d['code'] ?? d['coupon_code'] ?? '').toString().trim();
                           final dealType = (d['deal_type'] ?? '').toString();
                           final affUrl = (d['affiliate_url'] ?? '').toString().trim();
@@ -11974,7 +11862,7 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                             minimumSize: const Size(0, 34),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                           ),
-                          child: const Text(
+                      child: Text(
                             'Member\nPerks →',
                             textAlign: TextAlign.center,
                             style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w900, height: 1.15),
@@ -11983,6 +11871,10 @@ class _VoucherStoreTabState extends State<VoucherStoreTab> {
                       ],
                     ),
                   ),
+                  if (widget.onOpenPrivacyAndAbout != null)
+                    JhatpatLegalDisclaimerBanner(
+                      onOpenPrivacyAndAbout: widget.onOpenPrivacyAndAbout!,
+                    ),
                 ],
               ),
             ),
@@ -12015,6 +11907,7 @@ class ReferralWalletTab extends StatefulWidget {
   final VoidCallback? onOpenPriceAlerts;
   final VoidCallback? onOpenPincodePicker;
   final VoidCallback? onOpenWishlist;
+  final VoidCallback? onOpenPrivacyAndAbout;
   final int unreadDealsCount;
   final Future<void> Function()? onDeleteAccount;
 
@@ -12041,6 +11934,7 @@ class ReferralWalletTab extends StatefulWidget {
     this.onOpenPriceAlerts,
     this.onOpenPincodePicker,
     this.onOpenWishlist,
+    this.onOpenPrivacyAndAbout,
     this.unreadDealsCount = 0,
     this.onDeleteAccount,
   });
@@ -12527,12 +12421,16 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                   ),
                   const Divider(height: 1),
                   ListTile(
-                    leading: const Icon(Icons.help_outline_rounded, color: kNavyPrimary),
-                    title: Text(tr('acc_help'), style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
+                    leading: const Icon(Icons.privacy_tip_outlined, color: kNavyPrimary),
+                    title: Text(tr('drawer_privacy'), style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
                     trailing: const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8)),
                     onTap: () {
-                      final uri = Uri.tryParse('$kBaseUrl/privacy');
-                      if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+                      if (widget.onOpenPrivacyAndAbout != null) {
+                        widget.onOpenPrivacyAndAbout!();
+                      } else {
+                        final uri = Uri.tryParse('$kBaseUrl/privacy.html');
+                        if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
+                      }
                     },
                   ),
                   if (kAppMode == 'admin') ...[
@@ -12610,7 +12508,7 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                                 ),
                               ),
                               Text(
-                                '₹${w['saved_price'] ?? 0} · ${w['platform'] ?? ''}',
+                                '₹${w['saved_price'] ?? 0} · ${sanitizeStoreDisplayName((w['platform'] ?? '').toString())}',
                                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF059669)),
                               ),
                             ],
@@ -12920,6 +12818,10 @@ class _ReferralWalletTabState extends State<ReferralWalletTab> {
                 ],
               ),
             ),
+            if (widget.onOpenPrivacyAndAbout != null)
+              JhatpatLegalDisclaimerBanner(
+                onOpenPrivacyAndAbout: widget.onOpenPrivacyAndAbout!,
+              ),
           ],
         ),
       ),
@@ -15779,12 +15681,13 @@ class _DealsNotificationsScreenState extends State<DealsNotificationsScreen> {
                           separatorBuilder: (_, __) => const SizedBox(height: 10),
                           itemBuilder: (_, idx) {
                             final n = activeList[idx];
-                            final title = (n['title'] ?? 'Verified Deal').toString();
-                            final body = (n['message'] ?? n['body'] ?? n['description'] ?? '').toString();
+                            final title = sanitizeStoreText((n['title'] ?? 'Verified Deal').toString());
+                            final body = sanitizeStoreText((n['message'] ?? n['body'] ?? n['description'] ?? '').toString());
                             final searchQ = (n['deep_link_query'] ?? n['search_query'] ?? '').toString().trim();
                             final dealUrl = (n['deep_link_url'] ?? n['deal_url'] ?? n['affiliate_url'] ?? '').toString().trim();
                             final couponCode = (n['code'] ?? n['coupon_code'] ?? '').toString().trim();
-                            final storeName = (n['store'] ?? n['platform'] ?? '').toString().trim();
+                            final rawStoreName = (n['store'] ?? n['platform'] ?? '').toString().trim();
+                            final storeName = rawStoreName.isNotEmpty ? sanitizeStoreDisplayName(rawStoreName) : '';
                             final sell = (n['selling_price'] as num?)?.toDouble() ?? 0.0;
                             final mrp = (n['mrp'] as num?)?.toDouble() ?? 0.0;
                             final pct = (n['discount_pct'] as num?)?.toDouble() ?? 0.0;
@@ -16622,13 +16525,13 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                       Row(
                         children: [
                           buildJhatpatStoreBadge(
-                            (bestStore['platform'] ?? 'Blinkit').toString(),
+                            (bestStore['platform'] ?? 'Partner Store').toString(),
                             kNavyPrimary,
                             size: 28,
                           ),
                           const SizedBox(width: 8),
                           Text(
-                            (bestStore['platform'] ?? '').toString(),
+                            sanitizeStoreDisplayName((bestStore['platform'] ?? 'Partner Store').toString()),
                             style: const TextStyle(color: kNavyPrimary, fontSize: 20, fontWeight: FontWeight.w900),
                           ),
                         ],
@@ -16655,7 +16558,7 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                             }
                             final url = (bestStore['checkout_url'] ?? '').toString();
                             if (url.startsWith('http')) {
-                              widget.onOpenCheckout('${bestStore['platform']} Basket', url);
+                              widget.onOpenCheckout('${sanitizeStoreDisplayName((bestStore['platform'] ?? 'Partner Store').toString())} Basket', url);
                             }
                           },
                           style: FilledButton.styleFrom(
@@ -16666,8 +16569,8 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                           ),
                           child: Text(
                             widget.isHindi
-                                ? '${bestStore['platform']} पर ऑर्डर करें →'
-                                : 'Order Full Cart on ${bestStore['platform']} →',
+                                ? '${sanitizeStoreDisplayName((bestStore['platform'] ?? 'Partner Store').toString())} पर ऑर्डर करें →'
+                                : 'Order Full Cart on ${sanitizeStoreDisplayName((bestStore['platform'] ?? 'Partner Store').toString())} →',
                             style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13),
                           ),
                         ),
@@ -16685,7 +16588,7 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                             alertType: 'cart',
                             alertTitle: 'Smart Basket (${widget.items.length} items)',
                             currentPrice: gt,
-                            cheapestPlatform: (bestStore['platform'] ?? 'Blinkit').toString(),
+                            cheapestPlatform: (bestStore['platform'] ?? 'Partner Store').toString(),
                             affiliateUrl: (bestStore['checkout_url'] ?? '').toString(),
                             isHindi: widget.isHindi,
                             items: widget.items,
@@ -16699,8 +16602,9 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                       IconButton.filled(
                         tooltip: 'Share on WhatsApp',
                         onPressed: () {
+                          final shareStore = sanitizeStoreDisplayName((bestStore['platform'] ?? 'Partner Store').toString());
                           Share.share(
-                            'I just saved ₹$maxSavings on my grocery basket using JhatpatCompare! Best store: ${bestStore['platform']} at ₹${bestStore['grand_total']}.',
+                            'I just saved ₹$maxSavings on my grocery basket using JhatpatCompare! Best store: $shareStore at ₹${bestStore['grand_total']}.',
                           );
                         },
                         style: IconButton.styleFrom(backgroundColor: kNavySurface),
@@ -16724,6 +16628,7 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
               final st = raw as Map<String, dynamic>;
               final storeItems = (st['items'] as List<dynamic>? ?? []);
               final stPlatform = (st['platform'] ?? '').toString();
+              final stDisplay = sanitizeStoreDisplayName(stPlatform);
               final extra = ((st['extra_vs_cheapest'] ?? 0) as num);
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
@@ -16744,7 +16649,7 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                     size: 30,
                   ),
                   title: Text(
-                    '$stPlatform • ${st['delivery_time']}',
+                    '$stDisplay • ${st['delivery_time']}',
                     style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: kNavyPrimary),
                   ),
                   subtitle: Text(
@@ -16840,11 +16745,11 @@ class _SmartBasketTabState extends State<SmartBasketTab> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '${c['platform'] ?? 'Offer'} · $code',
+                                  '${sanitizeStoreDisplayName((c['platform'] ?? 'Offer').toString())} · $code',
                                   style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w900, color: kNavyPrimary),
                                 ),
                                 Text(
-                                  (c['title'] ?? c['discount_label'] ?? '').toString(),
+                                  sanitizeStoreText((c['title'] ?? c['discount_label'] ?? '').toString()),
                                   style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
                                 ),
                               ],

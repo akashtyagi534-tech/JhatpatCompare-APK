@@ -420,7 +420,8 @@ jobs:
         working-directory: ./flutter_app
         run: |
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings lib
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib test
+          flutter test
           dart run flutter_launcher_icons
           python3 -c "import PIL" 2>/dev/null || pip3 install --quiet pillow
           # Enforce 100% edge-to-edge full-bleed icons (zero white borders) across all mipmaps + native splash logo
@@ -533,9 +534,9 @@ jobs:
           TARGET_URL="${TARGET_URL%/}"
 
           BASE_VER="$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:\s*([0-9]+\.[0-9]+).*/\1/')"
-          BASE_VER="${BASE_VER:-2.0}"
-          AUTO_VERSION="${INPUT_VERSION:-${BASE_VER}.${GITHUB_RUN_NUMBER}}"
-          AUTO_BUILD_NUM="${GITHUB_RUN_NUMBER}"
+          BASE_VER="${BASE_VER:-3.1}"
+          AUTO_BUILD_NUM="$((GITHUB_RUN_NUMBER + 100))"
+          AUTO_VERSION="${INPUT_VERSION:-${BASE_VER}.${AUTO_BUILD_NUM}}"
 
           echo "AUTO_VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
           echo "TARGET_URL=${TARGET_URL}" >> "$GITHUB_ENV"
